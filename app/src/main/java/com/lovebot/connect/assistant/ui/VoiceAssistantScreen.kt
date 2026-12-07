@@ -153,6 +153,18 @@ fun VoiceAssistantScreen(
         )
     }
 
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.onContactsPermissionResult(granted)
+    }
+
+    LaunchedEffect(uiState.pendingContactsPermissionAction) {
+        if (uiState.pendingContactsPermissionAction != null) {
+            contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.refreshCapabilitiesAndSettings()
         syncMicPermissionFromSystem()

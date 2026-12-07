@@ -15,7 +15,7 @@
       </SelectionState>
       <SelectionState runConfigName="LoveBot_Connect">
         <option name="selectionMode" value="DROPDOWN" />
-        <DropdownSelection timestamp="2026-11-09T13:48:47.183437200Z">
+        <DropdownSelection timestamp="2026-12-06T18:02:04.699965100Z">
           <Target type="DEFAULT_BOOT">
             <handle>
               <DeviceId pluginId="Wireless" identifier="serviceName=adb-ZA223NZD3C-4sdDgu" />

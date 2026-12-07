@@ -1,0 +1,426 @@
+package com.lovebot.connect.assistant.device
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.AlarmClock
+import android.provider.CalendarContract
+import android.provider.ContactsContract
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import com.lovebot.connect.assistant.model.DeviceActionCommand
+import java.util.Calendar
+import java.util.Locale
+
+sealed interface DeviceActionExecutionResult {
+    data class Executed(val spokenFeedback: String? = null) : DeviceActionExecutionResult
+    data class NeedsContactsPermission(val action: DeviceActionCommand) : DeviceActionExecutionResult
+    data class Failed(val reason: String) : DeviceActionExecutionResult
+}
+
+fun interface DeviceActionExecutor {
+    fun execute(action: DeviceActionCommand): DeviceActionExecutionResult
+}
+
+object NoOpDeviceActionExecutor : DeviceActionExecutor {
+    override fun execute(action: DeviceActionCommand): DeviceActionExecutionResult =
+        DeviceActionExecutionResult.Executed()
+}
+
+class AndroidDeviceActionExecutor(
+    private val context: Context
+) : DeviceActionExecutor {
+
+    private var isTorchOn: Boolean = false
+    private var torchCallbackRegistered: Boolean = false
+
+    override fun execute(action: DeviceActionCommand): DeviceActionExecutionResult {
+        return when (action.type.lowercase(Locale.US)) {
+            "set_alarm" -> executeSetAlarm(action)
+            "set_timer" -> executeSetTimer(action)
+            "make_call" -> executeMakeCall(action)
+            "send_sms" -> executeSendSms(action)
+            "send_whatsapp" -> executeSendWhatsApp(action)
+            "create_calendar_event" -> executeCreateCalendarEvent(action)
+            "open_app" -> executeOpenApp(action)
+            "toggle_flashlight" -> executeToggleFlashlight(action)
+            "open_wifi_settings" -> executeOpenWifiSettings()
+            "open_bluetooth_settings" -> executeOpenBluetoothSettings()
+            else -> DeviceActionExecutionResult.Failed(
+                "Device action ${action.type} is not supported on this phone."
+            )
+        }
+    }
+
+    private fun executeSetAlarm(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val hour = action.hour
+        val minute = action.minute ?: 0
+        if (hour == null || hour !in 0..23 || minute !in 0..59) {
+            return DeviceActionExecutionResult.Failed("I couldn't determine a valid alarm time.")
+        }
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour)
+            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            putExtra(AlarmClock.EXTRA_MESSAGE, action.label ?: "LoveBot Alarm")
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return launchActivitySafely(intent, "No clock app is available to set an alarm.")
+    }
+
+    private fun executeSetTimer(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val seconds = action.durationSeconds
+        if (seconds == null || seconds <= 0) {
+            return DeviceActionExecutionResult.Failed("I couldn't determine a valid timer duration.")
+        }
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            putExtra(AlarmClock.EXTRA_MESSAGE, action.label ?: "LoveBot Timer")
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return launchActivitySafely(intent, "No clock app is available to start a timer.")
+    }
+
+    private fun executeMakeCall(action: DeviceActionCommand): DeviceActionExecutionResult {
+        return when (val contact = resolveRecipient(action.phoneNumber, action.contactName)) {
+            is RecipientResolution.ResolvedNumber -> {
+                val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${contact.number}")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                launchActivitySafely(intent, "No phone dialer app is available on this device.")
+            }
+            RecipientResolution.NeedsPermission ->
+                DeviceActionExecutionResult.NeedsContactsPermission(action)
+            is RecipientResolution.NotFound ->
+                DeviceActionExecutionResult.Failed(
+                    "I couldn't find a phone number for ${contact.name} in your contacts."
+                )
+            RecipientResolution.Missing ->
+                DeviceActionExecutionResult.Failed("Please tell me who to call or give a phone number.")
+        }
+    }
+
+    private fun executeSendSms(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val messageText = action.messageText.orEmpty()
+        val resolved = resolveRecipient(action.phoneNumber, action.contactName)
+        val number = when (resolved) {
+            is RecipientResolution.ResolvedNumber -> resolved.number
+            RecipientResolution.NeedsPermission ->
+                return DeviceActionExecutionResult.NeedsContactsPermission(action)
+            is RecipientResolution.NotFound ->
+                return DeviceActionExecutionResult.Failed(
+                    "I couldn't find a phone number for ${resolved.name} in your contacts."
+                )
+            RecipientResolution.Missing -> ""
+        }
+
+        val uri = if (number.isNotEmpty()) {
+            Uri.parse("smsto:${Uri.encode(number)}")
+        } else {
+            Uri.parse("smsto:")
+        }
+        val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
+            if (messageText.isNotEmpty()) {
+                putExtra("sms_body", messageText)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return launchActivitySafely(intent, "No SMS messaging app is available on this device.")
+    }
+
+    private fun executeSendWhatsApp(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val messageText = action.messageText.orEmpty()
+        val resolved = resolveRecipient(action.phoneNumber, action.contactName)
+        if (resolved is RecipientResolution.NeedsPermission) {
+            return DeviceActionExecutionResult.NeedsContactsPermission(action)
+        }
+
+        val digits = when (resolved) {
+            is RecipientResolution.ResolvedNumber -> resolved.number.filter { it.isDigit() }
+            else -> ""
+        }
+
+        if (digits.isNotEmpty()) {
+            val waUrl = "https://api.whatsapp.com/send?phone=$digits" +
+                if (messageText.isNotEmpty()) "&text=${Uri.encode(messageText)}" else ""
+            for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b", null)) {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(waUrl)).apply {
+                    if (pkg != null) setPackage(pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (canResolve(intent)) {
+                    return launchActivitySafely(intent, "WhatsApp is not installed on this device.")
+                }
+            }
+            return DeviceActionExecutionResult.Failed("WhatsApp is not installed on this device.")
+        }
+
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            if (messageText.isNotEmpty()) {
+                putExtra(Intent.EXTRA_TEXT, messageText)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b")) {
+            val pkgIntent = Intent(shareIntent).setPackage(pkg)
+            if (canResolve(pkgIntent)) {
+                return launchActivitySafely(pkgIntent, "WhatsApp is not installed on this device.")
+            }
+        }
+        return DeviceActionExecutionResult.Failed(
+            if (resolved is RecipientResolution.NotFound) {
+                "I couldn't find ${resolved.name} in your contacts, and WhatsApp could not be opened."
+            } else {
+                "WhatsApp is not installed on this device."
+            }
+        )
+    }
+
+    private fun executeCreateCalendarEvent(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val cal = Calendar.getInstance()
+        val parsedDate = action.date?.split("-")?.takeIf { it.size == 3 }?.mapNotNull { it.toIntOrNull() }
+        if (parsedDate != null && parsedDate.size == 3) {
+            cal.set(Calendar.YEAR, parsedDate[0])
+            cal.set(Calendar.MONTH, (parsedDate[1] - 1).coerceIn(0, 11))
+            cal.set(Calendar.DAY_OF_MONTH, parsedDate[2].coerceIn(1, 31))
+        }
+        val parsedTime = action.time?.split(":")?.takeIf { it.size >= 2 }?.mapNotNull { it.toIntOrNull() }
+        if (parsedTime != null && parsedTime.size >= 2) {
+            cal.set(Calendar.HOUR_OF_DAY, parsedTime[0].coerceIn(0, 23))
+            cal.set(Calendar.MINUTE, parsedTime[1].coerceIn(0, 59))
+            cal.set(Calendar.SECOND, 0)
+        }
+        val beginMillis = cal.timeInMillis
+        val endMillis = beginMillis + 60 * 60 * 1000L
+
+        val intent = Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, action.label ?: "Reminder")
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, beginMillis)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return launchActivitySafely(intent, "No calendar app is available to create a reminder.")
+    }
+
+    private fun executeOpenApp(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val rawName = action.appName?.trim().orEmpty()
+        if (rawName.isEmpty()) {
+            return DeviceActionExecutionResult.Failed("Please tell me which app to open.")
+        }
+
+        val pm = context.packageManager
+        val normalized = rawName.lowercase(Locale.US)
+            .removeSuffix(" app")
+            .trim()
+
+        val aliasPackage = APP_ALIASES[normalized]
+        if (aliasPackage != null) {
+            pm.getLaunchIntentForPackage(aliasPackage)?.let { launch ->
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                return launchActivitySafely(launch, "Unable to open $rawName.")
+            }
+        }
+
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(launcherIntent, 0)
+        val exactMatch = apps.firstOrNull {
+            it.loadLabel(pm).toString().equals(normalized, ignoreCase = true)
+        }
+        val partialMatch = exactMatch ?: apps.firstOrNull {
+            val label = it.loadLabel(pm).toString().lowercase(Locale.US)
+            label.contains(normalized) || normalized.contains(label)
+        }
+
+        val targetPackage = partialMatch?.activityInfo?.packageName
+        if (targetPackage != null) {
+            pm.getLaunchIntentForPackage(targetPackage)?.let { launch ->
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                return launchActivitySafely(launch, "Unable to open $rawName.")
+            }
+        }
+
+        return DeviceActionExecutionResult.Failed("I couldn't find $rawName installed on this phone.")
+    }
+
+    private fun executeToggleFlashlight(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return DeviceActionExecutionResult.Failed("Flashlight hardware is unavailable on this device.")
+
+        registerTorchCallbackIfNeeded(cameraManager)
+
+        return try {
+            val cameraIds = cameraManager.cameraIdList
+            val targetCameraId = cameraIds.firstOrNull { id ->
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val isBack = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                hasFlash && isBack
+            } ?: cameraIds.firstOrNull { id ->
+                cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+
+            if (targetCameraId == null) {
+                return DeviceActionExecutionResult.Failed("This device does not have a camera flashlight.")
+            }
+
+            val nextState = action.enabled ?: !isTorchOn
+            cameraManager.setTorchMode(targetCameraId, nextState)
+            isTorchOn = nextState
+            DeviceActionExecutionResult.Executed()
+        } catch (e: Exception) {
+            DeviceActionExecutionResult.Failed(
+                "Unable to control the flashlight: ${e.message ?: "hardware unavailable"}"
+            )
+        }
+    }
+
+    private fun registerTorchCallbackIfNeeded(cameraManager: CameraManager) {
+        if (torchCallbackRegistered) return
+        try {
+            cameraManager.registerTorchCallback(
+                object : CameraManager.TorchCallback() {
+                    override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                        isTorchOn = enabled
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+            torchCallbackRegistered = true
+        } catch (_: Exception) {
+            // Best-effort tracking; explicit enabled/toggle still works
+        }
+    }
+
+    private fun executeOpenWifiSettings(): DeviceActionExecutionResult {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val panelIntent = Intent(Settings.Panel.ACTION_WIFI).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (canResolve(panelIntent)) {
+                return launchActivitySafely(panelIntent, "Unable to open Wi-Fi settings.")
+            }
+        }
+        val settingsIntent = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return launchActivitySafely(settingsIntent, "Unable to open Wi-Fi settings.")
+    }
+
+    private fun executeOpenBluetoothSettings(): DeviceActionExecutionResult {
+        val settingsIntent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return launchActivitySafely(settingsIntent, "Unable to open Bluetooth settings.")
+    }
+
+    private sealed interface RecipientResolution {
+        data class ResolvedNumber(val number: String) : RecipientResolution
+        data object NeedsPermission : RecipientResolution
+        data class NotFound(val name: String) : RecipientResolution
+        data object Missing : RecipientResolution
+    }
+
+    private fun resolveRecipient(rawNumber: String?, rawContactName: String?): RecipientResolution {
+        val numberCandidate = rawNumber?.trim().orEmpty()
+        val digitsOnly = numberCandidate.filter { it.isDigit() || it == '+' }
+        if (digitsOnly.count { it.isDigit() } >= 3) {
+            return RecipientResolution.ResolvedNumber(digitsOnly)
+        }
+
+        // Handle cases where the LLM passes a spoken name (e.g. "Mom") in phoneNumber
+        val effectiveContactName = rawContactName?.trim().orEmpty()
+            .ifEmpty { numberCandidate.takeIf { it.any(Char::isLetter) }.orEmpty() }
+
+        if (effectiveContactName.isEmpty()) {
+            return RecipientResolution.Missing
+        }
+
+        val hasContactsPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasContactsPermission) {
+            return RecipientResolution.NeedsPermission
+        }
+
+        val lookedUp = lookupContactPhoneNumber(effectiveContactName)
+        return if (lookedUp != null) {
+            RecipientResolution.ResolvedNumber(lookedUp)
+        } else {
+            RecipientResolution.NotFound(effectiveContactName)
+        }
+    }
+
+    private fun lookupContactPhoneNumber(contactName: String): String? {
+        return try {
+            val projection = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER
+            )
+            val selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
+            val selectionArgs = arrayOf("%$contactName%")
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val numberIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    if (numberIdx >= 0) {
+                        cursor.getString(numberIdx)
+                            ?.filter { it.isDigit() || it == '+' }
+                            ?.takeIf { it.isNotEmpty() }
+                    } else null
+                } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun canResolve(intent: Intent): Boolean =
+        intent.resolveActivity(context.packageManager) != null
+
+    private fun launchActivitySafely(intent: Intent, fallbackError: String): DeviceActionExecutionResult {
+        return try {
+            context.startActivity(intent)
+            DeviceActionExecutionResult.Executed()
+        } catch (_: ActivityNotFoundException) {
+            DeviceActionExecutionResult.Failed(fallbackError)
+        } catch (e: Exception) {
+            DeviceActionExecutionResult.Failed(e.message ?: fallbackError)
+        }
+    }
+
+    companion object {
+        private val APP_ALIASES = mapOf(
+            "spotify" to "com.spotify.music",
+            "whatsapp" to "com.whatsapp",
+            "youtube" to "com.google.android.youtube",
+            "instagram" to "com.instagram.android",
+            "chrome" to "com.android.chrome",
+            "gmail" to "com.google.android.gm",
+            "maps" to "com.google.android.apps.maps",
+            "google maps" to "com.google.android.apps.maps",
+            "play store" to "com.android.vending",
+            "telegram" to "org.telegram.messenger",
+            "clock" to "com.google.android.deskclock",
+            "calendar" to "com.google.android.calendar",
+            "calculator" to "com.google.android.calculator",
+            "settings" to "com.android.settings"
+        )
+    }
+}

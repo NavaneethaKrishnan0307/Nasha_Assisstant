@@ -93,6 +93,21 @@ data class VoiceSettings(
         }
 }
 
+data class DeviceActionCommand(
+    val type: String,
+    val hour: Int? = null,
+    val minute: Int? = null,
+    val durationSeconds: Int? = null,
+    val label: String? = null,
+    val phoneNumber: String? = null,
+    val contactName: String? = null,
+    val messageText: String? = null,
+    val date: String? = null,
+    val time: String? = null,
+    val appName: String? = null,
+    val enabled: Boolean? = null
+)
+
 data class VoiceAssistantUiState(
     val phase: AssistantPhase = AssistantPhase.IDLE,
     val robotExpression: RobotExpression = RobotExpression.IDLE,
@@ -106,5 +121,6 @@ data class VoiceAssistantUiState(
     val speechRecognitionAvailable: Boolean = true,
     val ttsReady: Boolean = false,
     val voiceSettings: VoiceSettings = VoiceSettings(),
-    val isSendingRequest: Boolean = false
+    val isSendingRequest: Boolean = false,
+    val pendingContactsPermissionAction: DeviceActionCommand? = null
 )

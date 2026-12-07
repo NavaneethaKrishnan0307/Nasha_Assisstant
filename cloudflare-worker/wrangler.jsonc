@@ -1,0 +1,18 @@
+{
+  "name": "nasha-ai",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-12-01",
+  "ai": {
+    "binding": "AI"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "USER_PREFERENCES_KV",
+      "id": "c300a4a1f8dc46fe90bd84a146e227b5"
+    }
+  ],
+  "vars": {
+    "CF_ACCOUNT_ID": "2348131cd5415ad61ecbeb8b40793d0f",
+    "GEMINI_MODEL": "gemini-3.5-flash-lite"
+  }
+}

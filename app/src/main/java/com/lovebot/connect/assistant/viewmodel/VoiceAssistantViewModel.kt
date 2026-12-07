@@ -5,6 +5,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.lovebot.connect.RobotExpression
+import com.lovebot.connect.assistant.device.AndroidDeviceActionExecutor
+import com.lovebot.connect.assistant.device.DeviceActionExecutionResult
+import com.lovebot.connect.assistant.device.DeviceActionExecutor
+import com.lovebot.connect.assistant.device.NoOpDeviceActionExecutor
+import com.lovebot.connect.assistant.memory.InMemoryUserMemoryStore
+import com.lovebot.connect.assistant.memory.SharedPreferencesUserMemoryStore
+import com.lovebot.connect.assistant.memory.UserMemoryStore
 import com.lovebot.connect.assistant.model.AssistantMessage
 import com.lovebot.connect.assistant.model.AssistantPhase
 import com.lovebot.connect.assistant.model.CommandVerificationGate
@@ -41,7 +48,10 @@ class VoiceAssistantViewModel(
     private val ttsClient: TtsClient,
     @Suppress("unused")
     private val commandVerificationGate: CommandVerificationGate = OpenConversationVerificationGate,
-    private val happyResetDelayMs: Long = 2000L
+    private val happyResetDelayMs: Long = 2000L,
+    private val userMemoryStore: UserMemoryStore = InMemoryUserMemoryStore(),
+    private val deviceActionExecutor: DeviceActionExecutor = NoOpDeviceActionExecutor,
+    private val profileId: String = ""
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -55,6 +65,7 @@ class VoiceAssistantViewModel(
     private var activeRequestJob: Job? = null
     private var happyResetJob: Job? = null
     private var activeTurnId: Long = 0L
+    private var sessionSpeedMultiplier: Float = 1.0f
 
     init {
         ttsClient.initialize { ready ->
@@ -251,6 +262,7 @@ class VoiceAssistantViewModel(
 
     fun clearConversation() {
         activeTurnId++
+        sessionSpeedMultiplier = 1.0f
         activeRequestJob?.cancel()
         happyResetJob?.cancel()
         speechClient.cancelListening()
@@ -265,7 +277,8 @@ class VoiceAssistantViewModel(
                 messages = emptyList(),
                 errorMessage = null,
                 ttsWarning = null,
-                isSendingRequest = false
+                isSendingRequest = false,
+                pendingContactsPermissionAction = null
             )
         }
     }
@@ -281,7 +294,8 @@ class VoiceAssistantViewModel(
                 phase = AssistantPhase.IDLE,
                 robotExpression = RobotExpression.IDLE,
                 partialTranscript = "",
-                isSendingRequest = false
+                isSendingRequest = false,
+                pendingContactsPermissionAction = null
             )
         }
     }
@@ -306,7 +320,8 @@ class VoiceAssistantViewModel(
             text = text
         )
 
-        val historySnapshot = _uiState.value.messages + userMessage
+        val previousMessages = _uiState.value.messages
+        val historySnapshot = previousMessages + userMessage
 
         _uiState.update { state ->
             state.copy(
@@ -321,6 +336,19 @@ class VoiceAssistantViewModel(
             )
         }
 
+        val localVoiceReply = tryHandleLocalVoiceCommand(text, previousMessages)
+        if (localVoiceReply != null) {
+            handleAiReplySuccess(
+                reply = localVoiceReply.text,
+                turnId = turnId,
+                oneShotSpeedFactor = localVoiceReply.oneShotSpeedFactor
+            )
+            return
+        }
+
+        userMemoryStore.ingestUserMessage(text)
+        val memorySummary = userMemoryStore.getMemorySummary()
+
         // Future extension point: commandVerificationGate check before restricted hardware/account commands.
         commandVerificationGate.canExecuteRestrictedAction(
             trustLevel = SpeakerTrustLevel.UNVERIFIED,
@@ -331,12 +359,14 @@ class VoiceAssistantViewModel(
         activeRequestJob = viewModelScope.launch {
             val result = repository.sendMessage(
                 message = text,
-                sessionHistory = historySnapshot
+                sessionHistory = historySnapshot,
+                memoryContext = memorySummary,
+                profileId = profileId
             )
             if (turnId != activeTurnId) return@launch
 
             when (result) {
-                is NashaAiResult.Success -> handleAiReplySuccess(result.reply, turnId)
+                is NashaAiResult.Success -> handleRepositorySuccess(result, turnId)
                 is NashaAiResult.Error -> {
                     _uiState.update { state ->
                         state.copy(
@@ -351,8 +381,132 @@ class VoiceAssistantViewModel(
         }
     }
 
-    private fun handleAiReplySuccess(reply: String, turnId: Long) {
-        val latestSettings = voiceSettingsProvider.getVoiceSettings()
+    private fun handleRepositorySuccess(result: NashaAiResult.Success, turnId: Long) {
+        val action = result.deviceAction
+        if (action == null) {
+            handleAiReplySuccess(result.reply, turnId)
+            return
+        }
+
+        when (val execution = deviceActionExecutor.execute(action)) {
+            is DeviceActionExecutionResult.Executed -> {
+                val replyText = execution.spokenFeedback?.takeIf { it.isNotBlank() } ?: result.reply
+                handleAiReplySuccess(replyText, turnId)
+            }
+            is DeviceActionExecutionResult.NeedsContactsPermission -> {
+                _uiState.update { it.copy(pendingContactsPermissionAction = execution.action) }
+                handleAiReplySuccess(
+                    "Please grant Contacts permission so I can look up that contact.",
+                    turnId
+                )
+            }
+            is DeviceActionExecutionResult.Failed -> {
+                handleAiReplySuccess(execution.reason, turnId)
+            }
+        }
+    }
+
+    fun onContactsPermissionResult(granted: Boolean) {
+        val pendingAction = _uiState.value.pendingContactsPermissionAction ?: return
+        _uiState.update { it.copy(pendingContactsPermissionAction = null) }
+
+        val turnId = ++activeTurnId
+        if (!granted) {
+            handleAiReplySuccess(
+                "Contacts permission was denied, so I couldn't look up that contact. You can tell me the phone number instead.",
+                turnId
+            )
+            return
+        }
+
+        when (val execution = deviceActionExecutor.execute(pendingAction)) {
+            is DeviceActionExecutionResult.Executed -> {
+                val feedback = execution.spokenFeedback?.takeIf { it.isNotBlank() } ?: "Done."
+                handleAiReplySuccess(feedback, turnId)
+            }
+            is DeviceActionExecutionResult.NeedsContactsPermission -> {
+                handleAiReplySuccess(
+                    "Contacts permission is still required to look up that contact.",
+                    turnId
+                )
+            }
+            is DeviceActionExecutionResult.Failed -> {
+                handleAiReplySuccess(execution.reason, turnId)
+            }
+        }
+    }
+
+    private data class LocalVoiceResult(
+        val text: String,
+        val oneShotSpeedFactor: Float = 1.0f
+    )
+
+    private fun tryHandleLocalVoiceCommand(
+        text: String,
+        previousMessages: List<AssistantMessage>
+    ): LocalVoiceResult? {
+        val lower = text.lowercase().trim()
+
+        // 1. Speech speed adjustments
+        if (Regex("\\b(?:speak|talk)\\s+(?:a\\s+bit\\s+|much\\s+)?faster\\b|\\bspeed\\s+up\\b").containsMatchIn(lower)) {
+            sessionSpeedMultiplier = (sessionSpeedMultiplier * 1.25f).coerceIn(0.6f, 1.8f)
+            return LocalVoiceResult("Sure, I'll speak faster from now on.")
+        }
+        if (Regex("\\b(?:speak|talk)\\s+(?:a\\s+bit\\s+|much\\s+)?(?:slower|more\\s+slowly)\\b|\\bslow\\s+down\\b").containsMatchIn(lower)) {
+            sessionSpeedMultiplier = (sessionSpeedMultiplier * 0.78f).coerceIn(0.55f, 1.8f)
+            return LocalVoiceResult("Got it, I'll speak more slowly from now on.")
+        }
+        if (Regex("\\b(?:reset|normal)\\s+(?:speech|voice)\\s+speed\\b").containsMatchIn(lower)) {
+            sessionSpeedMultiplier = 1.0f
+            return LocalVoiceResult("I have reset my voice speed to normal.")
+        }
+
+        // 2. Repeat last reply or last sentence (optionally slowly)
+        val isRepeatRequest =
+            Regex("\\brepeat\\b.*\\b(?:last|that|again|sentence|slowly|slower)\\b").containsMatchIn(lower) ||
+                Regex("\\bsay\\s+that\\s+again\\b|^repeat[.!?]?$").containsMatchIn(lower)
+        if (isRepeatRequest) {
+            val lastReply = previousMessages
+                .lastOrNull { it.role == MessageRole.ASSISTANT }
+                ?.text
+                ?.trim()
+                .orEmpty()
+                .ifEmpty { _uiState.value.lastAssistantReply.trim() }
+
+            if (lastReply.isEmpty()) {
+                return LocalVoiceResult("I haven't said anything yet in this conversation.")
+            }
+
+            val wantsLastSentence = lower.contains("sentence")
+            val textToRepeat = if (wantsLastSentence) {
+                lastReply
+                    .split(Regex("(?<=[.!?])\\s+"))
+                    .lastOrNull { it.isNotBlank() }
+                    ?.trim()
+                    ?: lastReply
+            } else {
+                lastReply
+            }
+
+            val wantsSlowly = lower.contains("slow")
+            return LocalVoiceResult(
+                text = textToRepeat,
+                oneShotSpeedFactor = if (wantsSlowly) 0.72f else 1.0f
+            )
+        }
+
+        return null
+    }
+
+    private fun handleAiReplySuccess(
+        reply: String,
+        turnId: Long,
+        oneShotSpeedFactor: Float = 1.0f
+    ) {
+        val baseSettings = voiceSettingsProvider.getVoiceSettings()
+        val effectiveSettings = baseSettings.copy(
+            speed = (baseSettings.speed * sessionSpeedMultiplier * oneShotSpeedFactor).coerceIn(0.5f, 2.0f)
+        )
         val assistantMessage = AssistantMessage(
             id = UUID.randomUUID().toString(),
             role = MessageRole.ASSISTANT,
@@ -365,7 +519,9 @@ class VoiceAssistantViewModel(
                 robotExpression = RobotExpression.SPEAKING,
                 lastAssistantReply = reply,
                 messages = state.messages + assistantMessage,
-                voiceSettings = latestSettings,
+                voiceSettings = baseSettings.copy(
+                    speed = (baseSettings.speed * sessionSpeedMultiplier).coerceIn(0.5f, 2.0f)
+                ),
                 isSendingRequest = false,
                 errorMessage = null
             )
@@ -373,7 +529,7 @@ class VoiceAssistantViewModel(
 
         ttsClient.speak(
             text = reply,
-            settings = latestSettings,
+            settings = effectiveSettings,
             onStart = {
                 if (turnId != activeTurnId) return@speak
                 _uiState.update {
@@ -442,6 +598,10 @@ class VoiceAssistantViewModel(
                 SharedPrefsVoiceSettingsProvider.PREFS_NAME,
                 Context.MODE_PRIVATE
             )
+            val memoryPrefs = appContext.getSharedPreferences(
+                SharedPreferencesUserMemoryStore.PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -451,13 +611,19 @@ class VoiceAssistantViewModel(
                         isNetworkAvailable = { appContext.hasActiveInternetConnection() }
                     )
                     val settingsProvider = SharedPrefsVoiceSettingsProvider(prefs)
+                    val userMemoryStore = SharedPreferencesUserMemoryStore(memoryPrefs)
                     val speechManager = AndroidSpeechRecognitionManager(appContext)
                     val ttsManager = AndroidTextToSpeechManager(appContext)
+                    val deviceActionExecutor = AndroidDeviceActionExecutor(appContext)
+                    val profileId = settingsProvider.getOrCreateProfileId()
                     return VoiceAssistantViewModel(
                         repository = repository,
                         voiceSettingsProvider = settingsProvider,
                         speechClient = speechManager,
-                        ttsClient = ttsManager
+                        ttsClient = ttsManager,
+                        userMemoryStore = userMemoryStore,
+                        deviceActionExecutor = deviceActionExecutor,
+                        profileId = profileId
                     ) as T
                 }
             }

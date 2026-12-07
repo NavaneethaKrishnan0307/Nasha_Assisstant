@@ -3,14 +3,24 @@ package com.lovebot.connect.assistant.voice
 import android.content.SharedPreferences
 import com.lovebot.connect.assistant.model.VoiceSettings
 import java.util.Locale
+import java.util.UUID
 
 interface VoiceSettingsProvider {
     fun getVoiceSettings(): VoiceSettings
+    fun getOrCreateProfileId(): String = ""
 }
 
 class SharedPrefsVoiceSettingsProvider(
     private val preferences: SharedPreferences
 ) : VoiceSettingsProvider {
+
+    override fun getOrCreateProfileId(): String {
+        val existing = preferences.getString(KEY_PROFILE_ID, null)?.trim()
+        if (!existing.isNullOrEmpty()) return existing
+        val generated = UUID.randomUUID().toString()
+        preferences.edit().putString(KEY_PROFILE_ID, generated).apply()
+        return generated
+    }
 
     override fun getVoiceSettings(): VoiceSettings {
         val pitch = preferences.getFloat(KEY_VOICE_PITCH, 1.0f).coerceIn(0.5f, 2.0f)
@@ -44,6 +54,7 @@ class SharedPrefsVoiceSettingsProvider(
         const val KEY_BOT_NAME = "bot_name"
         const val KEY_USER_NICKNAME = "user_nickname"
         const val KEY_MIC_PERMISSION_REQUESTED = "mic_permission_requested"
+        const val KEY_PROFILE_ID = "lifestyle_profile_id"
 
         const val DEFAULT_LANGUAGE = "English (US)"
         const val DEFAULT_PERSONA = "Female"

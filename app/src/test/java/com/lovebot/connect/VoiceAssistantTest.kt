@@ -1,8 +1,11 @@
 package com.lovebot.connect
 
 import android.content.SharedPreferences
+import com.lovebot.connect.assistant.device.DeviceActionExecutionResult
+import com.lovebot.connect.assistant.device.DeviceActionExecutor
 import com.lovebot.connect.assistant.model.AssistantMessage
 import com.lovebot.connect.assistant.model.AssistantPhase
+import com.lovebot.connect.assistant.model.DeviceActionCommand
 import com.lovebot.connect.assistant.model.MessageRole
 import com.lovebot.connect.assistant.model.MicPermissionState
 import com.lovebot.connect.assistant.model.VoiceSettings
@@ -392,6 +395,342 @@ class VoiceAssistantTest {
         assertEquals(AssistantPhase.IDLE, viewModel.uiState.value.phase)
     }
 
+    @Test
+    fun repository_forwardsSessionHistoryWhenPresent() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"reply":"Your favourite colour is blue."}""")
+        )
+        server.start()
+
+        try {
+            val repo = NashaAiRepository(
+                apiService = NashaAiApiService(endpointUrl = server.url("/").toString()),
+                isNetworkAvailable = { true }
+            )
+            val history = listOf(
+                AssistantMessage(id = "1", role = MessageRole.USER, text = "My favourite colour is blue."),
+                AssistantMessage(id = "2", role = MessageRole.ASSISTANT, text = "Got it, blue."),
+                AssistantMessage(id = "3", role = MessageRole.USER, text = "What is my favourite colour?")
+            )
+
+            val result = repo.sendMessage("What is my favourite colour?", history)
+            assertTrue(result is NashaAiResult.Success)
+
+            val recorded = server.takeRequest()
+            val sentJson = JSONObject(recorded.body.readUtf8())
+            assertEquals("What is my favourite colour?", sentJson.getString("message"))
+            val sentHistory = sentJson.getJSONArray("history")
+            assertEquals(2, sentHistory.length())
+            assertEquals("user", sentHistory.getJSONObject(0).getString("role"))
+            assertEquals("My favourite colour is blue.", sentHistory.getJSONObject(0).getString("content"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun viewModel_handlesVoiceSpeedAndRepeatLastSentenceSlowlyLocally() = runTest {
+        val fakeSpeech = FakeSpeechClient()
+        val fakeTts = FakeTtsClient()
+        var backendCalls = 0
+        val viewModel = VoiceAssistantViewModel(
+            repository = FakeAssistantRepository { _, _ ->
+                backendCalls++
+                NashaAiResult.Success("First sentence here. Second sentence to repeat.")
+            },
+            voiceSettingsProvider = FakeVoiceSettingsProvider(VoiceSettings(speed = 1.0f)),
+            speechClient = fakeSpeech,
+            ttsClient = fakeTts,
+            happyResetDelayMs = 0L
+        )
+        viewModel.syncPermissionState(granted = true, shouldShowRationale = false, hasRequestedBefore = true)
+
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Tell me two sentences")
+        advanceUntilIdle()
+        fakeTts.finishSpeaking()
+        assertEquals(1, backendCalls)
+
+        // Speed up locally
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Can you speak faster?")
+        advanceUntilIdle()
+        assertEquals(1, backendCalls)
+        assertTrue((fakeTts.lastSettings?.speed ?: 1.0f) > 1.1f)
+        fakeTts.finishSpeaking()
+
+        // Repeat last sentence slowly locally
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Repeat the last sentence slowly.")
+        advanceUntilIdle()
+        assertEquals(1, backendCalls)
+        assertEquals("Second sentence to repeat.", fakeTts.lastSpokenText)
+        assertTrue((fakeTts.lastSettings?.speed ?: 1.0f) < (viewModel.uiState.value.voiceSettings.speed))
+    }
+
+    @Test
+    fun viewModel_persistsLongTermMemoryAcrossNewConversationAndUpdatesColour() = runTest {
+        val fakeSpeech = FakeSpeechClient()
+        val fakeTts = FakeTtsClient()
+        var lastCapturedMemory = ""
+        val viewModel = VoiceAssistantViewModel(
+            repository = object : AssistantRepository {
+                override suspend fun sendMessage(
+                    message: String,
+                    sessionHistory: List<AssistantMessage>
+                ): NashaAiResult = NashaAiResult.Success("ok")
+
+                override suspend fun sendMessage(
+                    message: String,
+                    sessionHistory: List<AssistantMessage>,
+                    memoryContext: String
+                ): NashaAiResult {
+                    lastCapturedMemory = memoryContext
+                    return NashaAiResult.Success("Remembered: $memoryContext")
+                }
+            },
+            voiceSettingsProvider = FakeVoiceSettingsProvider(VoiceSettings()),
+            speechClient = fakeSpeech,
+            ttsClient = fakeTts,
+            happyResetDelayMs = 0L
+        )
+        viewModel.syncPermissionState(granted = true, shouldShowRationale = false, hasRequestedBefore = true)
+
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("My name is Alex. I live in Chennai. My favourite colour is blue. My birthday is January 15. Remember these details.")
+        advanceUntilIdle()
+        fakeTts.finishSpeaking()
+
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Change my favourite colour from blue to black.")
+        advanceUntilIdle()
+        fakeTts.finishSpeaking()
+
+        // Start a brand-new conversation (clears messages, keeps long-term memory)
+        viewModel.clearConversation()
+        assertTrue(viewModel.uiState.value.messages.isEmpty())
+
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Tell me what personal details I previously shared with you.")
+        advanceUntilIdle()
+
+        assertTrue(lastCapturedMemory.contains("Alex"))
+        assertTrue(lastCapturedMemory.contains("Chennai"))
+        assertTrue(lastCapturedMemory.contains("black"))
+        assertTrue(!lastCapturedMemory.contains("blue"))
+        assertTrue(lastCapturedMemory.contains("January 15"))
+    }
+
+    @Test
+    fun apiService_parsesOptionalDeviceActionPayload() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "reply": "Alarm set for 6:30 AM.",
+                      "deviceAction": {
+                        "type": "set_alarm",
+                        "hour": 6,
+                        "minute": 30,
+                        "label": "Gym"
+                      }
+                    }
+                    """.trimIndent()
+                )
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "reply": "Flashlight turned on.",
+                      "deviceAction": {
+                        "type": "toggle_flashlight",
+                        "enabled": true
+                      }
+                    }
+                    """.trimIndent()
+                )
+        )
+        server.start()
+
+        try {
+            val api = NashaAiApiService(endpointUrl = server.url("/").toString())
+
+            val alarmOutcome = api.sendMessage("Set an alarm for 6:30 AM labeled Gym")
+            assertTrue(alarmOutcome is NashaAiApiService.ApiOutcome.Success)
+            val alarmSuccess = alarmOutcome as NashaAiApiService.ApiOutcome.Success
+            assertEquals("Alarm set for 6:30 AM.", alarmSuccess.reply)
+            assertEquals("set_alarm", alarmSuccess.deviceAction?.type)
+            assertEquals(6, alarmSuccess.deviceAction?.hour)
+            assertEquals(30, alarmSuccess.deviceAction?.minute)
+            assertEquals("Gym", alarmSuccess.deviceAction?.label)
+
+            val torchOutcome = api.sendMessage("Turn on the flashlight")
+            assertTrue(torchOutcome is NashaAiApiService.ApiOutcome.Success)
+            val torchSuccess = torchOutcome as NashaAiApiService.ApiOutcome.Success
+            assertEquals("toggle_flashlight", torchSuccess.deviceAction?.type)
+            assertEquals(true, torchSuccess.deviceAction?.enabled)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun viewModel_executesDeviceActionAndHandlesFailureOrContactsPermission() = runTest {
+        val fakeSpeech = FakeSpeechClient()
+        val fakeTts = FakeTtsClient()
+        val executedActions = mutableListOf<DeviceActionCommand>()
+        var nextActionResult: DeviceActionExecutionResult = DeviceActionExecutionResult.Executed()
+        var nextRepoAction = DeviceActionCommand(type = "set_alarm", hour = 6, minute = 30, label = "Gym")
+        var nextRepoReply = "Alarm set for 6:30 AM."
+
+        val fakeExecutor = DeviceActionExecutor { action ->
+            executedActions.add(action)
+            nextActionResult
+        }
+
+        val viewModel = VoiceAssistantViewModel(
+            repository = FakeAssistantRepository { _, _ ->
+                NashaAiResult.Success(reply = nextRepoReply, deviceAction = nextRepoAction)
+            },
+            voiceSettingsProvider = FakeVoiceSettingsProvider(VoiceSettings()),
+            speechClient = fakeSpeech,
+            ttsClient = fakeTts,
+            happyResetDelayMs = 0L,
+            deviceActionExecutor = fakeExecutor
+        )
+        viewModel.syncPermissionState(granted = true, shouldShowRationale = false, hasRequestedBefore = true)
+
+        // 1. Successful execution speaks backend confirmation
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Set an alarm for 6:30 AM labeled Gym")
+        advanceUntilIdle()
+        assertEquals(1, executedActions.size)
+        assertEquals("set_alarm", executedActions[0].type)
+        assertEquals("Alarm set for 6:30 AM.", fakeTts.lastSpokenText)
+        fakeTts.finishSpeaking()
+
+        // 2. Failed execution speaks error reason instead of falsely confirming
+        nextRepoAction = DeviceActionCommand(type = "open_app", appName = "UnknownApp")
+        nextRepoReply = "Opening UnknownApp."
+        nextActionResult = DeviceActionExecutionResult.Failed("I couldn't find UnknownApp installed on this device.")
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Open UnknownApp")
+        advanceUntilIdle()
+        assertEquals("I couldn't find UnknownApp installed on this device.", fakeTts.lastSpokenText)
+        fakeTts.finishSpeaking()
+
+        // 3. NeedsContactsPermission sets pending action, then retries when granted
+        val callAction = DeviceActionCommand(type = "make_call", contactName = "Mom")
+        nextRepoAction = callAction
+        nextRepoReply = "Calling Mom."
+        nextActionResult = DeviceActionExecutionResult.NeedsContactsPermission(callAction)
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Call Mom")
+        advanceUntilIdle()
+        assertEquals(callAction, viewModel.uiState.value.pendingContactsPermissionAction)
+        assertTrue(fakeTts.lastSpokenText?.contains("Contacts permission") == true)
+        fakeTts.finishSpeaking()
+
+        nextActionResult = DeviceActionExecutionResult.Executed("Calling Mom now.")
+        viewModel.onContactsPermissionResult(granted = true)
+        assertNull(viewModel.uiState.value.pendingContactsPermissionAction)
+        assertEquals(4, executedActions.size)
+        assertEquals("Calling Mom now.", fakeTts.lastSpokenText)
+        fakeTts.finishSpeaking()
+
+        // 4. Denied contacts permission clears pending action and informs user
+        nextActionResult = DeviceActionExecutionResult.NeedsContactsPermission(callAction)
+        viewModel.onMicButtonClicked()
+        fakeSpeech.emitFinal("Call Mom")
+        advanceUntilIdle()
+        fakeTts.finishSpeaking()
+        viewModel.onContactsPermissionResult(granted = false)
+        assertNull(viewModel.uiState.value.pendingContactsPermissionAction)
+        assertTrue(fakeTts.lastSpokenText?.contains("denied") == true)
+    }
+
+    @Test
+    fun voiceSettingsProvider_generatesAndPersistsStableProfileId() {
+        val prefs = InMemorySharedPreferences()
+        val provider = SharedPrefsVoiceSettingsProvider(prefs)
+
+        val first = provider.getOrCreateProfileId()
+        val second = provider.getOrCreateProfileId()
+
+        assertTrue(first.isNotBlank())
+        assertEquals(first, second)
+    }
+
+    @Test
+    fun repository_forwardsOptionalProfileIdWithoutBreakingDefaultPayload() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"reply":"Please tell me your state or city so I can suggest food popular in your region."}""")
+        )
+        server.start()
+
+        try {
+            val repo = NashaAiRepository(
+                apiService = NashaAiApiService(endpointUrl = server.url("/").toString()),
+                isNetworkAvailable = { true }
+            )
+
+            val result = repo.sendMessage(
+                message = "What should I eat for breakfast?",
+                sessionHistory = emptyList(),
+                memoryContext = "",
+                profileId = "user-profile-123"
+            )
+            assertTrue(result is NashaAiResult.Success)
+            val recorded = server.takeRequest()
+            val sentJson = JSONObject(recorded.body.readUtf8())
+            assertEquals("What should I eat for breakfast?", sentJson.getString("message"))
+            assertEquals("user-profile-123", sentJson.getString("profileId"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun repository_surfacesCloudflareNeuronQuotaErrorClearly() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(502)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"Workers AI binding failed: 4006: you have used up your daily free allocation of 10,000 neurons."}""")
+        )
+        server.start()
+
+        try {
+            val repo = NashaAiRepository(
+                apiService = NashaAiApiService(endpointUrl = server.url("/").toString()),
+                isNetworkAvailable = { true }
+            )
+            val result = repo.sendMessage("Hello")
+            assertTrue(result is NashaAiResult.Error)
+            val err = result as NashaAiResult.Error
+            assertTrue(err.userMessage.contains("10,000 neurons"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
     // ------------------------------------------------------------
     // Test fakes
     // ------------------------------------------------------------
@@ -451,6 +790,7 @@ class VoiceAssistantTest {
 
     private class FakeTtsClient : TtsClient {
         var lastSpokenText: String? = null
+        var lastSettings: VoiceSettings? = null
         var stopped = false
         var shutdownCalled = false
         private var pendingOnDone: (() -> Unit)? = null
@@ -468,6 +808,7 @@ class VoiceAssistantTest {
         ) {
             stopped = false
             lastSpokenText = text
+            lastSettings = settings
             pendingOnDone = onDone
             onStart()
         }
