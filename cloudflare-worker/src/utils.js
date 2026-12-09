@@ -88,7 +88,30 @@ export function redactSecrets(input, env = {}) {
   let text = typeof input === "string" ? input : JSON.stringify(input ?? "");
   if (!text) return "";
 
-  const candidates = [env?.GEMINI_API_KEY, env?.Nasha_Assistant];
+  const candidates = [
+    env?.GEMINI_API_KEY,
+    env?.Nasha_Assistant,
+    env?.APIFY_API_TOKEN,
+    env?.APIFY_TOKEN,
+    env?.AMAZON_CREDENTIAL_SECRET,
+    env?.FLIPKART_AFFILIATE_TOKEN,
+    env?.REDBUS_API_KEY,
+    env?.REDBUS_CONSUMER_SECRET,
+    env?.RAIL_API_KEY,
+    env?.MOVIE_PROVIDER_API_KEY,
+    env?.ZEPTO_API_KEY,
+    env?.BLINKIT_API_KEY,
+    env?.INSTAMART_API_KEY,
+    env?.ZOMATO_PARTNER_API_KEY,
+    env?.GOOGLE_PLACES_API_KEY,
+    env?.ACCOUNT_TOKEN_ENCRYPTION_KEY,
+    env?.SUPABASE_SECRET_KEY,
+    env?.SUPABASE_SERVICE_ROLE_KEY,
+    env?.SUPABASE_PUBLISHABLE_KEY,
+    env?.SUPABASE_DB_URL,
+    env?.SUPABASE_ACCESS_TOKEN,
+    env?.ADMIN_DASHBOARD_TOKEN
+  ];
   for (const secret of candidates) {
     if (typeof secret === "string" && secret.trim().length >= 4) {
       text = text.split(secret.trim()).join("[REDACTED]");
@@ -97,8 +120,13 @@ export function redactSecrets(input, env = {}) {
 
   return text
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]")
+    .replace(/apify_api_[0-9A-Za-z_-]{16,}/g, "[REDACTED_APIFY_TOKEN]")
+    .replace(/sb_secret_[0-9A-Za-z_-]{12,}/g, "[REDACTED_SUPABASE_SECRET]")
+    .replace(/sbp_[0-9A-Za-z_-]{16,}/g, "[REDACTED_SUPABASE_TOKEN]")
+    .replace(/postgresql:\/\/[^\s"']+/gi, "[REDACTED_DB_URL]")
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[REDACTED]")
-    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]");
+    .replace(/([?&](?:key|token)=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/("(?:access_token|refresh_token|code_verifier|client_secret|deviceSecret|apifyToken|supabaseSecretKey)"\s*:\s*")[^"]+"/gi, '$1[REDACTED]"');
 }
 
 export async function fetchWithTimeout(

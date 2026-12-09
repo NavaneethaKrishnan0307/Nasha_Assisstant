@@ -19,10 +19,27 @@ android {
 
         testInstrumentationRunner =
             "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+    }
+
+    buildTypes {
+        release {
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
     }
 
     buildFeatures {
         compose = true
+    }
+
+    androidResources {
+        noCompress += listOf("wav")
     }
 
     compileOptions {
@@ -61,6 +78,12 @@ dependencies {
 
     // Networking (Cloudflare Worker AI client)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // On-device Kokoro-82M neural TTS (sherpa-onnx) + archive extraction
+    implementation("com.github.k2-fsa:sherpa-onnx:v1.13.5") {
+        exclude(group = "com.github.k2-fsa.sherpa-onnx", module = "sherpa-onnx-jvm")
+    }
+    implementation("org.apache.commons:commons-compress:1.28.0")
 
     // Tests
     testImplementation("junit:junit:4.13.2")

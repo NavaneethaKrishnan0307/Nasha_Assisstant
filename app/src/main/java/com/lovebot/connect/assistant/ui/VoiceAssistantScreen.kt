@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,12 +39,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.ManageAccounts
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Stop
@@ -57,6 +62,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,15 +71,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateSetOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -84,10 +98,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lovebot.connect.LoveBot
+import com.lovebot.connect.accounts.ui.openOfficialCustomTab
 import com.lovebot.connect.assistant.model.AssistantMessage
 import com.lovebot.connect.assistant.model.AssistantPhase
 import com.lovebot.connect.assistant.model.MessageRole
 import com.lovebot.connect.assistant.model.MicPermissionState
+import com.lovebot.connect.assistant.model.ProviderActionLink
 import com.lovebot.connect.assistant.model.VoiceAssistantUiState
 import com.lovebot.connect.assistant.viewmodel.VoiceAssistantViewModel
 import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
@@ -95,7 +111,8 @@ import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
 @Composable
 fun VoiceAssistantScreen(
     isDarkMode: Boolean,
-    onBackClick: () -> Unit
+    onBackClick: () -> Unit,
+    onOpenAccountsClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -170,12 +187,15 @@ fun VoiceAssistantScreen(
         syncMicPermissionFromSystem()
     }
 
+    val autoOpenedMessageIds = remember { mutableStateSetOf<String>() }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     viewModel.refreshCapabilitiesAndSettings()
                     syncMicPermissionFromSystem()
+                    viewModel.onReturnedFromProviderApp()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     viewModel.onScreenExit()
@@ -187,6 +207,21 @@ fun VoiceAssistantScreen(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             viewModel.onScreenExit()
+        }
+    }
+
+    val openProviderAction: (ProviderActionLink) -> Unit = { action ->
+        if (openProviderUrl(context, action.url)) {
+            viewModel.markProviderOpened(action)
+        }
+    }
+
+    val latestMessage = uiState.messages.lastOrNull()
+    LaunchedEffect(latestMessage?.id) {
+        val msg = latestMessage ?: return@LaunchedEffect
+        val action = msg.richPayload?.providerAction ?: return@LaunchedEffect
+        if (action.autoOpen && autoOpenedMessageIds.add(msg.id)) {
+            openProviderAction(action)
         }
     }
 
@@ -228,7 +263,11 @@ fun VoiceAssistantScreen(
             } else {
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
-        }
+        },
+        onSendPrompt = { prompt -> viewModel.submitUserPrompt(prompt) },
+        onOpenProviderUrl = openProviderAction,
+        onConfirmProviderBooking = { completed -> viewModel.confirmOrDismissProviderReturn(completed) },
+        onOpenAccountsClick = onOpenAccountsClick
     )
 }
 
@@ -242,7 +281,11 @@ private fun VoiceAssistantContent(
     onStopSpeaking: () -> Unit,
     onDismissError: () -> Unit,
     onClearConversation: () -> Unit,
-    onRequestPermission: () -> Unit
+    onRequestPermission: () -> Unit,
+    onSendPrompt: (String) -> Unit,
+    onOpenProviderUrl: (ProviderActionLink) -> Unit,
+    onConfirmProviderBooking: (Boolean) -> Unit,
+    onOpenAccountsClick: (() -> Unit)? = null
 ) {
     val backgroundColor = if (isDarkMode) Color(0xFF171321) else Color(0xFFF5F0FF)
     val surfaceColor = if (isDarkMode) Color(0xFF292337) else Color.White
@@ -259,12 +302,16 @@ private fun VoiceAssistantContent(
         }
     }
 
+    var typedMessage by rememberSaveable { mutableStateOf("") }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(backgroundColor)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
         // Top Header
@@ -289,21 +336,34 @@ private fun VoiceAssistantContent(
                         fontWeight = FontWeight.Bold,
                         color = textColor
                     )
+                    val voiceLabel = uiState.voiceSettings.selectedVoiceName
+                        .ifBlank { uiState.voiceSettings.persona }
                     Text(
-                        text = "${uiState.voiceSettings.languageName} · ${uiState.voiceSettings.persona}",
+                        text = "${uiState.voiceSettings.languageName} · $voiceLabel",
                         fontSize = 12.sp,
                         color = primaryColor
                     )
                 }
             }
 
-            if (uiState.messages.isNotEmpty()) {
-                IconButton(onClick = onClearConversation) {
-                    Icon(
-                        imageVector = Icons.Filled.DeleteSweep,
-                        contentDescription = "Clear session chat",
-                        tint = primaryColor
-                    )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (onOpenAccountsClick != null) {
+                    IconButton(onClick = onOpenAccountsClick) {
+                        Icon(
+                            imageVector = Icons.Filled.ManageAccounts,
+                            contentDescription = "Account Connections",
+                            tint = primaryColor
+                        )
+                    }
+                }
+                if (uiState.messages.isNotEmpty()) {
+                    IconButton(onClick = onClearConversation) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteSweep,
+                            contentDescription = "Clear session chat",
+                            tint = primaryColor
+                        )
+                    }
                 }
             }
         }
@@ -326,7 +386,7 @@ private fun VoiceAssistantContent(
                     expression = uiState.robotExpression,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
+                        .height(148.dp)
                 )
 
                 Text(
@@ -483,7 +543,7 @@ private fun VoiceAssistantContent(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Tap the microphone to talk with ${uiState.voiceSettings.botName}",
+                        text = "Tap the mic or type below to chat with ${uiState.voiceSettings.botName}",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium,
                         color = textColor,
@@ -491,7 +551,7 @@ private fun VoiceAssistantContent(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Your voice is transcribed locally and sent to LoveBot AI. Replies are spoken using your Voice & Speech settings.",
+                        text = "Speak or type your request below. ${uiState.voiceSettings.botName} responds on screen and speaks replies using your Voice & Speech settings.",
                         fontSize = 12.sp,
                         color = secondaryTextColor,
                         textAlign = TextAlign.Center,
@@ -516,14 +576,55 @@ private fun VoiceAssistantContent(
                             surfaceColor = surfaceColor,
                             primaryColor = primaryColor,
                             textColor = textColor,
-                            borderColor = borderColor
+                            borderColor = borderColor,
+                            isSendingRequest = uiState.isSendingRequest,
+                            onSendPrompt = onSendPrompt,
+                            onOpenProviderUrl = onOpenProviderUrl
                         )
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        uiState.pendingProviderReturnVerification?.let { pendingProvider ->
+            Spacer(modifier = Modifier.height(8.dp))
+            ProviderReturnConfirmationBanner(
+                providerAction = pendingProvider,
+                activeBookingState = uiState.activeBookingState,
+                isDarkMode = isDarkMode,
+                surfaceColor = surfaceColor,
+                primaryColor = primaryColor,
+                textColor = textColor,
+                borderColor = borderColor,
+                onConfirmCompleted = { onConfirmProviderBooking(true) },
+                onDismissNotCompleted = { onConfirmProviderBooking(false) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Chat Typing Input Bar
+        ChatInputBar(
+            value = typedMessage,
+            onValueChange = { typedMessage = it },
+            botName = uiState.voiceSettings.botName,
+            isSendingRequest = uiState.isSendingRequest,
+            isDarkMode = isDarkMode,
+            surfaceColor = surfaceColor,
+            primaryColor = primaryColor,
+            textColor = textColor,
+            borderColor = borderColor,
+            onSend = {
+                val trimmed = typedMessage.trim()
+                if (trimmed.isNotEmpty() && !uiState.isSendingRequest) {
+                    typedMessage = ""
+                    keyboardController?.hide()
+                    onSendPrompt(trimmed)
+                }
+            }
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Voice Control Dock
         VoiceControlDock(
@@ -539,6 +640,85 @@ private fun VoiceAssistantContent(
 }
 
 @Composable
+private fun ChatInputBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    botName: String,
+    isSendingRequest: Boolean,
+    isDarkMode: Boolean,
+    surfaceColor: Color,
+    primaryColor: Color,
+    textColor: Color,
+    borderColor: Color,
+    onSend: () -> Unit
+) {
+    val canSend = value.trim().isNotEmpty() && !isSendingRequest
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.weight(1f),
+            placeholder = {
+                Text(
+                    text = "Type a message to $botName...",
+                    fontSize = 14.sp,
+                    color = textColor.copy(alpha = 0.55f)
+                )
+            },
+            singleLine = false,
+            maxLines = 3,
+            shape = RoundedCornerShape(24.dp),
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.Sentences,
+                imeAction = ImeAction.Send
+            ),
+            keyboardActions = KeyboardActions(
+                onSend = {
+                    if (canSend) {
+                        onSend()
+                    }
+                }
+            ),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = surfaceColor,
+                unfocusedContainerColor = surfaceColor,
+                focusedBorderColor = primaryColor,
+                unfocusedBorderColor = borderColor,
+                focusedTextColor = textColor,
+                unfocusedTextColor = textColor,
+                cursorColor = primaryColor
+            )
+        )
+
+        IconButton(
+            onClick = onSend,
+            enabled = canSend,
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(
+                    if (canSend) primaryColor else primaryColor.copy(alpha = 0.25f)
+                )
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.Send,
+                contentDescription = "Send message",
+                tint = if (canSend) {
+                    if (isDarkMode) Color(0xFF241934) else Color.White
+                } else {
+                    textColor.copy(alpha = 0.45f)
+                },
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun ConversationBubble(
     message: AssistantMessage,
     botName: String,
@@ -546,54 +726,75 @@ private fun ConversationBubble(
     surfaceColor: Color,
     primaryColor: Color,
     textColor: Color,
-    borderColor: Color
+    borderColor: Color,
+    isSendingRequest: Boolean,
+    onSendPrompt: (String) -> Unit,
+    onOpenProviderUrl: (ProviderActionLink) -> Unit
 ) {
     val isUser = message.role == MessageRole.USER
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+    Column(
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Surface(
-            modifier = Modifier.widthIn(max = 300.dp),
-            shape = RoundedCornerShape(
-                topStart = 18.dp,
-                topEnd = 18.dp,
-                bottomStart = if (isUser) 18.dp else 4.dp,
-                bottomEnd = if (isUser) 4.dp else 18.dp
-            ),
-            color = if (isUser) {
-                primaryColor
-            } else {
-                surfaceColor
-            },
-            border = if (isUser) null else BorderStroke(1.dp, borderColor),
-            tonalElevation = 1.dp
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+            Surface(
+                modifier = Modifier.widthIn(max = 300.dp),
+                shape = RoundedCornerShape(
+                    topStart = 18.dp,
+                    topEnd = 18.dp,
+                    bottomStart = if (isUser) 18.dp else 4.dp,
+                    bottomEnd = if (isUser) 4.dp else 18.dp
+                ),
+                color = if (isUser) {
+                    primaryColor
+                } else {
+                    surfaceColor
+                },
+                border = if (isUser) null else BorderStroke(1.dp, borderColor),
+                tonalElevation = 1.dp
             ) {
-                Text(
-                    text = if (isUser) "You" else botName,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isUser) {
-                        if (isDarkMode) Color(0xFF241934) else Color.White.copy(alpha = 0.9f)
-                    } else {
-                        primaryColor
-                    }
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = message.text,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    color = if (isUser) {
-                        if (isDarkMode) Color(0xFF241934) else Color.White
-                    } else {
-                        textColor
-                    }
-                )
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = if (isUser) "You" else botName,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isUser) {
+                            if (isDarkMode) Color(0xFF241934) else Color.White.copy(alpha = 0.9f)
+                        } else {
+                            primaryColor
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = message.text,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = if (isUser) {
+                            if (isDarkMode) Color(0xFF241934) else Color.White
+                        } else {
+                            textColor
+                        }
+                    )
+                }
             }
+        }
+
+        if (!isUser && message.richPayload != null && message.richPayload.hasAnyVisualContent) {
+            AssistantRichPayloadView(
+                payload = message.richPayload,
+                isDarkMode = isDarkMode,
+                surfaceColor = surfaceColor,
+                primaryColor = primaryColor,
+                textColor = textColor,
+                borderColor = borderColor,
+                isSendingRequest = isSendingRequest,
+                onSendPrompt = onSendPrompt,
+                onOpenProviderUrl = onOpenProviderUrl
+            )
         }
     }
 }
@@ -721,11 +922,11 @@ private fun VoiceControlDock(
     Text(
         text = when {
             isListening -> "Listening... tap Cancel or Stop when done"
-            isThinking -> "Asking ${uiState.voiceSettings.botName}..."
+            isThinking -> "${uiState.voiceSettings.botName} is working on your response, please wait..."
             isSpeaking -> "Speaking reply · tap Mic to interrupt or Stop"
             uiState.micPermissionState == MicPermissionState.PERMANENTLY_DENIED ->
                 "Tap Mic to open App Settings and enable Microphone"
-            else -> "Tap Mic to speak"
+            else -> "Tap Mic to speak or type above"
         },
         modifier = Modifier.fillMaxWidth(),
         textAlign = TextAlign.Center,
@@ -735,9 +936,9 @@ private fun VoiceControlDock(
 }
 
 private fun statusLabelFor(state: VoiceAssistantUiState): String = when (state.phase) {
-    AssistantPhase.IDLE -> "Ready to listen, ${state.voiceSettings.userNickname}"
+    AssistantPhase.IDLE -> "Ready to chat, ${state.voiceSettings.userNickname}"
     AssistantPhase.LISTENING -> "Listening to you..."
-    AssistantPhase.THINKING -> "Thinking about your message..."
+    AssistantPhase.THINKING -> "Finding live results, please wait..."
     AssistantPhase.SPEAKING -> "${state.voiceSettings.botName} is speaking..."
     AssistantPhase.HAPPY -> "Happy to chat!"
     AssistantPhase.ERROR -> "Couldn't complete that turn"
@@ -754,4 +955,8 @@ private fun openAppSettings(context: Context) {
         context.startActivity(intent)
     } catch (_: Exception) {
     }
+}
+
+private fun openProviderUrl(context: Context, rawUrl: String): Boolean {
+    return openOfficialCustomTab(context, rawUrl)
 }

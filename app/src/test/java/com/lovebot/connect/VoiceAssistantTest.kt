@@ -19,6 +19,7 @@ import com.lovebot.connect.assistant.voice.SpeechCallbacks
 import com.lovebot.connect.assistant.voice.SpeechClient
 import com.lovebot.connect.assistant.voice.TtsClient
 import com.lovebot.connect.assistant.voice.VoiceSettingsProvider
+import com.lovebot.connect.assistant.voice.cleanBotSpeechText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -34,6 +35,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -729,6 +731,121 @@ class VoiceAssistantTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun cleanBotSpeechText_stripsSlashesStarsOperatorsUrlsAndNonEnglish() {
+        val raw = "**Amazon India**: ₹1,299 (20% off) | [Buy](https://www.amazon.in/dp/B0123) - AC/Non-AC 2*3+4=10 <tag> #deal @home வணக்கம் नमस्ते 🤖"
+        val cleaned = cleanBotSpeechText(raw)
+
+        assertTrue(cleaned.contains("Amazon India"))
+        assertTrue(cleaned.contains("rupees 1,299"))
+        assertTrue(cleaned.contains("20 percent off"))
+        assertTrue(cleaned.contains("AC Non AC"))
+        assertTrue(cleaned.contains("2 3 4 10"))
+        assertFalse(cleaned.contains("/"))
+        assertFalse(cleaned.contains("*"))
+        assertFalse(cleaned.contains("+"))
+        assertFalse(cleaned.contains("="))
+        assertFalse(cleaned.contains("<"))
+        assertFalse(cleaned.contains(">"))
+        assertFalse(cleaned.contains("|"))
+        assertFalse(cleaned.contains("#"))
+        assertFalse(cleaned.contains("@"))
+        assertFalse(cleaned.contains("https"))
+        assertFalse(cleaned.contains("🤖"))
+        assertFalse(cleaned.contains("வணக்கம்"))
+        assertFalse(cleaned.contains("नमस्ते"))
+        assertTrue(cleaned.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in ".,?!': \n\r\t" })
+    }
+
+    @Test
+    fun cleanBotSpeechText_returnsEmptyWhenOnlySymbolsOrNonEnglish() {
+        assertEquals("", cleanBotSpeechText("/ * + = - < > | ~ ^ _ # @ & % 🤖 வணக்கம்"))
+    }
+
+    @Test
+    fun apiService_defaultOkHttpClientWaitsForSlowResponses() {
+        val client = NashaAiApiService.defaultOkHttpClient()
+        assertTrue(client.readTimeoutMillis >= 120_000)
+        assertTrue(client.callTimeoutMillis >= 130_000)
+    }
+
+    @Test
+    fun viewModel_submitUserPromptAllowsTypingChatMessages() = runTest {
+        val fakeSpeech = FakeSpeechClient()
+        val fakeTts = FakeTtsClient()
+        val fakeRepo = FakeAssistantRepository { prompt, _ ->
+            NashaAiResult.Success("Typed reply for: $prompt")
+        }
+        val viewModel = VoiceAssistantViewModel(
+            repository = fakeRepo,
+            voiceSettingsProvider = FakeVoiceSettingsProvider(VoiceSettings()),
+            speechClient = fakeSpeech,
+            ttsClient = fakeTts,
+            happyResetDelayMs = 0L
+        )
+
+        viewModel.submitUserPrompt("   ")
+        assertTrue(viewModel.uiState.value.messages.isEmpty())
+
+        viewModel.submitUserPrompt("Find cheapest milk nearby")
+        advanceUntilIdle()
+
+        assertEquals(2, viewModel.uiState.value.messages.size)
+        assertEquals(MessageRole.USER, viewModel.uiState.value.messages[0].role)
+        assertEquals("Find cheapest milk nearby", viewModel.uiState.value.messages[0].text)
+        assertEquals(MessageRole.ASSISTANT, viewModel.uiState.value.messages[1].role)
+        assertEquals("Typed reply for: Find cheapest milk nearby", fakeTts.lastSpokenText)
+    }
+
+    @Test
+    fun viewModel_keepsThinkingExpressionUntilTtsAudioActuallyStarts() = runTest {
+        val fakeSpeech = FakeSpeechClient()
+        var pendingOnStart: (() -> Unit)? = null
+        var pendingOnDone: (() -> Unit)? = null
+        val delayedTts = object : TtsClient {
+            override fun initialize(onReady: (Boolean) -> Unit) = onReady(true)
+            override fun speak(
+                text: String,
+                settings: VoiceSettings,
+                onStart: () -> Unit,
+                onDone: () -> Unit,
+                onError: (String) -> Unit
+            ) {
+                pendingOnStart = onStart
+                pendingOnDone = onDone
+            }
+            override fun stop() = Unit
+            override fun shutdown() = Unit
+        }
+        val fakeRepo = FakeAssistantRepository { _, _ ->
+            NashaAiResult.Success("Here is a detailed paragraph response for your question.")
+        }
+        val viewModel = VoiceAssistantViewModel(
+            repository = fakeRepo,
+            voiceSettingsProvider = FakeVoiceSettingsProvider(VoiceSettings()),
+            speechClient = fakeSpeech,
+            ttsClient = delayedTts,
+            happyResetDelayMs = 0L
+        )
+
+        viewModel.submitUserPrompt("Tell me a paragraph")
+        advanceUntilIdle()
+
+        // Reply text is shown, but audio is still synthesizing -> mouth must stay in THINKING, not SPEAKING
+        assertEquals("Here is a detailed paragraph response for your question.", viewModel.uiState.value.lastAssistantReply)
+        assertEquals(AssistantPhase.THINKING, viewModel.uiState.value.phase)
+        assertEquals(RobotExpression.THINKING, viewModel.uiState.value.robotExpression)
+
+        // Once TTS audio begins playing -> SPEAKING triggers in sync with real sound
+        pendingOnStart?.invoke()
+        assertEquals(AssistantPhase.SPEAKING, viewModel.uiState.value.phase)
+        assertEquals(RobotExpression.SPEAKING, viewModel.uiState.value.robotExpression)
+
+        pendingOnDone?.invoke()
+        assertEquals(AssistantPhase.IDLE, viewModel.uiState.value.phase)
+        assertEquals(RobotExpression.IDLE, viewModel.uiState.value.robotExpression)
     }
 
     // ------------------------------------------------------------

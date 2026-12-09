@@ -9,15 +9,25 @@ import {
   parseIndianLocation,
   TOOL_TRIM_TTL_SECONDS
 } from "./preferenceStore.js";
+import {
+  isPureChennaiSuburbanPair,
+  resolveChennaiStation
+} from "./services/chennaiSuburbanService.js";
+import { PRIMARY_EIGHT_ACTORS } from "./services/apifyActorRegistry.js";
+import {
+  alignSpokenReplyWithRichPayload,
+  extractRichPayloadFromToolOutputs
+} from "./services/verification.js";
 import { coerceOptionalString, stripMarkdownForVoice } from "./utils.js";
 
 export const VOICE_SYSTEM_PROMPT = [
-  "You are Nasha, LoveBotConnect's personal voice assistant. Reply in concise, natural spoken sentences for TTS with no Markdown, asterisks, bullets, headings, or code; phrase units naturally.",
-  "Cite plain URLs/sources only when asked or from webSearch, recommendCosmetics, or compareProducts.",
-  "Never guess live date, time, weather, gold/stock prices, FX, holidays, product prices, or 2025+ facts; call all needed tools first with no filler text, and state tool failures honestly.",
-  "Use webSearch (2-5 keywords, no domains/dates) for gadgets, launches, news, product prices, or reviews; fetchWebpage for URLs; getWikiSummary only for broad encyclopedic topics.",
-  "Lifestyle: Fashion (suggestDressColors/recommendOutfit)—neutral gender/skin tone, give 2-3 ideas now and ask missing occasion/budget. Food (recommendMeals/searchRecipes)—if Saved food region exists, never ask location; exclude all allergies/dislikes; if FOOD_LOCATION_REQUIRED/EXPIRED, reply only 'Please tell me your state or city so I can suggest food popular in your region.' with no food. Cosmetics (recommendCosmetics/compareProducts)—neutral gender, cite live prices/URLs and ingredient fit, ask skin/hair type/budget, NO medical claims. Preferences (managePreferences)—confirm permission (confirmed=true) unless user asked to save/update/delete; never claim retraining.",
-  "Gold: default INR, state 24K & 22K per gram. Stocks/ETFs: state name, exchange, price, change/%, day & 52W range, and trend. Phone actions: call executeDeviceAction and confirm briefly."
+  "You are Nasha, LoveBotConnect's voice assistant. Reply in concise spoken sentences for TTS with no Markdown, asterisks, bullets, headings, or code; phrase units naturally.",
+  "For webSearch, recommendCosmetics, or compareProducts: summarize verified results only, cite title and plain URL, prefer official sites, explain disagreements.",
+  "Never guess live date, time, weather, gold/stock prices, FX, holidays, officials, sports, product prices, showtimes, seats, train/bus schedules, or grocery stock; call tools first or state unavailable.",
+  "Use webSearch (2-5 keywords, no domains) for live info; fetchWebpage for URLs; getWikiSummary only for static topics.",
+  "Fashion: neutral tone, 2-3 ideas, ask occasion/budget. Food: if Saved food region exists, never ask location; exclude allergies; if FOOD_LOCATION_REQUIRED/EXPIRED, reply only 'Please tell me your state or city so I can suggest food popular in your region.'. Cosmetics: cite live prices/URLs, NO medical claims. Preferences: confirm (confirmed=true) unless asked to change; never claim retraining.",
+  "Assisted Booking (Movies/Trains/Buses/Zomato) & Comparison (Amazon/Flipkart/Myntra/Meesho/Zepto/Blinkit/Instamart): use Asia/Kolkata dates (reject past); default 2 tickets with girlfriend/partner; ask only missing city/movie/pincode; match exact variant/size; never fabricate prices/seats/times or price history; require confirmed=true before open*Booking/openZomatoRestaurant. Keep spoken reply short.",
+  "Gold: INR 24K/22K per gram. Stocks: name, exchange, price, change/%, day & 52W range, trend. Phone: call executeDeviceAction."
 ].join(" ");
 
 const DATE_TIME_NEGATIVE_GUARD =
@@ -95,14 +105,14 @@ const DEVICE_ACTION_POSITIVE_PATTERNS = [
   /^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+(?:lovebot|nasha)[,\s]+)?(?:call|dial|phone|ring)\s+(?!me\b|you\b|this\b|that\b|it\b|back\b|out\b|off\b|for\b|on\b|in\b)[a-z0-9+][a-z0-9\s+.-]{1,35}$/i,
   /\b(?:send\s+(?:a\s+|an\s+)?(?:whatsapp|sms|text)\b|whatsapp\s+(?!is\b|was\b|works\b|meaning\b)[a-z0-9+]+\b|(?:send|text)\s+[a-z0-9+]+\s+(?:on\s+whatsapp|via\s+sms|saying|that)\b)/i,
   /\b(?:remind\s+me\s+(?:to|at|on|in|tomorrow|today)|(?:set|add|create|schedule)\s+(?:a\s+|an\s+)?(?:calendar\s+)?(?:reminder|event|meeting|appointment))\b/i,
-  /^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+(?:lovebot|nasha)[,\s]+)?(?:open|launch)\s+(?!the\s+webpage|a\s+webpage|a\s+technical\s+article|an?\s+article|https?:\/\/|the\s+url|the\s+link|the\s+website)[a-z0-9][a-z0-9\s.+&-]{1,30}(?:\s+app)?$/i,
+  /^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+(?:lovebot|nasha)[,\s]+)?(?:open|launch)\s+(?!the\s+webpage|a\s+webpage|a\s+technical\s+article|an?\s+article|https?:\/\/|the\s+url|the\s+link|the\s+website|the\s+booking|official\s+booking|booking\s+page|provider\s+page|ticket\s+page|movie\s+booking|train\s+booking|bus\s+booking|zomato\s+page)[a-z0-9][a-z0-9\s.+&-]{1,30}(?:\s+app)?$/i,
   /\b(?:turn|switch)\s+(?:on|off)\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash|wi-?fi|bluetooth)\b/i,
   /\b(?:toggle|enable|disable)\s+(?:the\s+|my\s+)?(?:flashlight|torch|wi-?fi|bluetooth)\b/i,
   /\b(?:open|show)\s+(?:the\s+|my\s+)?(?:wi-?fi|bluetooth)\s+settings\b/i
 ];
 
 const TIER2_CLAUSE_INTENT_SIGNAL =
-  /\b(?:holiday|holidays|define|definition|meaning|wiki|wikipedia|who\s+is|who\s+was|convert|currency|exchange\s+rate|news|search|latest|recent|analyze|analyse|compare|tell\s+me\s+about|what\s+(?:is|are|was|were)|how\s+(?:does|do|did|is|are|much|many)|why\s+(?:is|are|do|does|did)|explain|outfit|dress|shirt|trousers|wear|colou?r\s+combination|breakfast|lunch|dinner|snack|meal|recipe|eat|skincare|face\s*wash|moisturi[sz]er|sunscreen|serum|shampoo|conditioner|cosmetic|grooming|preference|allerg(?:y|ies)|interesting|space|fact)\b/i;
+  /\b(?:holiday|holidays|define|definition|meaning|wiki|wikipedia|who\s+is|who\s+was|convert|currency|exchange\s+rate|news|search|latest|recent|analyze|analyse|compare|tell\s+me\s+about|what\s+(?:is|are|was|were)|how\s+(?:does|do|did|is|are|much|many)|why\s+(?:is|are|do|does|did)|explain|outfit|dress|shirt|trousers|wear|colou?r\s+combination|breakfast|lunch|dinner|snack|meal|recipe|eat|skincare|face\s*wash|moisturi[sz]er|sunscreen|serum|shampoo|conditioner|cosmetic|grooming|preference|allerg(?:y|ies)|interesting|space|fact|movies?|theatres?|cinemas?|showtimes?|trains?|irctc|buses?|redbus|amazon|flipkart|myntra|meesho|zepto|blinkit|instamart|zomato|restaurants?|price\s+(?:history|trend)|track\s+price|connected\s+accounts?|account\s+connections?|oauth|provider\s+capabilit(?:y|ies))\b/i;
 
 function stripNegativePhrase(text, guardRegex) {
   return text.replace(new RegExp(guardRegex.source, "gi"), " ");
@@ -220,7 +230,13 @@ const WEBPAGE_BROWSE_INTENT_PATTERN =
   /\b(?:open\s+(?:the\s+|an?\s+|[\w.-]+\s+)*(?:website|webpage|page|site|docs|documentation|datasheet|article|url|link)|visit\s+(?:the\s+|an?\s+|[\w.-]+\s+)*(?:website|webpage|page|site|article)|read\s+(?:an?\s+|the\s+)?(?:article|webpage|page|datasheet|documentation)|find\s+(?:a|an|the)?\s*(?:technical\s+)?(?:webpage|website|page|article)|comparison\s+table|extract\s+(?:.*headings|the\s+table)|follow\s+.*links|check\s+(?:its|the)\s+official\s+(?:pricing|website|page|specs)|official\s+(?:product\s+page|website|datasheet|pricing\s+page)|three\s+(?:websites|sources|reliable\s+news)|compare\s+(?:at\s+least\s+)?three\s+sources)\b/i;
 
 const REALTIME_SEARCH_INTENT_PATTERN =
-  /\b(?:today'?s\s+top\s+.*(?:news|headlines)|latest\s+(?:news|updates|developments|launches|releases)|current\s+(?:price|version|requirements)|launch\s+price\s+of|latest\s+stable\s+\w+\s+version)\b/i;
+  /\b(?:today'?s\s+(?:top\s+)?(?:[\w.-]+\s+){0,3}(?:news|headlines|updates|results|scores)|(?:latest|recent|current|breaking|live)\s+(?:[\w.-]+\s+){0,4}(?:news|headlines?|updates?|developments?|launches?|releases?|announcements?|results?|scores?|standings?|winners?|champions?|schedule|fixtures?|availability)|(?:latest|current|newest|recent|today'?s|launch)\s+(?:stable\s+)?(?:[\w.-]+\s+){0,3}(?:version|versions|release|os|price|prices|pricing|cost|requirements?)|(?:price|cost)\s+of\s+(?:a\s+|an\s+|the\s+)?(?!gold\b|silver\b|water\b|electricity\b|freedom\b)[\w\s.+-]{2,45}\b(?:in\s+india|phone|smartphone|mobile|laptop|tablet|watch|tv|earbuds?|headphones?|camera|gpu|console|samsung|galaxy|pixel|iphone|oneplus|xiaomi|redmi|vivo|oppo|realme|nothing|motorola|today|now|202\d)|(?:who\s+won|winner\s+of|winners?\s+of|champion\s+of|score\s+of|scores?\s+for|result\s+of|results?\s+of)\s+(?:the\s+)?(?:latest|recent|last|current|today'?s|yesterday'?s|202\d)|(?:ipl|world\s+cup|fifa|champions\s+league|t20|odi|test\s+match|cricket\s+match|premier\s+league|olympics|wimbledon|grand\s+slam)\b.*\b(?:won|winner|winners|champion|score|scores|result|results|news|latest|update|updates|schedule|standing|standings|final)|(?:latest|current|today'?s|yesterday'?s|live)\b.*\b(?:ipl|world\s+cup|fifa|champions\s+league|cricket|football|tennis|match|matches|tournament))\b/i;
+
+const HISTORICAL_OR_STATIC_OFFICE_GUARD =
+  /\b(?:who\s+(?:was|were)|first|second|third|former|previous|ex-|founder|invented|discovered|wrote|meaning\s+of|define|definition\s+of|role\s+of|powers?\s+of|duties\s+of|salary\s+of|qualification|eligibility|how\s+is\s+(?:the\s+)?(?:chief\s+minister|prime\s+minister|president|governor)\s+elected)\b/i;
+
+const LIVE_OFFICEHOLDER_PATTERN =
+  /\b(?:(?:current|present|incumbent|sitting|new|newly\s+elected|acting)\s+(?:chief\s+minister|cm|prime\s+minister|pm|governor|president|vice\s+president|deputy\s+(?:cm|chief\s+minister)|minister|home\s+minister|finance\s+minister|defence\s+minister|defense\s+minister|foreign\s+minister|external\s+affairs\s+minister|chief\s+justice|speaker|mayor|chancellor|ceo|chairman|chairperson)|who\s+is\s+(?:the\s+)?(?:(?:current|present|new|newly\s+elected|acting)\s+)?(?:chief\s+minister|cm|prime\s+minister|pm|governor|president|vice\s+president|deputy\s+(?:cm|chief\s+minister)|(?:home|finance|defence|defense|foreign|external\s+affairs|health|education|railway|it)\s+minister|chief\s+justice|speaker|mayor|ceo|rbi\s+governor|governor\s+of\s+rbi)\b)/i;
 
 const FASHION_COLOR_INTENT_PATTERN =
   /\b(?:dress\s+colou?r|shirt\s+colou?r|outfit\s+colou?r|what\s+colou?r\s+(?:should\s+i\s+wear|shirt|dress|top|kurta|saree)|colou?r\s+combination|matching\s+(?:colou?r|shirt|trousers|pants|shoes|accessories)|suggest\s+(?:a\s+|some\s+)?(?:good\s+)?(?:dress|shirt|outfit)\s+colou?rs?)\b/i;
@@ -250,7 +266,7 @@ const HOLIDAY_INTENT_PATTERN =
   /\b(?:public\s+holidays?|bank\s+holidays?|national\s+holidays?|upcoming\s+holidays?|next\s+(?:public\s+|national\s+|bank\s+)?holiday|holidays?\s+(?:in|for)\s+[a-z]{2,})\b/i;
 
 const CURRENCY_INTENT_PATTERN =
-  /\b(?:convert\s+(?:\d[\d,.]*\s+)?[a-z$€£₹]{2,15}\s+(?:to|into|in)\s+[a-z$€£₹]{2,15}|exchange\s+rate\s+(?:from|between|for)\s+[a-z]{2,15}|currency\s+conver(?:sion|t)|how\s+much\s+is\s+\d[\d,.]*\s+(?:usd|inr|eur|gbp|aed|sgd|jpy|aud|cad|dollars?|rupees?|euros?|pounds?|dirhams?|yen)\s+in\s+(?:usd|inr|eur|gbp|aed|sgd|jpy|aud|cad|dollars?|rupees?|euros?|pounds?|dirhams?|yen))\b/i;
+  /\b(?:convert\s+(?:\d[\d,.]*\s+)?[a-z$€£₹]{2,15}\s+(?:to|into|in)\s+[a-z$€£₹]{2,15}|exchange\s+rate\s+(?:from|between|for)\s+[a-z]{2,15}|(?:usd|inr|eur|gbp|aed|sgd|jpy|aud|cad|chf|cny|sar|myr|dollars?|rupees?|euros?|pounds?)\s+(?:to|into|in|vs\.?|against)\s+(?:usd|inr|eur|gbp|aed|sgd|jpy|aud|cad|chf|cny|sar|myr|dollars?|rupees?|euros?|pounds?)\s+(?:exchange\s+)?rate|(?:current|today'?s|latest|live)\s+(?:exchange\s+rate|fx\s+rate|currency\s+rate)|currency\s+conver(?:sion|t)|how\s+much\s+is\s+\d[\d,.]*\s+(?:usd|inr|eur|gbp|aed|sgd|jpy|aud|cad|dollars?|rupees?|euros?|pounds?|dirhams?|yen)\s+in\s+(?:usd|inr|eur|gbp|aed|sgd|jpy|aud|cad|dollars?|rupees?|euros?|pounds?|dirhams?|yen))\b/i;
 
 const DICTIONARY_INTENT_PATTERN =
   /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:define\s+["']?[a-z'-]{2,40}["']?|what\s+is\s+the\s+(?:dictionary\s+)?(?:definition|meaning)\s+of\s+(?:the\s+word\s+)?["']?[a-z'-]{2,40}["']?|what\s+does\s+["']?[a-z'-]{2,40}["']?\s+mean)\s*[?!.]*$/i;
@@ -261,15 +277,334 @@ const STOCK_ANALYSIS_INTENT_PATTERN =
 const WIKI_EXPLICIT_INTENT_PATTERN =
   /\b(?:on\s+wikipedia|wikipedia\s+summary|from\s+wiki(?:pedia)?|wiki\s+summary)\b/i;
 
+const STATIC_GENERAL_KNOWLEDGE_PATTERN =
+  /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:explain\s+(?:how|what|why|the|java|python|oop|photosynthesis|gravity|mitosis|inheritance)|what\s+(?:is|are)\s+(?:the\s+)?(?:difference\s+between|capital\s+of|formula\s+for|photosynthesis)\b|who\s+(?:was|were)\s+(?:the\s+)?(?:first|second|third|former|founder|inventor)\b)/i;
+
 const SHORT_FOLLOW_UP_PATTERN =
   /^(?:what\s+about|how\s+about|and\s+(?:what\s+about|for|in|under)|any\s+(?:other|more|cheaper|alternative)|for\s+(?:office|college|party|wedding|casual|dry|oily|sensitive|men|women)|under\s+(?:₹|rs\.?|inr|\$)?\s*\d+)\b/i;
 
 const DETAILED_RESPONSE_PATTERN =
   /\b(?:weekly\s+(?:indian\s+)?meal\s+plan|daily\s+meal\s+plan|meal\s+plan|recipes?|how\s+to\s+(?:cook|make)|compare|comparison|difference\s+between|explain\s+in\s+detail|detailed|step\s+by\s+step|pros\s+and\s+cons|analysis|analyze|analyse)\b/i;
 
+// -------- Commerce, Quick Commerce, Zomato, Movie, Train & Bus Intent Patterns --------
+const MOVIE_INTENT_PATTERN =
+  /\b(?:movies?|films?|cinema|cinemas|theatres?|theaters?|showtimes?|bookmyshow|pvr|inox|imax|multiplex|movie\s+tickets?|watch\s+(?:a\s+)?movie|adjacent\s+seats?|two\s+seats?\s+together)\b/i;
+
+const MOVIE_SEAT_ACTION_PATTERN =
+  /\b(?:seat\s+(?:availability|layout|map)|available\s+seats?|adjacent\s+seats?|seats?\s+together|recliner|pick\s+seats?|select\s+.*\bseats?\b|validate\s+.*\bseats?)\b/i;
+
+const MOVIE_SHOWTIME_ACTION_PATTERN =
+  /\b(?:showtimes?|show\s+timings?|what\s+shows|available\s+shows|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\s+show\b)\b/i;
+
+const TRAIN_INTENT_PATTERN =
+  /\b(?:trains?|irctc|railway|railways|vande\s+bharat|shatabdi|rajdhani|express\s+train|sleeper\s+class|3a|2a|1a|3e|chair\s+car|tatkal|pnr|rac|waitlist|train\s+(?:ticket|tickets|fare|schedule|timings?|seats?|availability))\b/i;
+
+const INTERCITY_ONLY_RAIL_GUARD =
+  /\b(?:irctc|vande\s+bharat|shatabdi|rajdhani|duronto|garib\s+rath|jan\s+shatabdi|sleeper\s+class|tatkal|pnr|rac|waitlist|3a|2a|1a|3e|chair\s+car|bangalore|bengaluru|coimbatore|madurai|trichy|tiruchirappalli|salem|mumbai|delhi|hyderabad|kochi|kolkata|pune|vijayawada)\b/i;
+
+const CHENNAI_SUBURBAN_STATION_PATTERN =
+  /\b(?:tambaram|chengalpattu|chennai\s+beach|beach\s+station|velachery|light\s*house|st\.?\s*thomas\s+mount|guindy|egmore|mambalam|saidapet|kodambakkam|nungambakkam|chetpet|chennai\s+park|park\s+town|chennai\s+fort|pazhavanthangal|palavantangal|meenambakkam|tirusulam|pallavaram|chromepet|tambaram\s+sanatorium|perungalathur|vandalur|urapakkam|guduvancheri|potheri|kattangulathur|maraimalai\s+nagar|singaperumal\s+koil|paranur|chintadripet|chepauk|tiruvallikeni|mundakakanni|thirumayilai|mandaveli|greenways\s+road|kotturpuram|kasturba\s+nagar|indira\s+nagar|tiruvanmiyur|taramani|perungudi|puzhuthivakkam|avadi|ambattur|perambur|korattur|tiruvallur|arakkonam|tiruttani|ennore|ponneri|gummidipundi|sullurupeta|kanchipuram|tirumalpur|moore\s+market|tbm|cgl|msb|vlcy|mlhs|stm|stmm|gdy|mpkt)\b/i;
+
+const CHENNAI_SUBURBAN_EXPLICIT_PATTERN =
+  /\b(?:local\s+trains?|suburban\s+trains?|chennai\s+suburban|mrts|emu\s+trains?|memu\s+trains?)\b/i;
+
+const CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN = /\b(4\d{4}|66\d{3})\b/;
+
+const BUS_INTENT_PATTERN =
+  /\b(?:buses?|redbus|volvo\s+bus|sleeper\s+bus|seater\s+bus|semi[- ]sleeper|bus\s+(?:ticket|tickets|schedule|timings?|seat\s+layout|seats?|fare|availability)|lower\s+deck|upper\s+deck)\b/i;
+
+const SHOPPING_COMPARE_PATTERN =
+  /\b(?:amazon(?:\.in)?|flipkart|myntra|meesho)\b|\b(?:which\s+(?:platform|site|app|store)\s+(?:has\s+)?(?:the\s+)?(?:lowest|cheapest|best)\s+price|lowest\s+price\s+(?:for|of|on|between)|compare\s+(?:online\s+)?prices?(?:\s+(?:of|for|on|between))?|price\s+comparison\s+(?:for|of))\b|\bcompare\s+(?!two\b|three\b|these\b|those\b)(?:[\w.+\-]+\s+){1,6}prices?\b/i;
+
+const PRICE_HISTORY_INTENT_PATTERN =
+  /\b(?:price\s+history|price\s+trend|historical\s+prices?|track\s+(?:the\s+)?price(?:\s+(?:of|for))?|price\s+drop\s+(?:history|alert))\b/i;
+
+const QUICK_COMMERCE_PATTERN =
+  /\b(?:zepto|blinkit|instamart|swiggy\s+instamart|quick\s+commerce|grocery|groceries)\b|^(?!.*\b(?:recipes?|zomato|restaurant|restaurants)\b).*\b(?:compare|cheapest|lowest\s+price|buy|order|find|get|check)\s+.*\b(?:milk|bread|eggs?|curd|yogurt|paneer|butter|ghee|oil|rice|atta|flour|coffee|tea|sugar|dal|vegetables?|fruits?|snacks?)\b/i;
+
+const ZOMATO_DELIVERY_PATTERN =
+  /\b(?:zomato|order\s+.*\b(?:on|from)\s+zomato|restaurant\s+menu|delivery\s+charge|restaurants?\s+(?:in|near|under)|compare\s+restaurants?)\b/i;
+
+const BOOKING_OPEN_CONFIRM_PATTERN =
+  /\b(?:yes[,\s]+(?:open|continue|proceed)|open\s+(?:the\s+|official\s+)?(?:booking|irctc|redbus|zomato|bookmyshow|pvr)\s*(?:page|link|site)?|continue\s+to\s+(?:the\s+)?(?:official\s+)?(?:booking|irctc|redbus|zomato|provider)|proceed\s+to\s+(?:official\s+)?booking)\b/i;
+
+const BOOKING_SUMMARY_PATTERN =
+  /\b(?:booking\s+(?:details|summary)|review\s+booking|proceed\s+to\s+(?:check|booking|summary)|final\s+(?:price|total))\b/i;
+
+const ACCOUNT_CONNECTION_INTENT_PATTERN =
+  /\b(?:connected\s+accounts?|account\s+connections?|which\s+accounts?\s+(?:are|is)\s+connected|oauth\s+(?:support|capabilit(?:y|ies))|provider\s+capabilit(?:y|ies))\b|\b(?:amazon(?:\.in)?|flipkart|blinkit|zepto|(?:swiggy\s+)?instamart|bookmyshow|irctc|redbus)\b.*\b(?:account|accounts|connection|connections|oauth|capabilit(?:y|ies)|api\s+(?:access|support))\b|\b(?:account|accounts|connection|connections|oauth|capabilit(?:y|ies))\b.*\b(?:amazon(?:\.in)?|flipkart|blinkit|zepto|(?:swiggy\s+)?instamart|bookmyshow|irctc|redbus)\b/i;
+
+export const UNIFIED_INTENTS = Object.freeze({
+  LOCAL_BUSINESS_SEARCH: "LOCAL_BUSINESS_SEARCH",
+  NEWS_SEARCH: "NEWS_SEARCH",
+  SOURCE_VERIFICATION: "SOURCE_VERIFICATION",
+  AMAZON_PRODUCT_SEARCH: "AMAZON_PRODUCT_SEARCH",
+  FOOD_DELIVERY_SEARCH: "FOOD_DELIVERY_SEARCH",
+  QUICK_COMMERCE_SEARCH: "QUICK_COMMERCE_SEARCH",
+  MARKETPLACE_COMPARISON: "MARKETPLACE_COMPARISON",
+  PRODUCT_PRICE_COMPARISON: "PRODUCT_PRICE_COMPARISON",
+  WEB_SEARCH: "WEB_SEARCH",
+  YOUTUBE_SEARCH: "YOUTUBE_SEARCH",
+  PRODUCT_REVIEWS: "PRODUCT_REVIEWS",
+  AI_RESEARCH: "AI_RESEARCH",
+  AI_SEARCH_ANSWERS: "AI_SEARCH_ANSWERS",
+  CINEMA_SEARCH: "CINEMA_SEARCH",
+  BUS_TICKET_SEARCH: "BUS_TICKET_SEARCH",
+  TRAIN_SEARCH: "TRAIN_SEARCH",
+  CHENNAI_SUBURBAN_TRAIN_SEARCH: "CHENNAI_SUBURBAN_TRAIN_SEARCH",
+  EXACT_BOOKING_LINK: "EXACT_BOOKING_LINK"
+});
+
+const YOUTUBE_DIRECT_PATTERN =
+  /\b(?:youtube|yt\s+videos?|video\s+(?:reviews?|tutorials?|comparisons?|guides?)|watch\s+videos?)\b/i;
+
+const LOCAL_PLACES_DIRECT_PATTERN =
+  /\b(?:(?:find|search|show|nearby)\s+(?:the\s+)?(?:restaurants?|cafes?|hotels?|bus\s+(?:terminals?|stands?|stops?)|railway\s+stations?|shopping\s+(?:stores?|malls?)|stores?|shops?|local\s+services?|hospitals?|clinics?|pharmacies|atms?)\s+(?:near|in|at|around)\s+[a-z]{2,}|(?:restaurants?|cafes?|bus\s+(?:terminals?|stands?)|railway\s+stations?|stores?|shops?|local\s+services?)\s+near\s+[a-z]{2,})\b/i;
+
+const NEWS_DIRECT_PATTERN =
+  /\b(?:latest\s+(?:ai\s+|technology\s+|tech\s+|business\s+|india\s+|government\s+|travel\s+|entertainment\s+|company\s+)?news|breaking\s+news|top\s+headlines|google\s+news|news\s+(?:headlines|updates)\b)\b/i;
+
+const SOURCE_VERIFICATION_PATTERN =
+  /\b(?:verify\s+(?:this\s+)?(?:news|claim|story|fact|rumor)|fact[- ]check|multiple\s+sources|cross[- ]check\s+(?:sources|claim|news))\b/i;
+
+const GEMINI_RESEARCH_DIRECT_PATTERN =
+  /\b(?:deep\s+research|research\s+(?:best|top|with\s+gemini|on|about|comparison)|gemini\s+search|synthesize\s+sources)\b/i;
+
+const AI_SEARCH_ANSWERS_DIRECT_PATTERN =
+  /\b(?:ai\s+search\s+answers?|ask\s+perplexity|perplexity\s+answers?)\b/i;
+
+const MISSING_PROVIDERS_DIRECT_PATTERN =
+  /\b(?:missing\s+providers?|missing\s+apis?|unsupported\s+platforms?)\b/i;
+
+const BUS_OPEN_TRIP_PATTERN =
+  /\b(?:open\s+(?:selected\s+)?bus\s+trip|open\s+trip\s+(?:id\s+)?[a-z0-9_-]+|selected\s+bus\s+trip\s+from\s+redbus)\b/i;
+
+function extractUnifiedEntities(message) {
+  const s = String(message || "").trim();
+  const locMatch = s.match(
+    /\b(?:near|in|at)\s+([A-Za-z][A-Za-z0-9\s,.-]{2,45}?)(?=\s+(?:on\s+(?:swiggy|zomato|blinkit|zepto|instamart|amazon|flipkart)|under|for|with|today|tomorrow|\d{4}-\d{2}-\d{2})|[?!.]|$)/i
+  );
+  const dateMatch = s.match(
+    /\b(today|tomorrow|tonight|sunday|monday|tuesday|wednesday|thursday|friday|saturday|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/i
+  );
+  const variantMatch = s.match(
+    /\b(\d+\s*(?:gb|tb|ml|l|litre|litres|g|kg|gm|pack|pcs)|(?:128|256|512)\s*gb)\b/i
+  );
+  const budgetMatch = s.match(/\b(?:under|below|max|within|budget)\s*(?:₹|rs\.?|inr|\$)?\s*([\d,]{3,7})\b/i);
+  const modelMatch = s.match(
+    /\b((?:samsung\s+galaxy|iphone|pixel|oneplus|xiaomi|redmi|vivo|oppo|realme|nothing|motorola|macbook|ipad)\s+[a-z0-9.+ -]{1,25}?)(?=\s+(?:\d+\s*(?:gb|tb)|on\s+|under|price|review)|[?!.,]|$)/i
+  );
+  const constraints = [];
+  if (/\b(?:veg|vegetarian)\b/i.test(s)) constraints.push("vegetarian");
+  if (/\b(?:non[- ]?veg)\b/i.test(s)) constraints.push("non-veg");
+  if (/\bunder\b/i.test(s) && budgetMatch) constraints.push(`budget_lte_${budgetMatch[1].replace(/,/g, "")}`);
+  if (/\bac\b/i.test(s)) constraints.push("AC");
+  if (/\bsleeper\b/i.test(s)) constraints.push("Sleeper");
+
+  return {
+    query: s,
+    location: locMatch?.[1]?.trim() || extractIndianLocationFromText(s)?.displayLocation || null,
+    date: dateMatch?.[1] || null,
+    model: modelMatch?.[1]?.trim() || null,
+    variant: variantMatch?.[1]?.replace(/\s+/g, "").toUpperCase() || null,
+    budget: budgetMatch?.[1] ? Number(budgetMatch[1].replace(/,/g, "")) : null,
+    constraints
+  };
+}
+
+/**
+ * Classifies user prompts into unified search, commerce, research, local places,
+ * news, YouTube, cinema, train, bus, or booking handoff intents with extracted entities
+ * and exact planned Apify Actor IDs.
+ */
+export function classifyUnifiedIntent(message, history = []) {
+  const text = String(message || "").trim();
+  const entities = extractUnifiedEntities(text);
+
+  if (BUS_OPEN_TRIP_PATTERN.test(text) || (BUS_INTENT_PATTERN.test(text) && BOOKING_OPEN_TRIP_OR_CONFIRM(text))) {
+    return {
+      intent: UNIFIED_INTENTS.EXACT_BOOKING_LINK,
+      entities,
+      actorsPlanned: [],
+      unsupportedOrLimited: ["Partner SeatSeller deep link checked; never fabricated if absent"]
+    };
+  }
+
+  if (QUICK_COMMERCE_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.QUICK_COMMERCE_SEARCH,
+      entities,
+      actorsPlanned: [],
+      unsupportedOrLimited: ["Blinkit, Zepto, Swiggy Instamart require dedicated partner APIs"]
+    };
+  }
+
+  if (
+    (/\bswiggy\b/i.test(text) ||
+      /\b(?:zomato|restaurant\s+menu|delivery\s+charge|order\s+.*\b(?:on|from)\s+zomato|compare\s+restaurants?)\b/i.test(
+        text
+      )) &&
+    !/\binstamart\b/i.test(text)
+  ) {
+    return {
+      intent: UNIFIED_INTENTS.FOOD_DELIVERY_SEARCH,
+      entities,
+      actorsPlanned: [PRIMARY_EIGHT_ACTORS.FOOD_DELIVERY.actorId],
+      unsupportedOrLimited: []
+    };
+  }
+
+  if (SOURCE_VERIFICATION_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.SOURCE_VERIFICATION,
+      entities,
+      actorsPlanned: [
+        PRIMARY_EIGHT_ACTORS.GOOGLE_NEWS.actorId,
+        PRIMARY_EIGHT_ACTORS.GOOGLE_SEARCH.actorId
+      ],
+      unsupportedOrLimited: []
+    };
+  }
+
+  if (/\bflipkart\b/i.test(text) && !/\bamazon\b/i.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.MARKETPLACE_COMPARISON,
+      entities,
+      actorsPlanned: [],
+      unsupportedOrLimited: ["Flipkart disabled without Flipkart Affiliate API or verified Actor"]
+    };
+  }
+
+  if (/\bamazon(?:\.in)?\b/i.test(text) && !/\bflipkart|myntra|meesho|compare\b/i.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.AMAZON_PRODUCT_SEARCH,
+      entities,
+      actorsPlanned: [PRIMARY_EIGHT_ACTORS.AMAZON_PRODUCTS.actorId],
+      unsupportedOrLimited: []
+    };
+  }
+
+  if (SHOPPING_COMPARE_PATTERN.test(text) && !MOVIE_INTENT_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.PRODUCT_PRICE_COMPARISON,
+      entities,
+      actorsPlanned: [
+        PRIMARY_EIGHT_ACTORS.AMAZON_PRODUCTS.actorId,
+        PRIMARY_EIGHT_ACTORS.GOOGLE_SEARCH.actorId
+      ],
+      unsupportedOrLimited: ["Flipkart requires Flipkart Affiliate API or verified Actor"]
+    };
+  }
+
+  if (MOVIE_INTENT_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.CINEMA_SEARCH,
+      entities,
+      actorsPlanned: [
+        PRIMARY_EIGHT_ACTORS.GOOGLE_PLACES.actorId,
+        PRIMARY_EIGHT_ACTORS.GOOGLE_SEARCH.actorId
+      ],
+      unsupportedOrLimited: ["Live cinema showtimes and seat inventory require MOVIE_PROVIDER_API_URL"]
+    };
+  }
+
+  if (BUS_INTENT_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.BUS_TICKET_SEARCH,
+      entities,
+      actorsPlanned: [
+        PRIMARY_EIGHT_ACTORS.GOOGLE_PLACES.actorId,
+        PRIMARY_EIGHT_ACTORS.GOOGLE_SEARCH.actorId
+      ],
+      unsupportedOrLimited: ["Live bus seat inventory and fares require REDBUS_API_URL SeatSeller API"]
+    };
+  }
+
+  if (isChennaiSuburbanTrainQuery(text, history)) {
+    return {
+      intent: UNIFIED_INTENTS.CHENNAI_SUBURBAN_TRAIN_SEARCH,
+      entities,
+      actorsPlanned: [],
+      unsupportedOrLimited: []
+    };
+  }
+
+  if (TRAIN_INTENT_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.TRAIN_SEARCH,
+      entities,
+      actorsPlanned: [PRIMARY_EIGHT_ACTORS.GOOGLE_SEARCH.actorId],
+      unsupportedOrLimited: ["Live IRCTC fares & seat availability require RAIL_API_BASE_URL"]
+    };
+  }
+
+  if (YOUTUBE_DIRECT_PATTERN.test(text)) {
+    const isReview = /\breviews?\b/i.test(text);
+    return {
+      intent: isReview ? UNIFIED_INTENTS.PRODUCT_REVIEWS : UNIFIED_INTENTS.YOUTUBE_SEARCH,
+      entities,
+      actorsPlanned: isReview
+        ? [PRIMARY_EIGHT_ACTORS.YOUTUBE.actorId, PRIMARY_EIGHT_ACTORS.GOOGLE_SEARCH.actorId]
+        : [PRIMARY_EIGHT_ACTORS.YOUTUBE.actorId],
+      unsupportedOrLimited: []
+    };
+  }
+
+  if (AI_SEARCH_ANSWERS_DIRECT_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.AI_SEARCH_ANSWERS,
+      entities,
+      actorsPlanned: [PRIMARY_EIGHT_ACTORS.AI_SEARCH_ANSWERS.actorId],
+      unsupportedOrLimited: []
+    };
+  }
+
+  if (GEMINI_RESEARCH_DIRECT_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.AI_RESEARCH,
+      entities,
+      actorsPlanned: [
+        PRIMARY_EIGHT_ACTORS.GEMINI_SEARCH.actorId,
+        PRIMARY_EIGHT_ACTORS.GOOGLE_SEARCH.actorId
+      ],
+      unsupportedOrLimited: []
+    };
+  }
+
+  if (NEWS_DIRECT_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.NEWS_SEARCH,
+      entities,
+      actorsPlanned: [PRIMARY_EIGHT_ACTORS.GOOGLE_NEWS.actorId],
+      unsupportedOrLimited: []
+    };
+  }
+
+  if (LOCAL_PLACES_DIRECT_PATTERN.test(text)) {
+    return {
+      intent: UNIFIED_INTENTS.LOCAL_BUSINESS_SEARCH,
+      entities,
+      actorsPlanned: [PRIMARY_EIGHT_ACTORS.GOOGLE_PLACES.actorId],
+      unsupportedOrLimited: []
+    };
+  }
+
+  return {
+    intent: UNIFIED_INTENTS.WEB_SEARCH,
+    entities,
+    actorsPlanned: [PRIMARY_EIGHT_ACTORS.GOOGLE_SEARCH.actorId],
+    unsupportedOrLimited: []
+  };
+}
+
+function BOOKING_OPEN_TRIP_OR_CONFIRM(text) {
+  return /\btrip\s*id\b/i.test(text) || BOOKING_OPEN_CONFIRM_PATTERN.test(text);
+}
+
 export function isFoodRecommendationRequest(message) {
   const text = String(message || "").trim();
   if (!text || FOOD_NEGATIVE_GUARD.test(text)) return false;
+  if (ZOMATO_DELIVERY_PATTERN.test(text) || QUICK_COMMERCE_PATTERN.test(text)) return false;
   return FOOD_INTENT_PATTERN.test(text) || RECIPE_INTENT_PATTERN.test(text);
 }
 
@@ -304,6 +639,93 @@ function findPriorFoodPromptInHistory(history = []) {
   return "";
 }
 
+function extractChennaiSuburbanRoutePair(text) {
+  const s = String(text || "").trim();
+  const patterns = [
+    /\b(?:from|between)\s+([a-z0-9.\s]{2,34}?)\s+(?:to|and|->)\s+([a-z0-9.\s]{2,34}?)(?=\s+(?:on|for|at|after|before|from|tomorrow|today|tonight|weekday|saturday|sunday|monday|tuesday|wednesday|thursday|friday|next|this|morning|evening|afternoon|night|train|trains|\d{4}-\d{2}-\d{2})|[?!.,]|$)/i,
+    /\b([a-z0-9.\s]{2,34}?)\s+(?:to|->)\s+([a-z0-9.\s]{2,34}?)(?=\s+(?:trains?|local|suburban|mrts|emu|on|for|after|before|tomorrow|today|weekday|saturday|sunday|monday|tuesday|wednesday|thursday|friday|morning|evening|\d{4}-\d{2}-\d{2})|[?!.,]|$)/i
+  ];
+  for (const re of patterns) {
+    const m = s.match(re);
+    if (!m) continue;
+    const rawOrigin = m[1]
+      .replace(/^(?:show|find|get|search|check|list|all|scheduled|local|suburban|mrts|next|first|trains?|for|from)\s+/gi, "")
+      .trim();
+    const rawDest = m[2]
+      .replace(/\s+(?:trains?|local|suburban|mrts|emu|schedule)$/i, "")
+      .trim();
+    if (rawOrigin && rawDest) {
+      return { originStation: rawOrigin, destinationStation: rawDest };
+    }
+  }
+  return { originStation: "", destinationStation: "" };
+}
+
+function isChennaiSuburbanTrainQuery(text, history = []) {
+  const s = String(text || "").trim();
+  if (!s) return false;
+  if (MOVIE_INTENT_PATTERN.test(s) || BUS_INTENT_PATTERN.test(s) || ZOMATO_DELIVERY_PATTERN.test(s)) {
+    return false;
+  }
+  if (INTERCITY_ONLY_RAIL_GUARD.test(s)) return false;
+
+  if (CHENNAI_SUBURBAN_EXPLICIT_PATTERN.test(s)) return true;
+
+  // 5-digit suburban/MRTS train number route query (4xxxx or 66xxx)
+  if (
+    CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN.test(s) &&
+    /\b(?:train|route|stops?|stations?|schedule|timings?|which\s+stations)\b/i.test(s)
+  ) {
+    return true;
+  }
+
+  // Station + train/schedule/route context
+  const hasTrainContext = /\b(?:trains?|schedule|timings?|route|stops?|stations?|first|next|earliest|latest)\b/i.test(s);
+  if (hasTrainContext && CHENNAI_SUBURBAN_STATION_PATTERN.test(s)) {
+    return true;
+  }
+
+  // Check if from-to pair consists of two valid Chennai suburban/MRTS stations
+  const pair = extractChennaiSuburbanRoutePair(s);
+  if (pair.originStation && pair.destinationStation && hasTrainContext) {
+    if (isPureChennaiSuburbanPair(pair.originStation, pair.destinationStation)) {
+      return true;
+    }
+  }
+
+  // Follow-up in an active Chennai suburban conversation
+  const priorDomain = detectRecentDomainFromHistory(history);
+  if (
+    priorDomain === "chennai_suburban" &&
+    /\b(?:sunday|saturday|weekday|tomorrow|today|after\s+\d|before\s+\d|morning|evening|stops?|stations?|reverse|return)\b/i.test(s)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function detectRecentDomainFromHistory(history = []) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const content = String(history[i]?.content || "");
+    if (!content) continue;
+    if (MOVIE_INTENT_PATTERN.test(content) || /\bshow\s+all\s+movies\b/i.test(content)) return "movie";
+    if (
+      CHENNAI_SUBURBAN_EXPLICIT_PATTERN.test(content) ||
+      /\bCHENNAI SUBURBAN TRAIN SEARCH\b/i.test(content) ||
+      (TRAIN_INTENT_PATTERN.test(content) && CHENNAI_SUBURBAN_STATION_PATTERN.test(content) && !INTERCITY_ONLY_RAIL_GUARD.test(content))
+    ) {
+      return "chennai_suburban";
+    }
+    if (TRAIN_INTENT_PATTERN.test(content)) return "train";
+    if (BUS_INTENT_PATTERN.test(content)) return "bus";
+    if (ZOMATO_DELIVERY_PATTERN.test(content)) return "zomato";
+    if (QUICK_COMMERCE_PATTERN.test(content)) return "quick_commerce";
+    if (SHOPPING_COMPARE_PATTERN.test(content)) return "shopping";
+  }
+  return null;
+}
+
 function matchDirectAdvancedToolNames(
   userMessage,
   history = [],
@@ -315,7 +737,9 @@ function matchDirectAdvancedToolNames(
   const matched = new Set();
   const hasExplicitUrl = EXPLICIT_URL_PATTERN.test(text);
   const wantsWebpageBrowse = hasExplicitUrl || WEBPAGE_BROWSE_INTENT_PATTERN.test(text);
-  const wantsRealtimeSearch = REALTIME_SEARCH_INTENT_PATTERN.test(text);
+  const wantsLiveOfficeholder =
+    LIVE_OFFICEHOLDER_PATTERN.test(text) && !HISTORICAL_OR_STATIC_OFFICE_GUARD.test(text);
+  const wantsRealtimeSearch = REALTIME_SEARCH_INTENT_PATTERN.test(text) || wantsLiveOfficeholder;
   const needsSearchBackupWithUrl = SPECS_OR_DETAILS_WITH_URL_PATTERN.test(text);
 
   if (wantsWebpageBrowse) {
@@ -324,6 +748,274 @@ function matchDirectAdvancedToolNames(
       matched.add("webSearch");
     }
     return [...matched];
+  }
+
+  // 0. Account Connections & Provider Capabilities
+  if (ACCOUNT_CONNECTION_INTENT_PATTERN.test(text)) {
+    if (/\b(?:capabilit|oauth|api\s+support|embedded)\b/i.test(text)) {
+      matched.add("getProviderCapabilities");
+    } else {
+      matched.add("getConnectedAccounts");
+    }
+    return [...matched];
+  }
+
+  // 0b. Price History & Watchlist Tracking
+  if (PRICE_HISTORY_INTENT_PATTERN.test(text)) {
+    if (/\bcompare\b/i.test(text) && SHOPPING_COMPARE_PATTERN.test(text)) {
+      matched.add("compareProductPrices");
+    }
+    matched.add("getPriceHistory");
+    return [...matched];
+  }
+
+  // 0c. Missing Providers Audit Report
+  if (MISSING_PROVIDERS_DIRECT_PATTERN.test(text)) {
+    matched.add("getMissingProvidersReport");
+    return [...matched];
+  }
+
+  // 0d. AI Search Answers & Deep Gemini Research
+  if (AI_SEARCH_ANSWERS_DIRECT_PATTERN.test(text)) {
+    matched.add("getAiSearchAnswers");
+    return [...matched];
+  }
+  if (GEMINI_RESEARCH_DIRECT_PATTERN.test(text)) {
+    matched.add("researchWithGemini");
+    return [...matched];
+  }
+
+  // 0e. YouTube Video Search
+  if (YOUTUBE_DIRECT_PATTERN.test(text)) {
+    matched.add("searchYouTube");
+    return [...matched];
+  }
+
+  // 0f. Explicit Google News Headlines (preserve FIFA World Cup news -> webSearch in router.test.mjs)
+  if (NEWS_DIRECT_PATTERN.test(text) && !/\bfifa|ipl|cricket\b/i.test(text)) {
+    matched.add("searchNews");
+    return [...matched];
+  }
+
+  // 1. Online Shopping Comparison (Amazon India, Flipkart, Myntra, Meesho)
+  const hasAmazon = /\bamazon(?:\.in)?\b/i.test(text);
+  const hasFlipkart = /\bflipkart\b/i.test(text);
+  const hasMyntra = /\bmyntra\b/i.test(text);
+  const hasMeesho = /\bmeesho\b/i.test(text);
+  const marketplaceCount = [hasAmazon, hasFlipkart, hasMyntra, hasMeesho].filter(Boolean).length;
+  const hasExplicitShoppingMarketplace = marketplaceCount > 0;
+  if (
+    SHOPPING_COMPARE_PATTERN.test(text) &&
+    !MOVIE_INTENT_PATTERN.test(text) &&
+    (hasExplicitShoppingMarketplace ||
+      (!COSMETIC_INTENT_PATTERN.test(text) &&
+        !QUICK_COMMERCE_PATTERN.test(text) &&
+        !ZOMATO_DELIVERY_PATTERN.test(text) &&
+        !TRAIN_INTENT_PATTERN.test(text) &&
+        !BUS_INTENT_PATTERN.test(text)))
+  ) {
+    if (marketplaceCount >= 2 || /\bcompare|lowest\s+price|cheapest|price\s+comparison\b/i.test(text)) {
+      matched.add("compareProductPrices");
+      return [...matched];
+    }
+    if (hasAmazon) matched.add("searchAmazonProducts");
+    if (hasFlipkart) matched.add("searchFlipkartProducts");
+    if (hasMyntra) matched.add("searchMyntraProducts");
+    if (hasMeesho) matched.add("searchMeeshoProducts");
+    if (matched.size === 0) matched.add("compareProductPrices");
+    return [...matched];
+  }
+
+  // 2. Quick Commerce Comparison (Zepto, Blinkit, Swiggy Instamart)
+  if (QUICK_COMMERCE_PATTERN.test(text)) {
+    const hasZepto = /\bzepto\b/i.test(text);
+    const hasBlinkit = /\bblinkit\b/i.test(text);
+    const hasInstamart = /\binstamart\b/i.test(text);
+    const platformCount = [hasZepto, hasBlinkit, hasInstamart].filter(Boolean).length;
+    if (platformCount >= 2 || /\bcompare|grocery|groceries\b/i.test(text)) {
+      matched.add("compareGroceryPrices");
+      return [...matched];
+    }
+    if (hasZepto) matched.add("searchZeptoProducts");
+    if (hasBlinkit) matched.add("searchBlinkitProducts");
+    if (hasInstamart) matched.add("searchInstamartProducts");
+    if (matched.size === 0) matched.add("compareGroceryPrices");
+    return [...matched];
+  }
+
+  // 3. Zomato Restaurant Search & Discovery
+  if (ZOMATO_DELIVERY_PATTERN.test(text)) {
+    if (BOOKING_OPEN_CONFIRM_PATTERN.test(text)) {
+      matched.add("openZomatoRestaurant");
+      return [...matched];
+    }
+    if (/\bmenu\b/i.test(text)) {
+      matched.add("searchZomatoMenu");
+    }
+    if (/\bcompare\b/i.test(text)) {
+      matched.add("compareRestaurantOptions");
+    }
+    if (matched.size === 0) {
+      matched.add("searchZomatoRestaurants");
+    }
+    return [...matched];
+  }
+
+  // 4. Movie Ticket Discovery & Assisted Booking
+  if (MOVIE_INTENT_PATTERN.test(text)) {
+    if (BOOKING_OPEN_CONFIRM_PATTERN.test(text)) {
+      matched.add("openMovieBooking");
+      return [...matched];
+    }
+    if (BOOKING_SUMMARY_PATTERN.test(text)) {
+      matched.add("getMovieBookingDetails");
+      return [...matched];
+    }
+    if (MOVIE_SEAT_ACTION_PATTERN.test(text)) {
+      matched.add("getMovieSeatAvailability");
+      matched.add("validateMovieSeatSelection");
+      matched.add("getMovieBookingDetails");
+      return [...matched];
+    }
+    if (MOVIE_SHOWTIME_ACTION_PATTERN.test(text)) {
+      matched.add("getMovieShowtimes");
+      matched.add("searchTheatres");
+      return [...matched];
+    }
+    matched.add("searchMovies");
+    matched.add("searchTheatres");
+    return [...matched];
+  }
+
+  // 5. Chennai Suburban & MRTS Scheduled Trains (BEFORE general intercity IRCTC train intent)
+  if (isChennaiSuburbanTrainQuery(text, history)) {
+    const trainNumMatch = text.match(CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN);
+    const pair = extractChennaiSuburbanRoutePair(text);
+    if (
+      trainNumMatch &&
+      (!pair.originStation || !pair.destinationStation) &&
+      /\b(?:route|stops?|stations?|schedule)\b/i.test(text)
+    ) {
+      matched.add("getChennaiTrainRoute");
+      return [...matched];
+    }
+    matched.add("searchChennaiSuburbanTrains");
+    if (trainNumMatch) matched.add("getChennaiTrainRoute");
+    return [...matched];
+  }
+
+  // 6. Intercity Train Search & Assisted Booking
+  if (TRAIN_INTENT_PATTERN.test(text)) {
+    if (BOOKING_OPEN_CONFIRM_PATTERN.test(text)) {
+      matched.add("openTrainBooking");
+      return [...matched];
+    }
+    if (BOOKING_SUMMARY_PATTERN.test(text)) {
+      matched.add("getTrainBookingDetails");
+      return [...matched];
+    }
+    if (/\b(?:schedule|route|stations|stops)\b/i.test(text)) {
+      matched.add("getTrainSchedule");
+    }
+    if (/\b(?:fare|ticket\s+price)\b/i.test(text)) {
+      matched.add("getTrainFare");
+    }
+    if (/\b(?:availability|seats?|rac|waitlist|3a|2a|1a|sl|cc)\b/i.test(text)) {
+      matched.add("getTrainSeatAvailability");
+    }
+    if (!/\b(?:schedule|fare)\b/i.test(text) || matched.size === 0) {
+      matched.add("searchTrains");
+    }
+    return [...matched].slice(0, 3);
+  }
+
+  // 6. Bus Search & Assisted Booking
+  if (BUS_INTENT_PATTERN.test(text)) {
+    if (BUS_OPEN_TRIP_PATTERN.test(text)) {
+      matched.add("openSelectedBus");
+      return [...matched];
+    }
+    if (BOOKING_OPEN_CONFIRM_PATTERN.test(text)) {
+      matched.add("openBusBooking");
+      return [...matched];
+    }
+    if (BOOKING_SUMMARY_PATTERN.test(text)) {
+      matched.add("getBusBookingDetails");
+      return [...matched];
+    }
+    if (/\b(?:seat\s+layout|seats?|lower\s+deck|upper\s+deck|berth)\b/i.test(text)) {
+      matched.add("getBusSeatLayout");
+      matched.add("getBusSeatAvailability");
+      return [...matched];
+    }
+    matched.add("searchBuses");
+    if (LOCAL_PLACES_DIRECT_PATTERN.test(text)) {
+      matched.add("searchLocalPlaces");
+    }
+    return [...matched];
+  }
+
+  // 7. Google Places Local Business / Station / Store Search (only when not Zomato/Movie/Bus/Train)
+  if (
+    LOCAL_PLACES_DIRECT_PATTERN.test(text) &&
+    !ZOMATO_DELIVERY_PATTERN.test(text) &&
+    !MOVIE_INTENT_PATTERN.test(text) &&
+    !TRAIN_INTENT_PATTERN.test(text)
+  ) {
+    matched.add("searchLocalPlaces");
+    return [...matched];
+  }
+
+  // Multi-turn follow-up routing for assisted booking & shopping/quick-commerce
+  const priorDomain = detectRecentDomainFromHistory(history);
+  if (priorDomain) {
+    if (priorDomain === "movie") {
+      if (BOOKING_OPEN_CONFIRM_PATTERN.test(text) || /^yes\b/i.test(text)) {
+        return ["openMovieBooking", "getMovieBookingDetails"];
+      }
+      if (MOVIE_SEAT_ACTION_PATTERN.test(text) || /\bseats?\b/i.test(text)) {
+        return ["getMovieSeatAvailability", "validateMovieSeatSelection", "getMovieBookingDetails"];
+      }
+      if (MOVIE_SHOWTIME_ACTION_PATTERN.test(text)) {
+        return ["getMovieShowtimes", "getMovieSeatAvailability"];
+      }
+      if (/\b(?:show\s+all|all\s+movies|other\s+chains?|yes|which\s+movies)\b/i.test(text)) {
+        return ["searchMovies", "searchTheatres"];
+      }
+    } else if (priorDomain === "chennai_suburban") {
+      if (CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN.test(text) || /\bwhich\s+stations|stops\s+at\b/i.test(text)) {
+        return ["getChennaiTrainRoute"];
+      }
+      return ["searchChennaiSuburbanTrains"];
+    } else if (priorDomain === "train") {
+      if (BOOKING_OPEN_CONFIRM_PATTERN.test(text) || /^yes\b/i.test(text)) {
+        return ["openTrainBooking", "getTrainBookingDetails"];
+      }
+      if (/\b(?:3a|2a|1a|sl|cc|ec|seat|availability|fare)\b/i.test(text)) {
+        return ["getTrainSeatAvailability", "getTrainFare", "getTrainBookingDetails"];
+      }
+    } else if (priorDomain === "bus") {
+      if (BOOKING_OPEN_CONFIRM_PATTERN.test(text) || /^yes\b/i.test(text)) {
+        return ["openBusBooking", "getBusBookingDetails"];
+      }
+      if (/\b(?:seat|layout|lower|upper|sleeper|seater)\b/i.test(text)) {
+        return ["getBusSeatLayout", "getBusBookingDetails"];
+      }
+    } else if (priorDomain === "zomato") {
+      if (BOOKING_OPEN_CONFIRM_PATTERN.test(text) || /^yes\b/i.test(text)) {
+        return ["openZomatoRestaurant"];
+      }
+      if (/\bmenu\b/i.test(text)) {
+        return ["searchZomatoMenu"];
+      }
+    } else if (priorDomain === "quick_commerce" && /\b(?:pincode|\d{6}|adar|adyar|anna\s+nagar|velachery|indiranagar|koramangala|bandra|andheri|chennai|bengaluru|mumbai|hyderabad|delhi)\b/i.test(text)) {
+      return ["compareGroceryPrices"];
+    } else if (
+      priorDomain === "shopping" &&
+      /\b(?:price|cheaper|lowest|amazon|flipkart|myntra|meesho|gb|tb|ml|variant|512|256|128)\b/i.test(text)
+    ) {
+      return ["compareProductPrices"];
+    }
   }
 
   if (PRODUCT_COMPARE_INTENT_PATTERN.test(text)) {
@@ -661,6 +1353,22 @@ export function createHybridTrimFunction({
         autoTrimSkipped: true
       });
       return directAdvanced;
+    }
+
+    // Clear static general-knowledge questions answer directly without unnecessary chooseTool/webSearch round-trip
+    if (
+      (HISTORICAL_OR_STATIC_OFFICE_GUARD.test(userMessage) ||
+        STATIC_GENERAL_KNOWLEDGE_PATTERN.test(String(userMessage || "").trim())) &&
+      !REALTIME_SEARCH_INTENT_PATTERN.test(userMessage) &&
+      !EXPLICIT_URL_PATTERN.test(userMessage)
+    ) {
+      onRouteSelected?.({
+        tier: "STATIC_DIRECT",
+        toolNames: [],
+        trimCacheHit: false,
+        autoTrimSkipped: true
+      });
+      return [];
     }
 
     // Ambiguous Tier 2 / conversational query -> check L1/KV trim cache, then autoTrimTools
@@ -1046,13 +1754,287 @@ function formatLifestyleOrSearchToolOutput(name, output) {
   if (name === "webSearch" && Array.isArray(output.results) && output.results.length > 0) {
     return output.results
       .slice(0, 2)
-      .map((r) => `${r.title}${r.snippet ? `: ${r.snippet}` : ""}`)
+      .map((r) => `${r.title}${r.snippet ? `: ${r.snippet}` : ""}${r.url ? ` (${r.url})` : ""}`)
       .join(" ");
+  }
+  if ((name === "compareProductPrices" || name === "compareGroceryPrices") && output.query) {
+    if (output.lowestVerifiedPrice) {
+      const lp = output.lowestVerifiedPrice;
+      const priceText = lp.totalEstimatedCost ?? lp.productPrice;
+      const histPart =
+        output.priceHistory?.hasHistory && output.priceHistory?.previousPrice
+          ? ` Previously recorded at ${output.priceHistory.previousPrice} rupees.`
+          : "";
+      return `For ${output.query}, the lowest reported price is ${priceText} rupees on ${lp.platform}.${histPart} Check the comparison table on screen for details.`;
+    }
+    return `I checked platforms for ${output.query}, but live pricing could not be verified. Check the comparison card on screen to open the official store pages.`;
+  }
+  if (
+    (name === "searchAmazonProducts" ||
+      name === "searchFlipkartProducts" ||
+      name === "searchMyntraProducts" ||
+      name === "searchMeeshoProducts") &&
+    Array.isArray(output.items)
+  ) {
+    const firstPriced = output.items.find((it) => typeof it.productPrice === "number");
+    if (firstPriced) {
+      return `On ${firstPriced.platform}, ${firstPriced.productName} is listed at ${firstPriced.productPrice} rupees.`;
+    }
+    return output.message || `Check ${output.source || "the store"} page for live prices.`;
+  }
+  if (name === "getPriceHistory" && output.query) {
+    if (output.hasHistory) {
+      return `Recorded price history for ${output.query}: previously ${output.previousPrice} ${output.currency || "INR"}, currently ${output.currentPrice} ${output.currency || "INR"}.`;
+    }
+    return output.note || `No multi-point historical price trend recorded yet for ${output.query}.`;
+  }
+  if ((name === "searchMovies" || name === "searchTheatres") && Array.isArray(output.movies || output.theatres)) {
+    const count = (output.movies || output.theatres).length;
+    return count > 0
+      ? `I found ${count} options for ${output.city} on ${output.dateReadable || "your selected date"}. Please check the cards on screen.`
+      : output.note || output.message || "I could not find verified listings right now; you can open the official provider page.";
+  }
+  if (name === "searchChennaiSuburbanTrains") {
+    if (!output.success) {
+      return output.message || "Please specify valid Chennai suburban or MRTS stations.";
+    }
+    return formatChennaiSuburbanChatReply(output);
+  }
+  if (name === "getChennaiTrainRoute") {
+    if (!output.success) {
+      return output.message || "Could not find that Chennai suburban train number.";
+    }
+    const stopList = (output.stations || [])
+      .map((s) => `${s.stationName} (${s.departureTime || s.arrivalTime || ""})`)
+      .join(" to ");
+    return `Train ${output.trainNumber} (${output.trainName}) from ${output.originStation} to ${output.destinationStation} stops at ${output.stopCount} stations: ${stopList}. Source: ${output.source}.`;
+  }
+  if (name === "searchTrains" && Array.isArray(output.trains)) {
+    return output.trains.length > 0
+      ? `I found ${output.trains.length} trains between ${output.fromStation || output.source} and ${output.toStation || output.destination}. Please check the cards on screen.`
+      : output.note || "Open IRCTC to view live trains and seat availability.";
+  }
+  if (name === "searchBuses" && Array.isArray(output.buses)) {
+    return output.buses.length > 0
+      ? `I found ${output.buses.length} bus options from ${output.fromCity} to ${output.toCity}. Please check the cards on screen.`
+      : output.note || "Open redBus to view live operators and seat layouts.";
+  }
+  if ((name === "searchZomatoRestaurants" || name === "compareRestaurantOptions") && Array.isArray(output.restaurants)) {
+    return output.restaurants.length > 0
+      ? `I found ${output.restaurants.length} restaurant options on Zomato for ${output.location}. Please check the cards on screen.`
+      : output.note || "Open Zomato to view live menus and delivery charges.";
+  }
+  if (name === "getConnectedAccounts") {
+    if (output.provider) {
+      const p = output.provider;
+      return `${p.name} status is ${p.connectionStatus.toLowerCase().replace(/_/g, " ")}, with ${p.dataAccessStatus === "API_ACCESS_AVAILABLE" ? "API access available" : "no backend API access"}.`;
+    }
+    const connected = (output.providers || [])
+      .filter((p) => p.connectionStatus === "LOGIN_COMPLETED")
+      .map((p) => p.name);
+    return connected.length > 0
+      ? `Connected accounts: ${connected.join(", ")}. You can manage connections on the Accounts screen.`
+      : "No accounts are connected yet. Open the Accounts screen in LoveBotConnect to sign in via Chrome Custom Tabs.";
+  }
+  if (name === "getProviderCapabilities") {
+    if (output.provider) {
+      return `${output.provider.name}: ${output.provider.honestyNote}`;
+    }
+    return `LoveBotConnect supports 8 platforms across shopping, quick commerce, movies, trains, and buses. Open the Accounts screen to view live API vs login-only support.`;
   }
   if (name === "executeDeviceAction" && output.ok && output.deviceAction) {
     return `Executing ${output.deviceAction.type.replace(/_/g, " ")} on your phone.`;
   }
+  if (name === "searchLocalPlaces") {
+    const places = output.results || [];
+    if (places.length > 0) {
+      const top = places.slice(0, 3).map((p) => p.structured_fields?.business_name || p.title).join(", ");
+      return `Found ${places.length} places${output.location ? ` near ${output.location}` : ""}: ${top}.`;
+    }
+    return output.message || "No local places matched that search.";
+  }
+  if (name === "searchNews") {
+    const articles = output.articles || [];
+    if (articles.length > 0) {
+      return articles
+        .slice(0, 3)
+        .map((a) => `${a.structured_fields?.headline || a.title} (${a.structured_fields?.publisher || "News"})`)
+        .join(". ");
+    }
+    return output.message || "No news articles found.";
+  }
+  if (name === "searchYouTube") {
+    const videos = output.videos || [];
+    if (videos.length > 0) {
+      return videos
+        .slice(0, 3)
+        .map((v) => `${v.structured_fields?.title || v.title} by ${v.structured_fields?.channel_name || "YouTube"}`)
+        .join(". ");
+    }
+    return output.message || "No YouTube videos found.";
+  }
+  if (name === "researchWithGemini" || name === "getAiSearchAnswers") {
+    const answers = output.answers || [];
+    if (answers.length > 0) {
+      return answers[0].description || answers[0].title || "Research completed.";
+    }
+    return output.note || output.message || "Research completed.";
+  }
+  if (name === "searchQuickCommerce" || name === "openSelectedBus") {
+    return output.message || "";
+  }
+  if (name === "getMissingProvidersReport") {
+    return `Checked missing provider integrations: ${(output.missingPlatforms || []).map((m) => m.platform).join(", ")}.`;
+  }
   return "";
+}
+
+function formatChennaiSuburbanChatReply(output) {
+  if (!output?.success) {
+    return output?.message || "Unable to complete Chennai suburban train search.";
+  }
+  const dayLabel =
+    output.dayType === "SUNDAY"
+      ? "Sunday"
+      : output.dayType === "SATURDAY"
+        ? "Saturday"
+        : "Weekday";
+
+  const lines = [
+    "CHENNAI SUBURBAN TRAIN SEARCH",
+    `From: ${output.origin} (${output.originCode})`,
+    `To: ${output.destination} (${output.destinationCode})`,
+    `Date: ${output.travelDate}${output.assumedToday ? " (Today, Asia/Kolkata)" : ""}`,
+    `Schedule type: ${dayLabel}`
+  ];
+
+  if (Array.isArray(output.results) && output.results.length > 0) {
+    lines.push(
+      `Total matching trains: ${output.totalResults}. Earliest departure: ${output.earliestDeparture}. Latest departure: ${output.latestDeparture}.`
+    );
+    const shown = output.results.slice(0, 6);
+    shown.forEach((t, idx) => {
+      const inter =
+        Array.isArray(t.intermediateStops) && t.intermediateStops.length > 0
+          ? t.intermediateStops.map((s) => s.stationName).join(", ")
+          : "Non-stop";
+      lines.push(
+        `${idx + 1}. Train ${t.trainNumber} (${t.serviceType}): Departure ${t.departureTime}, Arrival ${t.arrivalTime}, Duration ${t.durationText}. Intermediate stations: ${inter}.`
+      );
+    });
+  } else {
+    lines.push("No direct scheduled trains found for this route and schedule window.");
+    if (Array.isArray(output.interchanges) && output.interchanges.length > 0) {
+      lines.push("Interchange journey options:");
+      output.interchanges.slice(0, 3).forEach((ic, idx) => {
+        lines.push(
+          `${idx + 1}. Via ${ic.interchangeStation} (Transfer wait ${ic.transferWaitText}, Total ${ic.totalDurationText}): First train ${ic.firstTrain.trainNumber} (${ic.firstTrain.departureTime} to ${ic.firstTrain.arrivalTime}), Second train ${ic.secondTrain.trainNumber} (${ic.secondTrain.departureTime} to ${ic.secondTrain.arrivalTime}).`
+        );
+      });
+    }
+  }
+
+  lines.push(`Timetable effective date: ${output.timetableEffectiveDate}. Source: ${output.source}.`);
+  return lines.join("\n");
+}
+
+function parseTimeTokenTo24h(raw) {
+  const s = String(raw || "").trim();
+  const m12 = s.match(/^(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)$/i);
+  if (m12) {
+    let h = Number(m12[1]);
+    const m = Number(m12[2] || 0);
+    const mer = m12[3].toLowerCase();
+    if (mer === "pm" && h < 12) h += 12;
+    if (mer === "am" && h === 12) h = 0;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
+  const m24 = s.match(/^(\d{1,2})[:.](\d{2})$/);
+  if (m24) {
+    return `${String(Number(m24[1])).padStart(2, "0")}:${m24[2]}`;
+  }
+  return "";
+}
+
+function extractChennaiSuburbanArgs(message, history = []) {
+  const s = String(message || "").trim();
+  let { originStation, destinationStation } = extractChennaiSuburbanRoutePair(s);
+
+  // Fallback from prior turn in conversation if follow-up omitted route
+  if ((!originStation || !destinationStation) && Array.isArray(history)) {
+    for (let i = history.length - 1; i >= 0; i--) {
+      const turnText = String(history[i]?.content || "");
+      const fromMatch = turnText.match(/From:\s*([^(]+?)(?:\s*\([A-Z]+\))?\n/i);
+      const toMatch = turnText.match(/To:\s*([^(]+?)(?:\s*\([A-Z]+\))?\n/i);
+      if (fromMatch && toMatch) {
+        originStation = originStation || fromMatch[1].trim();
+        destinationStation = destinationStation || toMatch[1].trim();
+        break;
+      }
+      const histPair = extractChennaiSuburbanRoutePair(turnText);
+      if (histPair.originStation && histPair.destinationStation) {
+        originStation = originStation || histPair.originStation;
+        destinationStation = destinationStation || histPair.destinationStation;
+        break;
+      }
+    }
+  }
+
+  // Handle single-station prompt like "trains from Tambaram"
+  if (!originStation && !destinationStation) {
+    const onlyFrom = s.match(/\bfrom\s+([a-z0-9.\s]{2,32}?)(?:\s+(?:on|tomorrow|today|after|before)|[?!.,]|$)/i);
+    if (onlyFrom && resolveChennaiStation(onlyFrom[1].trim()).ok) {
+      originStation = onlyFrom[1].trim();
+    }
+  }
+
+  const dateMatch = s.match(
+    /\b(today|tomorrow|day after tomorrow|sunday|monday|tuesday|wednesday|thursday|friday|saturday|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s+\d{4})?)\b/i
+  );
+
+  let dayType = "AUTO";
+  if (/\bweekday\b/i.test(s)) dayType = "WEEKDAY";
+  else if (/\bsaturday\b/i.test(s) && !dateMatch) dayType = "SATURDAY";
+  else if (/\bsunday\b/i.test(s) && !dateMatch) dayType = "SUNDAY";
+
+  let departureAfter = "";
+  let departureBefore = "";
+  const betweenTimes = s.match(
+    /\bbetween\s+(\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)?)\s+and\s+(\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)?)\b/i
+  );
+  if (betweenTimes) {
+    departureAfter = parseTimeTokenTo24h(betweenTimes[1]);
+    departureBefore = parseTimeTokenTo24h(betweenTimes[2]);
+  } else {
+    const afterMatch = s.match(/\b(?:after|from|post)\s+(\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)|\d{1,2}[:.]\d{2})\b/i);
+    const beforeMatch = s.match(/\b(?:before|until|till|by)\s+(\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)|\d{1,2}[:.]\d{2})\b/i);
+    if (afterMatch) departureAfter = parseTimeTokenTo24h(afterMatch[1]);
+    if (beforeMatch) departureBefore = parseTimeTokenTo24h(beforeMatch[1]);
+    if (!departureAfter && !departureBefore) {
+      if (/\bmorning\b/i.test(s)) {
+        departureAfter = "04:00";
+        departureBefore = "11:59";
+      } else if (/\bevening\b/i.test(s)) {
+        departureAfter = "16:00";
+        departureBefore = "23:59";
+      } else if (/\bafternoon\b/i.test(s)) {
+        departureAfter = "12:00";
+        departureBefore = "16:30";
+      }
+    }
+  }
+
+  return {
+    originStation,
+    destinationStation,
+    ...(dateMatch?.[1] ? { travelDate: dateMatch[1] } : {}),
+    dayType,
+    ...(departureAfter ? { departureAfter } : {}),
+    ...(departureBefore ? { departureBefore } : {}),
+    includeIntermediateStops: true,
+    includeAllServices: true,
+    maxResults: /\bfirst\s+(?:scheduled\s+)?train\b/i.test(s) ? 5 : 100
+  };
 }
 
 function formatToolOutputsFallback(executedToolOutputs = [], userMessage = "") {
@@ -1146,6 +2128,45 @@ async function tryExecuteDeterministicDirect({
         executedTools: [{ name: "managePreferences", ok: output?.ok !== false }]
       };
     }
+
+    // Deterministic Chennai Suburban & MRTS scheduled train lookup (0 AI calls, verified data only)
+    if (isChennaiSuburbanTrainQuery(message, history)) {
+      const trainNumMatch = message.match(CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN);
+      const suburbanTool = byAdvName.get("searchChennaiSuburbanTrains");
+      const routeTool = byAdvName.get("getChennaiTrainRoute");
+      const args = extractChennaiSuburbanArgs(message, history);
+
+      if (
+        trainNumMatch &&
+        routeTool &&
+        (!args.originStation || !args.destinationStation) &&
+        /\b(?:route|stops?|stations?|schedule)\b/i.test(message)
+      ) {
+        const output = await routeTool.function({ trainNumber: trainNumMatch[1] });
+        const reply = formatLifestyleOrSearchToolOutput("getChennaiTrainRoute", output);
+        const richPayload = extractRichPayloadFromToolOutputs([{ name: "getChennaiTrainRoute", output }]);
+        return {
+          reply,
+          rawReply: reply,
+          routeInfo: { tier: "DIRECT_EXECUTION", toolNames: ["getChennaiTrainRoute"], trimCacheHit: false, directExecution: true },
+          executedTools: [{ name: "getChennaiTrainRoute", ok: output?.ok !== false }],
+          ...(richPayload ? { richPayload } : {})
+        };
+      }
+
+      if (suburbanTool) {
+        const output = await suburbanTool.function(args);
+        const reply = formatChennaiSuburbanChatReply(output);
+        const richPayload = extractRichPayloadFromToolOutputs([{ name: "searchChennaiSuburbanTrains", output }]);
+        return {
+          reply,
+          rawReply: reply,
+          routeInfo: { tier: "DIRECT_EXECUTION", toolNames: ["searchChennaiSuburbanTrains"], trimCacheHit: false, directExecution: true },
+          executedTools: [{ name: "searchChennaiSuburbanTrains", ok: output?.ok !== false }],
+          ...(richPayload ? { richPayload } : {})
+        };
+      }
+    }
   }
 
   return null;
@@ -1224,6 +2245,169 @@ function buildFallbackToolArgs(toolName, message) {
   }
   if (toolName === "getWikiSummary") return { topic: message.replace(/\b(?:on\s+wikipedia|wikipedia|summary|who\s+is|who\s+was)\b/gi, "").trim() };
   if (toolName === "webSearch") return { query: message.slice(0, 120) };
+  if (
+    toolName === "compareProductPrices" ||
+    toolName === "searchAmazonProducts" ||
+    toolName === "searchFlipkartProducts" ||
+    toolName === "searchMyntraProducts" ||
+    toolName === "searchMeeshoProducts"
+  ) {
+    const explicitPlatforms = [];
+    if (/\bamazon(?:\.in)?\b/i.test(lower)) explicitPlatforms.push("amazon");
+    if (/\bflipkart\b/i.test(lower)) explicitPlatforms.push("flipkart");
+    if (/\bmyntra\b/i.test(lower)) explicitPlatforms.push("myntra");
+    if (/\bmeesho\b/i.test(lower)) explicitPlatforms.push("meesho");
+
+    const cleaned = String(message || "")
+      .replace(
+        /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:compare|find|search(?:\s+for)?|check|get|show(?:\s+me)?|what(?:'s|\s+is)\s+the)\s+(?:online\s+)?(?:prices?\s+(?:of|for)\s+)?/i,
+        ""
+      )
+      .replace(
+        /\b(?:on|in|across)\s+(?:amazon(?:\.in)?|flipkart|myntra|meesho)(?:[,\s]+(?:and|or|vs\.?)\s+(?:amazon(?:\.in)?|flipkart|myntra|meesho))*\b/gi,
+        ""
+      )
+      .replace(/\b(?:lowest|cheapest|best)\s+price(?:s)?(?:\s+(?:for|of))?\b/gi, "")
+      .replace(/\bprices?\b\s*$/i, "")
+      .replace(/[?!.]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      query: cleaned || String(message || "").trim().slice(0, 120),
+      ...(toolName === "compareProductPrices" && explicitPlatforms.length > 0
+        ? { platforms: explicitPlatforms }
+        : {})
+    };
+  }
+  if (toolName === "getPriceHistory") {
+    const cleaned = String(message || "")
+      .replace(
+        /^(?:please\s+|can\s+you\s+)?(?:show|get|check|find|track)\s+(?:the\s+)?(?:price\s+history|price\s+trend|historical\s+prices?|price)\s*(?:of|for)?\s*/i,
+        ""
+      )
+      .replace(/[?!.]+$/g, "")
+      .trim();
+    return {
+      query: cleaned || String(message || "").trim().slice(0, 120),
+      track: /\btrack\b/i.test(lower)
+    };
+  }
+  if (
+    toolName === "compareGroceryPrices" ||
+    toolName === "searchZeptoProducts" ||
+    toolName === "searchBlinkitProducts" ||
+    toolName === "searchInstamartProducts"
+  ) {
+    const pincodeMatch = String(message || "").match(/\b(\d{6})\b/);
+    const locMatch = String(message || "").match(
+      /\b(?:in|at|for|near)\s+([a-z][a-z\s]{2,35}?)(?:\s+(?:pincode|\d{6}|on\s+zepto|on\s+blinkit|on\s+instamart)|[?!.,]|$)/i
+    );
+    const loc = locMatch?.[1]?.trim() || extractIndianLocationFromText(message)?.displayLocation || "";
+    const cleaned = String(message || "")
+      .replace(
+        /^(?:please\s+|can\s+you\s+)?(?:compare|find|search(?:\s+for)?|check|get)\s+(?:prices?\s+(?:of|for)\s+)?/i,
+        ""
+      )
+      .replace(/\b(?:on|across)\s+(?:zepto|blinkit|swiggy\s+instamart|instamart)(?:[,\s]+(?:and\s+)?(?:zepto|blinkit|swiggy\s+instamart|instamart))*\b/gi, "")
+      .replace(/\b(?:in|at|for|near)\s+\d{6}\b/gi, "")
+      .replace(/[?!.]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      query: cleaned || String(message || "").trim().slice(0, 120),
+      ...(loc ? { location: loc } : {}),
+      ...(pincodeMatch?.[1] ? { pincode: pincodeMatch[1] } : {})
+    };
+  }
+  if (toolName === "searchMovies" || toolName === "searchTheatres") {
+    const city = extractIndianLocationFromText(message)?.displayLocation ||
+      String(message || "").match(/\b(?:in|at)\s+([A-Za-z][A-Za-z\s]{2,25})(?:\b|$)/i)?.[1]?.trim() ||
+      "";
+    const dateMatch = String(message || "").match(
+      /\b(today|tomorrow|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/i
+    );
+    const chainMatch = String(message || "").match(/\b(pvr|inox|imax|cinepolis|ags|sathyam)\b/i);
+    return {
+      ...(city ? { city } : {}),
+      ...(dateMatch?.[1] ? { date: dateMatch[1] } : {}),
+      ...(chainMatch?.[1] ? { theatreChain: chainMatch[1].toUpperCase() } : {})
+    };
+  }
+  if (toolName === "searchChennaiSuburbanTrains") {
+    return extractChennaiSuburbanArgs(message);
+  }
+  if (toolName === "getChennaiTrainRoute") {
+    const m = String(message || "").match(CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN);
+    return { trainNumber: m?.[1] || "" };
+  }
+  if (toolName === "searchTrains") {
+    const routeMatch = String(message || "").match(
+      /\b(?:from|between)\s+([a-z][a-z\s]{1,28}?)\s+(?:to|and)\s+([a-z][a-z\s]{1,28}?)(?:\s+(?:on|for|tomorrow|today|tonight|\d)|[?!.,]|$)/i
+    );
+    const dateMatch = String(message || "").match(
+      /\b(today|tomorrow|tonight|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/i
+    );
+    const classMatch = String(message || "").match(/\b(1A|2A|3A|3E|SL|CC|EC)\b/i);
+    return {
+      ...(routeMatch?.[1] ? { source: routeMatch[1].trim() } : {}),
+      ...(routeMatch?.[2] ? { destination: routeMatch[2].trim() } : {}),
+      ...(dateMatch?.[1] ? { date: dateMatch[1] } : {}),
+      ...(classMatch?.[1] ? { travelClass: classMatch[1].toUpperCase() } : {})
+    };
+  }
+  if (toolName === "searchBuses") {
+    const routeMatch = String(message || "").match(
+      /\b(?:from|between)\s+([a-z][a-z\s]{1,28}?)\s+(?:to|and)\s+([a-z][a-z\s]{1,28}?)(?:\s+(?:on|for|tomorrow|today|tonight|under|morning|afternoon|evening|night|\d)|[?!.,]|$)/i
+    );
+    const dateMatch = String(message || "").match(
+      /\b(today|tomorrow|tonight|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/i
+    );
+    const typeMatch = String(message || "").match(/\b(ac\s+sleeper|non[- ]ac\s+sleeper|sleeper|seater|ac)\b/i);
+    const windowMatch = String(message || "").match(/\b(morning|afternoon|evening|night|late)\b/i);
+    const priceMatch = String(message || "").match(/\bunder\s*(?:₹|rs\.?|inr)?\s*(\d{3,5})\b/i);
+    return {
+      ...(routeMatch?.[1] ? { fromCity: routeMatch[1].trim() } : {}),
+      ...(routeMatch?.[2] ? { toCity: routeMatch[2].trim() } : {}),
+      ...(dateMatch?.[1] ? { date: dateMatch[1] } : {}),
+      ...(typeMatch?.[1] ? { busType: typeMatch[1] } : {}),
+      ...(windowMatch?.[1] ? { departureWindow: windowMatch[1].toLowerCase() } : {}),
+      ...(priceMatch?.[1] ? { maxPrice: Number(priceMatch[1]) } : {})
+    };
+  }
+  if (toolName === "searchZomatoRestaurants") {
+    const loc = extractIndianLocationFromText(message)?.displayLocation ||
+      String(message || "").match(/\b(?:in|near|at)\s+([a-z][a-z\s]{2,30})(?:[?!.,]|$)/i)?.[1]?.trim() ||
+      "";
+    const cleaned = String(message || "")
+      .replace(/^(?:please\s+|can\s+you\s+)?(?:find|search(?:\s+for)?|show)\s+/i, "")
+      .replace(/\b(?:on\s+zomato)\b/gi, "")
+      .replace(/\b(?:in|near|at)\s+[a-z][a-z\s]{2,30}$/i, "")
+      .trim();
+    return {
+      ...(cleaned ? { query: cleaned } : {}),
+      ...(loc ? { location: loc } : {})
+    };
+  }
+  if (toolName === "getConnectedAccounts" || toolName === "getProviderCapabilities") {
+    const providerMatch = lower.match(/\b(amazon|flipkart|blinkit|zepto|instamart|bookmyshow|irctc|redbus)\b/);
+    return providerMatch?.[1] ? { provider: providerMatch[1] } : {};
+  }
+  if (toolName === "searchLocalPlaces") {
+    const ent = extractUnifiedEntities(message);
+    return { query: ent.query, ...(ent.location ? { location: ent.location } : {}) };
+  }
+  if (toolName === "searchNews" || toolName === "searchYouTube" || toolName === "researchWithGemini" || toolName === "getAiSearchAnswers") {
+    return { query: String(message || "").trim().slice(0, 200) };
+  }
+  if (toolName === "searchQuickCommerce") {
+    const plat = /\bblinkit\b/.test(lower) ? "blinkit" : /\bzepto\b/.test(lower) ? "zepto" : "swiggy_instamart";
+    const ent = extractUnifiedEntities(message);
+    return { platform: plat, query: ent.query, ...(ent.location ? { location: ent.location } : {}) };
+  }
+  if (toolName === "openSelectedBus") {
+    const tripMatch = String(message || "").match(/\btrip\s*(?:id)?\s*[:#]?\s*([a-z0-9_-]{3,40})\b/i);
+    return { provider: "redBus", tripId: tripMatch?.[1] || "" };
+  }
   return {};
 }
 
@@ -1248,9 +2432,12 @@ async function executeQuotaFallback({
       formatted ||
       "My AI neuron quota is temporarily exhausted right now, and I could not complete the final summary. Please try again after the daily limit resets.";
 
+    const richPayload = extractRichPayloadFromToolOutputs(executedToolOutputs);
+    const alignedFallbackReply = alignSpokenReplyWithRichPayload(finalReply, richPayload);
+
     return {
-      reply: finalReply,
-      rawReply: finalReply,
+      reply: alignedFallbackReply,
+      rawReply: alignedFallbackReply,
       routeInfo: {
         ...(routeInfo || { tier: "QUOTA_FALLBACK", toolNames: [] }),
         isQuotaFallback: true
@@ -1260,6 +2447,7 @@ async function executeQuotaFallback({
         ok: entry.output?.ok !== false,
         incomplete: entry.output?.liveSearchStatus === "failed"
       })),
+      ...(richPayload ? { richPayload } : {}),
       ...(deviceActions.length > 0 ? { deviceAction: deviceActions[0], deviceActions } : {})
     };
   }
@@ -1284,10 +2472,12 @@ async function executeQuotaFallback({
     const formatted = stripMarkdownForVoice(
       formatToolOutputsFallback(fallbackExecuted, effectiveMessage)
     );
-    if (formatted) {
+    const richPayload = extractRichPayloadFromToolOutputs(fallbackExecuted);
+    const alignedFallbackReply = alignSpokenReplyWithRichPayload(formatted, richPayload);
+    if (alignedFallbackReply) {
       return {
-        reply: formatted,
-        rawReply: formatted,
+        reply: alignedFallbackReply,
+        rawReply: alignedFallbackReply,
         routeInfo: {
           tier: "QUOTA_FALLBACK",
           toolNames: fallbackExecuted.map((e) => e.name),
@@ -1298,7 +2488,8 @@ async function executeQuotaFallback({
           name: e.name,
           ok: e.output?.ok !== false,
           incomplete: e.output?.liveSearchStatus === "failed"
-        }))
+        })),
+        ...(richPayload ? { richPayload } : {})
       };
     }
   }
@@ -1589,12 +2780,66 @@ export async function runHybridRouter({
     rawReply = FOOD_LOCATION_REQUIRED_REPLY;
   }
 
+  // Safety guard: if webSearch was required by routing but the model skipped calling it, execute webSearch now so it never relies on outdated memory
+  const requiredWebSearch =
+    Array.isArray(routeInfo?.toolNames) && routeInfo.toolNames.includes("webSearch");
+  const calledWebSearch = executedToolOutputs.some((entry) => entry.name === "webSearch");
+  if (requiredWebSearch && !calledWebSearch) {
+    const webSearchTool = wrappedAdvanced.find((t) => t.name === "webSearch");
+    if (webSearchTool) {
+      const searchArgs = buildFallbackToolArgs("webSearch", effectiveMessage);
+      const searchOutput = await webSearchTool.function(searchArgs);
+      if (searchOutput?.ok && typeof scopedAi?.run === "function") {
+        const synthResult = await scopedAi.run(model, {
+          messages: [
+            { role: "system", content: systemPrompt },
+            ...safeHistory,
+            {
+              role: "user",
+              content: `${effectiveMessage}\n\nVerified live web search results:\n${JSON.stringify(searchOutput).slice(0, 4500)}\n\nSummarize ONLY these verified results with source titles and URLs. Do not use outdated memory.`
+            }
+          ],
+          forceNoTools: true,
+          max_tokens: targetMaxTokens
+        });
+        const synthReply =
+          synthResult?.response ?? synthResult?.choices?.[0]?.message?.content ?? "";
+        rawReply = synthReply || formatLifestyleOrSearchToolOutput("webSearch", searchOutput);
+      } else if (searchOutput?.ok) {
+        rawReply = formatLifestyleOrSearchToolOutput("webSearch", searchOutput);
+      } else {
+        rawReply =
+          "I could not verify current information right now because live web search failed. Please try again shortly.";
+      }
+    }
+  }
+
+  // Safety guard: if webSearch failed with no other successful tool output, never fall back to outdated memory
+  const webSearchFailedOnly =
+    executedToolOutputs.some((entry) => entry.name === "webSearch" && entry.output?.ok === false) &&
+    !executedToolOutputs.some((entry) => entry.output?.ok === true);
+  if (
+    webSearchFailedOnly &&
+    !/\b(?:could\s+not|couldn't|unable|cannot|can't|failed|unavailable|not\s+verified|unverified)\b/i.test(
+      String(rawReply || "")
+    )
+  ) {
+    rawReply =
+      "I could not verify current information right now because live web search failed. Please try again shortly.";
+  }
+
   const deviceActions = executedToolOutputs
     .filter((entry) => entry.name === "executeDeviceAction" && entry.output?.ok && entry.output?.deviceAction)
     .map((entry) => entry.output.deviceAction);
 
+  const richPayload = extractRichPayloadFromToolOutputs(executedToolOutputs);
+  const alignedReply = alignSpokenReplyWithRichPayload(
+    stripMarkdownForVoice(rawReply),
+    richPayload
+  );
+
   return {
-    reply: stripMarkdownForVoice(rawReply),
+    reply: alignedReply,
     rawReply,
     routeInfo,
     providerInfo: typeof AI?.getProviderInfo === "function" ? AI.getProviderInfo() : null,
@@ -1603,6 +2848,7 @@ export async function runHybridRouter({
       ok: entry.output?.ok !== false,
       incomplete: entry.output?.liveSearchStatus === "failed"
     })),
+    ...(richPayload ? { richPayload } : {}),
     ...(updatedFoodLocation ? { updatedFoodLocation } : {}),
     ...(deviceActions.length > 0 ? { deviceAction: deviceActions[0], deviceActions } : {})
   };

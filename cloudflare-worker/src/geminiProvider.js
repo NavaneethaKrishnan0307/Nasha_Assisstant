@@ -7,7 +7,7 @@ import {
 
 export const GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
-export const GEMINI_REQUEST_TIMEOUT_MS = 20000;
+export const GEMINI_REQUEST_TIMEOUT_MS = 28000;
 
 const GEMINI_AUTH_PATTERN =
   /api\s*key\s*(?:not\s+valid|invalid|expired|missing|revoked)|API_KEY_INVALID|permission_denied|unauthenticated|unauthorized/i;
@@ -212,6 +212,21 @@ export function buildGeminiRequestPayload({
     payload.systemInstruction = { parts: systemParts };
   }
 
+  const hasFunctionResponse = contents.some((c) =>
+    Array.isArray(c?.parts) && c.parts.some((p) => Boolean(p?.functionResponse))
+  );
+  const FORCE_FIRST_TURN_TOOL_NAMES = new Set([
+    "chooseTool",
+    "webSearch",
+    "convertCurrency",
+    "getPublicHolidays",
+    "getWordDefinition",
+    "getCurrentDateTime",
+    "getWeather",
+    "getGoldPrice",
+    "getStockQuote"
+  ]);
+
   const functionDeclarations = convertToolsToGeminiDeclarations(tools);
   if (functionDeclarations.length > 0) {
     payload.tools = [{ functionDeclarations }];
@@ -220,6 +235,18 @@ export function buildGeminiRequestPayload({
         functionCallingConfig: {
           mode: "ANY",
           allowedFunctionNames: ["chooseTool"]
+        }
+      };
+    } else if (
+      !hasFunctionResponse &&
+      ((functionDeclarations.length === 1 &&
+        FORCE_FIRST_TURN_TOOL_NAMES.has(functionDeclarations[0].name)) ||
+        functionDeclarations.some((d) => d.name === "webSearch"))
+    ) {
+      payload.toolConfig = {
+        functionCallingConfig: {
+          mode: "ANY",
+          allowedFunctionNames: functionDeclarations.map((d) => d.name)
         }
       };
     }
@@ -428,46 +455,66 @@ export async function callGeminiGenerateContent({
     maxTokens
   });
 
-  let response;
-  try {
-    response = await fetchWithTimeout(
-      endpoint,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": trimmedKey
+  const MAX_TRANSIENT_ATTEMPTS = 3;
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= MAX_TRANSIENT_ATTEMPTS; attempt++) {
+    let response;
+    try {
+      response = await fetchWithTimeout(
+        endpoint,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": trimmedKey
+          },
+          body: JSON.stringify(payload)
         },
-        body: JSON.stringify(payload)
-      },
-      timeoutMs,
-      fetchImpl
-    );
-  } catch (error) {
-    const isTimeout = error?.name === "TimeoutError";
-    throw new UpstreamAiError(
-      `Google AI Studio ${isTimeout ? "request timed out" : "network request failed"}`,
-      {
-        status: 502,
-        code: isTimeout ? "TIMEOUT_ERROR" : "NETWORK_ERROR",
-        provider: "google_ai_studio",
-        details: {
+        timeoutMs,
+        fetchImpl
+      );
+    } catch (error) {
+      const isTimeout = error?.name === "TimeoutError";
+      lastError = new UpstreamAiError(
+        `Google AI Studio ${isTimeout ? "request timed out" : "network request failed"}`,
+        {
+          status: 502,
+          code: isTimeout ? "TIMEOUT_ERROR" : "NETWORK_ERROR",
           provider: "google_ai_studio",
-          model,
-          reason: redactSecrets(error?.message || "Network error", env)
+          details: {
+            provider: "google_ai_studio",
+            model,
+            reason: redactSecrets(error?.message || "Network error", env)
+          }
         }
+      );
+      if (!isTimeout && attempt < MAX_TRANSIENT_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, attempt * 450));
+        continue;
       }
-    );
+      throw lastError;
+    }
+
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      lastError = classifyGeminiHttpError(response.status, data, model, env);
+      const isTransientRetryable =
+        (response.status === 429 || (response.status >= 500 && response.status <= 599)) &&
+        attempt < MAX_TRANSIENT_ATTEMPTS;
+      if (isTransientRetryable) {
+        await new Promise((r) => setTimeout(r, attempt * 500));
+        continue;
+      }
+      throw lastError;
+    }
+
+    const normalized = normalizeGeminiResponse(data);
+    return {
+      normalized,
+      httpStatus: response.status
+    };
   }
 
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw classifyGeminiHttpError(response.status, data, model, env);
-  }
-
-  const normalized = normalizeGeminiResponse(data);
-  return {
-    normalized,
-    httpStatus: response.status
-  };
+  throw lastError;
 }

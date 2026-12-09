@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext HTTP for local Voice Studio TTS gateway and ESP32-S3 LAN/SoftAP links -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

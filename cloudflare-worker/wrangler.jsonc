@@ -14,5 +14,8 @@
   "vars": {
     "CF_ACCOUNT_ID": "2348131cd5415ad61ecbeb8b40793d0f",
     "GEMINI_MODEL": "gemini-3.5-flash-lite"
+  },
+  "triggers": {
+    "crons": ["0 */6 * * *"]
   }
 }

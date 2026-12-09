@@ -1,5 +1,7 @@
 import { CACHE_TTLS_MS, normalizeCacheText, withToolCache } from "../cache.js";
 import { createPreferenceStore } from "../preferenceStore.js";
+import { createEightActorsService } from "../services/eightActorsService.js";
+import { createSearchStorageStore } from "../services/searchStorageStore.js";
 import {
   coerceOptionalNumber,
   coerceOptionalString,
@@ -9,6 +11,7 @@ import {
   fetchWithTimeout
 } from "../utils.js";
 import { createLifestyleTools } from "./lifestyleTools.js";
+import { createCommerceTravelTools } from "./commerceTravelTools.js";
 import { fetchLiveStockDetails } from "./stockService.js";
 
 const COUNTRY_NAME_TO_ISO = {
@@ -166,13 +169,33 @@ export function createAdvancedTools({
   cache = null,
   waitUntil = null,
   preferenceStore = null,
-  profileId = "default"
+  profileId = "default",
+  storageStore = null,
+  eightActorsService = null
 } = {}) {
   const activePreferenceStore =
     preferenceStore ||
     createPreferenceStore({
       kv: env?.USER_PREFERENCES_KV || null,
       nowProvider
+    });
+  const activeStorageStore =
+    storageStore ||
+    createSearchStorageStore({
+      kv: env?.USER_PREFERENCES_KV || null,
+      env,
+      nowProvider
+    });
+  const activeEightActorsService =
+    eightActorsService ||
+    createEightActorsService({
+      fetchImpl,
+      env,
+      nowProvider,
+      timeoutMs: Math.max(timeoutMs, 15_000),
+      storageStore: activeStorageStore,
+      cache,
+      waitUntil
     });
   const getWikiSummary = {
     name: "getWikiSummary",
@@ -531,6 +554,37 @@ export function createAdvancedTools({
         };
       }
 
+      // -1. Primary Apify Google Search (`apify/google-search-scraper`) when APIFY_API_TOKEN is configured
+      if (
+        coerceOptionalString(env?.APIFY_API_TOKEN || env?.APIFY_TOKEN) &&
+        env?.DISABLE_APIFY_WEBSEARCH !== "true"
+      ) {
+        try {
+          const apifyRes = await activeEightActorsService.searchWebGoogle({
+            query: query.slice(0, 500),
+            maxResults
+          });
+          if (apifyRes?.ok && Array.isArray(apifyRes.results) && apifyRes.results.length > 0) {
+            return {
+              ok: true,
+              source: apifyRes.source || "apify/google-search-scraper",
+              actorId: apifyRes.actorId,
+              collectedAt: apifyRes.collectedAt,
+              query,
+              results: apifyRes.results.slice(0, maxResults).map((r) => ({
+                type: "web",
+                title: r.title,
+                snippet: r.description,
+                url: r.source_url,
+                priceType: r.price_type || null
+              }))
+            };
+          }
+        } catch {
+          // Gracefully fall through to Cloudflare Web Search / Tavily / zero-key search
+        }
+      }
+
       const normalizeCfWebSearchResults = (raw) => {
         const list = Array.isArray(raw?.results)
           ? raw.results
@@ -690,8 +744,8 @@ export function createAdvancedTools({
         }
       }
 
-      // 3. Zero-key parallel live search: DuckDuckGo HTML + Bing Search RSS + DuckDuckGo Instant Answer + Google News RSS + Tech RSS/HN + Wikipedia Search
-      const isNewsOrHeadlineQuery = /\b(?:news|headlines?|developments|updates|trending)\b/i.test(
+      // 3. Zero-key parallel live search: DuckDuckGo HTML + Bing Search RSS + Bing News RSS + DuckDuckGo Instant Answer + Google News RSS + Tech RSS/HN + Wikipedia Search
+      const isNewsOrHeadlineQuery = /\b(?:news|headlines?|developments|updates|trending|results|scores)\b/i.test(
         query
       );
       const isBroadTechNews =
@@ -703,28 +757,51 @@ export function createAdvancedTools({
 
       const SEARCH_STOP_WORDS = new Set([
         "the", "and", "for", "with", "from", "that", "this", "what", "which", "who", "how",
-        "find", "open", "visit", "read", "check", "give", "tell", "show", "get", "search",
-        "official", "product", "page", "website", "webpage", "site", "datasheet", "docs",
-        "documentation", "spec", "specs", "specification", "specifications", "details",
-        "price", "prices", "launch", "launched", "india", "indian", "today", "todays",
-        "top", "news", "headline", "headlines", "latest", "recent", "current", "updates",
-        "developments", "compare", "comparison", "sources", "source", "reliable", "websites",
-        "three", "five", "two", "at", "least", "identify", "explain", "difference",
-        "differences", "processor", "display", "refresh", "rate", "battery", "capacity",
-        "charging", "speed", "wireless", "technologies", "maximum", "cpu", "frequency",
-        "available", "memory", "interfaces", "include", "publication", "dates", "links",
-        "amazon", "flipkart", "discount", "discounts", "verifiable", "table", "article",
-        "author", "containing", "january", "february", "march", "april", "may", "june",
-        "july", "august", "september", "october", "november", "december", "2025", "2026"
+        "won", "win", "winning", "find", "open", "visit", "read", "check", "give", "tell",
+        "show", "get", "search", "official", "product", "page", "website", "webpage", "site",
+        "datasheet", "docs", "documentation", "spec", "specs", "specification", "specifications",
+        "details", "price", "prices", "launch", "launched", "today", "todays", "top", "news",
+        "headline", "headlines", "latest", "recent", "current", "updates", "developments",
+        "compare", "comparison", "sources", "source", "reliable", "websites", "three", "five",
+        "two", "at", "least", "identify", "explain", "difference", "differences", "processor",
+        "display", "refresh", "rate", "battery", "capacity", "charging", "speed", "wireless",
+        "technologies", "maximum", "cpu", "frequency", "available", "memory", "interfaces",
+        "include", "publication", "dates", "links", "discount", "discounts",
+        "verifiable", "table", "article", "author", "containing", "january", "february", "march",
+        "april", "may", "june", "july", "august", "september", "october", "november", "december",
+        "2025", "2026"
       ]);
 
       const SHORT_KEEP_TERMS = new Set([
         "ai", "ml", "os", "uk", "us", "io", "db", "tv", "ui", "ar", "vr", "xr"
       ]);
 
+      const COMMERCE_DOMAIN_BRAND_MAP = {
+        "amazon.in": "amazon",
+        "flipkart.com": "flipkart",
+        "zeptonow.com": "zepto",
+        "blinkit.com": "blinkit",
+        "swiggy.com": "swiggy",
+        "bookmyshow.com": "bookmyshow",
+        "in.bookmyshow.com": "bookmyshow",
+        "pvrcinemas.com": "pvr",
+        "redbus.in": "redbus",
+        "irctc.co.in": "irctc",
+        "confirmtkt.com": "confirmtkt",
+        "railyatri.in": "railyatri",
+        "zomato.com": "zomato"
+      };
+
+      const siteMatch = String(query || "").match(/\bsite:([a-z0-9.-]+)/i);
+      const requestedSiteDomain = siteMatch ? siteMatch[1].toLowerCase() : null;
+      const isCommerceOrTravelQuery =
+        /\b(?:price|prices|₹|rs\.?|inr|amazon|flipkart|zepto|blinkit|instamart|bookmyshow|pvr|inox|irctc|train|trains|bus|buses|redbus|zomato|showtimes?|tickets?)\b/i.test(
+          query
+        ) || Boolean(requestedSiteDomain);
+
       const extractQueryTerms = (text) => {
         const rawTokens = String(text || "")
-          .replace(/\bsite:\S+/gi, " ")
+          .replace(/\bsite:([a-z0-9.-]+)/gi, (_, dom) => ` ${dom} `)
           .toLowerCase()
           .replace(/[^a-z0-9.\-+]+/g, " ")
           .split(/\s+/)
@@ -732,11 +809,16 @@ export function createAdvancedTools({
         const terms = [];
         const seen = new Set();
         for (const tok of rawTokens) {
-          const clean = tok.replace(/^[.\-+]+|[.\-+]+$/g, "");
-          if (!clean || seen.has(clean)) continue;
-          if (/^[a-z0-9-]+\.(?:com|in|org|net|dev|tech|io|co|uk)(?:\.[a-z]{2})?$/i.test(clean)) {
+          let clean = tok.replace(/^[.\-+]+|[.\-+]+$/g, "");
+          if (!clean) continue;
+          if (COMMERCE_DOMAIN_BRAND_MAP[clean]) {
+            clean = COMMERCE_DOMAIN_BRAND_MAP[clean];
+          } else if (
+            /^[a-z0-9-]+\.(?:com|in|org|net|dev|tech|io|co|uk)(?:\.[a-z]{2})?$/i.test(clean)
+          ) {
             continue;
           }
+          if (seen.has(clean)) continue;
           const hasDigit = /\d/.test(clean);
           if (
             (clean.length >= 3 || (clean.length >= 2 && (hasDigit || SHORT_KEEP_TERMS.has(clean)))) &&
@@ -747,6 +829,21 @@ export function createAdvancedTools({
           }
         }
         return terms;
+      };
+
+      const cleanQueryForSearchEngines = (rawQuery) => {
+        const hadWhoWon = /\bwho\s+won\b/i.test(rawQuery);
+        let cleaned = String(rawQuery || "")
+          .replace(/[?!.]+$/g, "")
+          .replace(/\b(?:who\s+(?:is|are|was|won)|what\s+(?:is|are)|find\s+(?:the\s+)?|tell\s+me\s+(?:about\s+)?|check\s+(?:the\s+)?)\b/gi, " ")
+          .replace(/\b(?:current|present|incumbent|today'?s)\b/gi, " ")
+          .replace(/^(?:the|a|an)\s+/i, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (hadWhoWon && cleaned && !/\bwinner\b/i.test(cleaned)) {
+          cleaned = `${cleaned} winner`;
+        }
+        return cleaned || rawQuery;
       };
 
       const significantTerms = extractQueryTerms(query);
@@ -764,31 +861,72 @@ export function createAdvancedTools({
               .replace(/\s+/g, " ")
               .trim();
 
-      const scoreWebRelevance = (item) => {
+      const OFFICIAL_SOURCE_PATTERN =
+        /\b(?:gov\.in|nic\.in|\.gov\b|presidentofindia|pmindia|keralacm|lokbhavan|fifa\.com|icc-cricket\.com|iplt20\.com|bcci\.tv|developer\.android\.com|android\.com|blog\.google|openai\.com|anthropic\.com)\b/i;
+
+      const getOfficialSourceBonus = (url) =>
+        OFFICIAL_SOURCE_PATTERN.test(String(url || "")) ? 2 : 0;
+
+      const STALE_YEAR_IN_TITLE = /\b(?:2020|2021|2022|2023|2024)\b/;
+      const queryRequestsOldYear = STALE_YEAR_IN_TITLE.test(query);
+
+      const scoreWebRelevance = (item, { relaxThreshold = false } = {}) => {
         const haystack = `${item?.title || ""} ${item?.snippet || ""} ${item?.url || ""}`.toLowerCase();
         const urlLower = String(item?.url || "").toLowerCase();
         if (
-          /\b(?:theporndude|hqporner|pornhub|xvideos|xnxx|lyricskid|taggedwiki\.zubiaga\.org)\b/i.test(
+          /\b(?:theporndude|hqporner|pornhub|xvideos|xnxx|lyricskid|taggedwiki\.zubiaga\.org|amazon\.in\/prime-videos|primevideo\.com)\b/i.test(
             haystack
           ) ||
           /\.(?:webp|png|jpg|jpeg|gif|svg)(?:$|\?)/i.test(urlLower)
         ) {
           return -1;
         }
-        if (isBroadTechNews || significantTerms.length === 0) return 1;
+        if (isBroadTechNews || significantTerms.length === 0) {
+          return 1 + getOfficialSourceBonus(urlLower);
+        }
+        const nonGeoTerms = significantTerms.filter((t) => t !== "india" && t !== "indian");
+        const checkTerms = nonGeoTerms.length > 0 ? nonGeoTerms : significantTerms;
         let matches = 0;
-        for (const term of significantTerms) {
+        for (const term of checkTerms) {
           if (haystack.includes(term)) matches += 1;
         }
-        const minRequired = significantTerms.length >= 3 ? 2 : 1;
-        return matches >= minRequired ? matches : 0;
+        const siteDomainHit = requestedSiteDomain && urlLower.includes(requestedSiteDomain);
+        const minRequired =
+          relaxThreshold || siteDomainHit
+            ? 1
+            : checkTerms.length >= 2
+              ? 2
+              : 1;
+        if (matches < minRequired) return 0;
+        const geoBonus =
+          significantTerms.includes("india") && haystack.includes("india") ? 1 : 0;
+        const siteBonus = siteDomainHit ? 3 : 0;
+        const priceBonus =
+          isCommerceOrTravelQuery && /(?:₹|rs\.?|inr)\s*\d+/i.test(haystack) ? 2 : 0;
+        const stalePenalty =
+          !queryRequestsOldYear && STALE_YEAR_IN_TITLE.test(`${item?.title || ""} ${urlLower}`)
+            ? -2
+            : 0;
+        const freshBonus =
+          !queryRequestsOldYear && /\b2026\b/.test(`${item?.title || ""} ${item?.snippet || ""}`)
+            ? 1
+            : 0;
+        return Math.max(
+          1,
+          matches + geoBonus + siteBonus + priceBonus + getOfficialSourceBonus(urlLower) + freshBonus + stalePenalty
+        );
       };
 
-      const gnewsQuery = compactCoreQuery || query;
-      const ddgHtmlUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-      const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&cc=IN&setlang=en`;
+      const engineQuery = cleanQueryForSearchEngines(query);
+      const gnewsQuery = compactCoreQuery || engineQuery || query;
+      const ddgHtmlUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(engineQuery)}`;
+      const ddgLiteUrl = `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(engineQuery)}`;
+      const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(engineQuery)}&format=rss&cc=IN&setlang=en`;
+      const bingNewsUrl = isBroadTechNews
+        ? "https://www.bing.com/news/search?q=Apple+OR+Google+OR+AI+OR+Microsoft&format=rss&cc=IN&setlang=en"
+        : `https://www.bing.com/news/search?q=${encodeURIComponent(engineQuery)}&format=rss&cc=IN&setlang=en`;
       const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(
-        query
+        engineQuery
       )}&format=json&no_html=1&skip_disambig=1`;
       const gnewsUrl = isBroadTechNews
         ? "https://news.google.com/rss/search?q=Apple+OR+Google+OR+AI+OR+Microsoft+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
@@ -805,14 +943,17 @@ export function createAdvancedTools({
       const browserHeaders = {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-IN,en;q=0.9"
       };
 
       const fetchTechFeeds = isBroadTechNews || isAiNewsQuery;
-      const searchTimeoutMs = Math.min(timeoutMs, 4000);
+      const searchTimeoutMs = Math.min(timeoutMs, 4200);
       const [
         ddgHtmlRes,
+        ddgLiteRes,
         bingRes,
+        bingNewsRes,
         ddgRes,
         gnewsRes,
         wikiRes,
@@ -822,11 +963,23 @@ export function createAdvancedTools({
       ] = await Promise.allSettled([
         fetchWithTimeout(ddgHtmlUrl, { headers: browserHeaders }, searchTimeoutMs, fetchImpl).then(
           async (r) => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            if (!r.ok || r.status === 202) throw new Error(`HTTP ${r.status}`);
+            return r.text();
+          }
+        ),
+        fetchWithTimeout(ddgLiteUrl, { headers: browserHeaders }, searchTimeoutMs, fetchImpl).then(
+          async (r) => {
+            if (!r.ok || r.status === 202) throw new Error(`HTTP ${r.status}`);
             return r.text();
           }
         ),
         fetchWithTimeout(bingUrl, { headers: browserHeaders }, searchTimeoutMs, fetchImpl).then(
+          async (r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.text();
+          }
+        ),
+        fetchWithTimeout(bingNewsUrl, { headers: browserHeaders }, searchTimeoutMs, fetchImpl).then(
           async (r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             return r.text();
@@ -870,6 +1023,18 @@ export function createAdvancedTools({
         }
       };
 
+      const unwrapBingNewsUrl = (rawHref) => {
+        const decoded = decodeHtmlEntities(String(rawHref || "").trim());
+        if (!decoded) return null;
+        try {
+          const parsed = new URL(decoded);
+          const target = parsed.searchParams.get("url");
+          return target || decoded;
+        } catch {
+          return decoded;
+        }
+      };
+
       const instantItems = [];
       if (ddgRes.status === "fulfilled" && ddgRes.value) {
         const ddg = ddgRes.value;
@@ -884,37 +1049,64 @@ export function createAdvancedTools({
         }
       }
 
-      let ddgWebItems = [];
+      const rawWebCandidates = [];
       if (ddgHtmlRes.status === "fulfilled" && ddgHtmlRes.value) {
         const html = ddgHtmlRes.value;
         const blocks = html.split(/<div[^>]*class="[^"]*\bresult\b[^"]*"[^>]*>/i).slice(1);
-        if (blocks.length > 0) {
-          ddgWebItems = blocks
-            .filter((block) => !/result--ad|ad_domain|duckduckgo\.com\/y\.js/i.test(block))
-            .map((block) => {
-              const titleMatch =
-                block.match(/class="result__a"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i) ||
-                block.match(/href="([^"]*)"[^>]*class="result__a"[^>]*>([\s\S]*?)<\/a>/i) ||
-                block.match(/class="result__a"[^>]*>([\s\S]*?)<\/a>/i);
-              if (!titleMatch) return null;
-              const url = titleMatch.length >= 3 ? decodeDdgUrl(titleMatch[1]) : null;
-              const rawTitle = titleMatch.length >= 3 ? titleMatch[2] : titleMatch[1];
-              const title = decodeHtmlEntities(rawTitle.replace(/<[^>]+>/g, "").trim());
-              const snippetMatch = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i);
-              const snippet = snippetMatch
-                ? decodeHtmlEntities(snippetMatch[1].replace(/<[^>]+>/g, "").trim())
-                : "";
-              const item = { type: "web", title, url, snippet };
-              return { item, score: scoreWebRelevance(item) };
-            })
-            .filter((entry) => entry && entry.item.title && entry.item.snippet && entry.score > 0)
-            .sort((a, b) => b.score - a.score || b.item.snippet.length - a.item.snippet.length)
-            .map((entry) => entry.item)
-            .slice(0, 4);
+        for (const block of blocks) {
+          if (/result--ad|ad_domain|duckduckgo\.com\/y\.js/i.test(block)) continue;
+          const titleMatch =
+            block.match(/class="result__a"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i) ||
+            block.match(/href="([^"]*)"[^>]*class="result__a"[^>]*>([\s\S]*?)<\/a>/i) ||
+            block.match(/class="result__a"[^>]*>([\s\S]*?)<\/a>/i);
+          if (!titleMatch) continue;
+          const url = titleMatch.length >= 3 ? decodeDdgUrl(titleMatch[1]) : null;
+          const rawTitle = titleMatch.length >= 3 ? titleMatch[2] : titleMatch[1];
+          const title = decodeHtmlEntities(rawTitle.replace(/<[^>]+>/g, "").trim());
+          const snippetMatch = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i);
+          const snippet = snippetMatch
+            ? decodeHtmlEntities(snippetMatch[1].replace(/<[^>]+>/g, "").trim())
+            : "";
+          if (title && (snippet || url)) {
+            rawWebCandidates.push({ type: "web", title, url, snippet });
+          }
         }
       }
 
+      if (ddgLiteRes.status === "fulfilled" && ddgLiteRes.value) {
+        const liteHtml = ddgLiteRes.value;
+        const linkRe = /<a\b([^>]*\bresult-link\b[^>]*)>([\s\S]*?)<\/a>/gi;
+        const linkHits = [];
+        let m;
+        while ((m = linkRe.exec(liteHtml)) !== null) {
+          const attrs = m[1] || "";
+          const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+          const url = hrefMatch ? decodeDdgUrl(hrefMatch[1]) : null;
+          const title = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+          if (!title) continue;
+          const afterSlice = liteHtml.slice(m.index, m.index + 1600);
+          const snipMatch = afterSlice.match(/class\s*=\s*["'][^"']*result-snippet[^"']*["'][^>]*>([\s\S]*?)<\/td>/i);
+          const snippet = snipMatch
+            ? decodeHtmlEntities(snipMatch[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())
+            : "";
+          linkHits.push({ type: "web", title, url, snippet });
+        }
+        for (const item of linkHits) {
+          if (item.title && (item.snippet || item.url)) {
+            rawWebCandidates.push(item);
+          }
+        }
+      }
+
+      let ddgWebItems = rawWebCandidates
+        .map((item) => ({ item, score: scoreWebRelevance(item) }))
+        .filter((entry) => entry.item.title && (entry.item.snippet || entry.item.url) && entry.score > 0)
+        .sort((a, b) => b.score - a.score || (b.item.snippet?.length || 0) - (a.item.snippet?.length || 0))
+        .map((entry) => entry.item)
+        .slice(0, Math.max(4, maxResults));
+
       let bingWebItems = [];
+      let rawBingCandidates = [];
       if (bingRes.status === "fulfilled" && bingRes.value) {
         const bingXml = bingRes.value;
         const bingMatches = [
@@ -923,30 +1115,46 @@ export function createAdvancedTools({
           )
         ];
 
-        bingWebItems = bingMatches
-          .map((match) => {
-            const item = {
-              type: "web",
-              title: decodeHtmlEntities(match[1].replace(/<[^>]+>/g, "").trim()),
-              url: decodeHtmlEntities(match[2].trim()),
-              snippet: decodeHtmlEntities(match[3].replace(/<[^>]+>/g, "").trim())
-            };
-            return { item, score: scoreWebRelevance(item) };
-          })
+        rawBingCandidates = bingMatches
+          .map((match) => ({
+            type: "web",
+            title: decodeHtmlEntities(match[1].replace(/<[^>]+>/g, "").trim()),
+            url: decodeHtmlEntities(match[2].trim()),
+            snippet: decodeHtmlEntities(match[3].replace(/<[^>]+>/g, "").trim())
+          }))
           .filter(
-            (entry) =>
-              entry.item.title &&
-              entry.item.snippet &&
-              entry.score > 0 &&
-              !/maximum size for results shown in Google searches/i.test(entry.item.snippet)
-          )
+            (item) =>
+              item.title &&
+              item.snippet &&
+              !/maximum size for results shown in Google searches/i.test(item.snippet)
+          );
+
+        bingWebItems = rawBingCandidates
+          .map((item) => ({ item, score: scoreWebRelevance(item) }))
+          .filter((entry) => entry.score > 0)
           .sort((a, b) => b.score - a.score || b.item.snippet.length - a.item.snippet.length)
           .map((entry) => entry.item)
           .slice(0, 4);
       }
 
+      // If strict threshold matched 0 web items for a commerce/travel query, relax to 1 term match
+      if (ddgWebItems.length === 0 && bingWebItems.length === 0 && isCommerceOrTravelQuery) {
+        ddgWebItems = rawWebCandidates
+          .map((item) => ({ item, score: scoreWebRelevance(item, { relaxThreshold: true }) }))
+          .filter((entry) => entry.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .map((entry) => entry.item)
+          .slice(0, 4);
+        bingWebItems = rawBingCandidates
+          .map((item) => ({ item, score: scoreWebRelevance(item, { relaxThreshold: true }) }))
+          .filter((entry) => entry.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .map((entry) => entry.item)
+          .slice(0, 4);
+      }
+
       const newsItems = [];
-      const parseRssFeed = (xml, defaultSource, limit = 5, includeDescription = false) => {
+      const parseRssFeed = (xml, defaultSource, limit = 5, includeDescription = false, unwrapUrl = null) => {
         if (!xml) return [];
         const out = [];
         for (const match of [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, limit)) {
@@ -959,15 +1167,23 @@ export function createAdvancedTools({
             ? block.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/)
             : null;
           if (!titleMatch) continue;
+          const rawUrl = linkMatch ? decodeHtmlEntities(linkMatch[1].trim()) : null;
+          const unwrappedUrl = rawUrl && unwrapUrl ? unwrapUrl(rawUrl) : rawUrl;
+          const finalUrl =
+            unwrappedUrl &&
+            /^https:\/\/news\.google\.com\/rss\/articles\//i.test(unwrappedUrl) &&
+            unwrappedUrl.length > 140
+              ? null
+              : unwrappedUrl;
           const entry = {
             type: "news",
             title: decodeHtmlEntities(titleMatch[1].trim()),
             source: sourceMatch ? decodeHtmlEntities(sourceMatch[1].trim()) : defaultSource,
-            url: linkMatch ? decodeHtmlEntities(linkMatch[1].trim()) : null,
+            url: finalUrl,
             publishedAt: pubMatch ? pubMatch[1].trim() : null
           };
           if (descMatch) {
-            const snippet = decodeHtmlEntities(descMatch[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()).slice(0, 220);
+            const snippet = decodeHtmlEntities(descMatch[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()).slice(0, 260);
             if (snippet) entry.snippet = snippet;
           }
           out.push(entry);
@@ -989,17 +1205,39 @@ export function createAdvancedTools({
           newsItems.push(...parseRssFeed(tcRes.value, "TechCrunch", 6, true).filter(aiFeedFilter).slice(0, 4));
         }
       }
+      if (bingNewsRes.status === "fulfilled" && bingNewsRes.value) {
+        const bingNewsParsed = parseRssFeed(
+          bingNewsRes.value,
+          "Bing News",
+          6,
+          true,
+          unwrapBingNewsUrl
+        ).filter((item) => isBroadTechNews || scoreWebRelevance(item) > 0);
+        newsItems.push(...bingNewsParsed);
+      }
       if (gnewsRes.status === "fulfilled" && gnewsRes.value) {
-        newsItems.push(...parseRssFeed(gnewsRes.value, "Google News", isBroadTechNews ? 4 : 10));
+        newsItems.push(...parseRssFeed(gnewsRes.value, "Google News", isBroadTechNews ? 4 : 8));
       }
 
       if (!isBroadTechNews && newsItems.length > 1 && significantTerms.length > 0) {
         newsItems.sort((a, b) => {
           const scoreItem = (it) => {
-            const hay = `${it.title || ""} ${it.source || ""}`.toLowerCase();
-            return significantTerms.reduce(
+            const hay = `${it.title || ""} ${it.snippet || ""} ${it.source || ""} ${it.url || ""}`.toLowerCase();
+            const termScore = significantTerms.reduce(
               (acc, t) => acc + (hay.includes(t) ? (/\d/.test(t) ? 3 : 1) : 0),
               0
+            );
+            const snippetBonus = it.snippet ? 2 : 0;
+            const stalePenalty =
+              !queryRequestsOldYear && STALE_YEAR_IN_TITLE.test(hay) ? -3 : 0;
+            const freshBonus =
+              !queryRequestsOldYear && /\b2026\b/.test(hay) ? 2 : 0;
+            return (
+              termScore +
+              snippetBonus +
+              freshBonus +
+              stalePenalty +
+              getOfficialSourceBonus(it.url)
             );
           };
           return scoreItem(b) - scoreItem(a);
@@ -1045,18 +1283,18 @@ export function createAdvancedTools({
       const results = [];
       const seenTitles = new Set();
       const pushUnique = (item) => {
-        const key = String(item?.title || "").toLowerCase().trim();
-        if (!key || seenTitles.has(key)) return;
+        const key = `${String(item?.title || "").toLowerCase().trim()}|${String(item?.url || "").toLowerCase().trim()}`;
+        if (!item?.title || seenTitles.has(key)) return;
         seenTitles.add(key);
         results.push(item);
       };
 
       const webCount = instantItems.length + ddgWebItems.length + bingWebItems.length;
       if (isNewsOrHeadlineQuery) {
-        for (const item of newsItems) pushUnique(item);
-        for (const item of hnItems.slice(0, 3)) pushUnique(item);
+        for (const item of newsItems.slice(0, 5)) pushUnique(item);
         for (const item of ddgWebItems.slice(0, 3)) pushUnique(item);
         for (const item of bingWebItems.slice(0, 2)) pushUnique(item);
+        for (const item of hnItems.slice(0, 2)) pushUnique(item);
         for (const item of instantItems) pushUnique(item);
       } else {
         for (const item of instantItems) pushUnique(item);
@@ -1068,7 +1306,7 @@ export function createAdvancedTools({
       }
 
       if (results.length === 0) {
-        const anyError = [ddgHtmlRes, bingRes, ddgRes, gnewsRes, wikiRes].find(
+        const anyError = [ddgHtmlRes, ddgLiteRes, bingRes, bingNewsRes, ddgRes, gnewsRes, wikiRes].find(
           (r) => r.status === "rejected"
         );
         return {
@@ -1083,7 +1321,7 @@ export function createAdvancedTools({
 
       return {
         ok: true,
-        source: "Live Web Search (DuckDuckGo / Bing / Google News / Tech Feeds / Wikipedia)",
+        source: "Live Web Search (DuckDuckGo / Bing / Bing News / Google News / Tech Feeds / Wikipedia)",
         query,
         results: results.slice(0, 10)
       };
@@ -1162,6 +1400,7 @@ export function createAdvancedTools({
         return {
           ok: true,
           source: "open.er-api.com",
+          url,
           amount,
           from,
           to,
@@ -1558,6 +1797,20 @@ export function createAdvancedTools({
     nowProvider
   });
 
+  const commerceTravelTools = createCommerceTravelTools({
+    fetchImpl,
+    env,
+    nowProvider,
+    timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
+    webSearchTool: cachedWebSearch,
+    preferenceStore: activePreferenceStore,
+    profileId,
+    cache,
+    waitUntil,
+    storageStore: activeStorageStore,
+    eightActorsService: activeEightActorsService
+  });
+
   return [
     cachedGetWikiSummary,
     cachedGetPublicHolidays,
@@ -1566,6 +1819,7 @@ export function createAdvancedTools({
     cachedFetchWebpage,
     cachedConvertCurrency,
     cachedAnalyzeStock,
-    ...lifestyleTools
+    ...lifestyleTools,
+    ...commerceTravelTools
   ];
 }

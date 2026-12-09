@@ -11,7 +11,8 @@ export const CACHE_TTLS_MS = {
   LIFESTYLE_DRESS_COLORS: 30 * 60 * 1000,
   LIFESTYLE_OUTFIT: 30 * 60 * 1000,
   LIFESTYLE_MEALS: 10 * 60 * 1000,
-  LIFESTYLE_COSMETICS: 30 * 60 * 1000
+  LIFESTYLE_COSMETICS: 30 * 60 * 1000,
+  APIFY_ACTOR_DATASET: 5 * 60 * 1000
 };
 
 export const CACHEABLE_LIFESTYLE_TOOLS = new Set([
@@ -25,6 +26,46 @@ export const UNCACHEABLE_LIFESTYLE_TOOLS = new Set([
   "managePreferences",
   "searchRecipes",
   "compareProducts"
+]);
+
+export const UNCACHEABLE_COMMERCE_TRAVEL_TOOLS = new Set([
+  "searchMovies",
+  "searchTheatres",
+  "getMovieShowtimes",
+  "getCinemaAvailability",
+  "getMovieSeatAvailability",
+  "validateMovieSeatSelection",
+  "getMovieBookingDetails",
+  "openMovieBooking",
+  "searchTrains",
+  "getTrainSchedule",
+  "getTrainFare",
+  "getTrainSeatAvailability",
+  "getTrainBookingDetails",
+  "openTrainBooking",
+  "searchChennaiSuburbanTrains",
+  "getChennaiTrainRoute",
+  "refreshChennaiSuburbanTimetable",
+  "searchBuses",
+  "getBusSchedule",
+  "getBusSeatLayout",
+  "getBusSeatAvailability",
+  "getBusBookingDetails",
+  "openBusBooking",
+  "searchAmazonProducts",
+  "searchFlipkartProducts",
+  "searchMyntraProducts",
+  "searchMeeshoProducts",
+  "compareProductPrices",
+  "getPriceHistory",
+  "searchZeptoProducts",
+  "searchBlinkitProducts",
+  "searchInstamartProducts",
+  "compareGroceryPrices",
+  "searchZomatoRestaurants",
+  "searchZomatoMenu",
+  "compareRestaurantOptions",
+  "openZomatoRestaurant"
 ]);
 
 export function normalizeCacheText(text) {
@@ -205,10 +246,13 @@ const CONTEXTUAL_OR_PERSONAL_PATTERN =
   /\b(?:my|mine|me|i|i'm|i've|we|our|us|you|your|this|that|these|those|it|its|they|them|their|he|she|him|her|there|here|earlier|previous|previously|before|last|above|remember|shared|told|repeat|again|more|details|both|either|neither|same)\b/i;
 
 const DATE_SENSITIVE_QUERY_PATTERN =
-  /\b(?:today|today's|tomorrow|yesterday|this\s+week|holiday|holidays|latest|recent|news|headlines|price|rate|weather|forecast|gold|stock|etf|current)\b/i;
+  /\b(?:today|today's|tomorrow|yesterday|this\s+week|holiday|holidays|latest|recent|news|headlines|price|rate|weather|forecast|gold|stock|etf|current|chief\s+minister|prime\s+minister|governor|president|won|winner|ipl|world\s+cup|cricket|score|results|exchange\s+rate|version|developments)\b/i;
 
 const PREFERENCE_MUTATION_OR_UNCACHEABLE_PATTERN =
   /\b(?:my\s+(?:saved\s+)?preferences|view\s+(?:my\s+)?preferences|show\s+(?:my\s+)?preferences|update\s+(?:my\s+)?preferences|save\s+(?:my\s+)?(?:preferences|skin\s+type|hair\s+type|allerg|diet|budget|favourite\s+colou?r|preferred\s+brands)|delete\s+(?:my\s+)?(?:preferences|allergy|allergies|skin\s+type|hair\s+type|budget)|clear\s+(?:my\s+)?preferences|forget\s+(?:my\s+)?preferences|recipes?|compare\s+(?:these|those|two|three)?\s*(?:products?|moisturi[sz]er|sunscreen|face\s*wash|serum|shampoo))\b/i;
+
+const UNCACHEABLE_COMMERCE_TRAVEL_PATTERN =
+  /\b(?:movies?|theatres?|theaters?|cinemas?|showtimes?|bookmyshow|pvr|inox|seat\s+(?:availability|layout|map)|adjacent\s+seats?|trains?|irctc|railway|buses?|redbus|sleeper\s+bus|seater\s+bus|amazon|flipkart|myntra|meesho|zepto|blinkit|instamart|zomato|restaurants?|grocery|groceries|compare\s+prices?|price\s+history|price\s+trend|track\s+price|booking\s+page)\b/i;
 
 export async function buildResponseCacheDescriptor({
   message,
@@ -231,13 +275,14 @@ export async function buildResponseCacheDescriptor({
   const lifestyleToolSet = new Set(
     Array.isArray(matchedLifestyleToolNames) ? matchedLifestyleToolNames : []
   );
-  const hasUncacheableLifestyle = [...lifestyleToolSet].some((name) =>
-    UNCACHEABLE_LIFESTYLE_TOOLS.has(name)
+  const hasUncacheableLifestyle = [...lifestyleToolSet].some(
+    (name) => UNCACHEABLE_LIFESTYLE_TOOLS.has(name) || UNCACHEABLE_COMMERCE_TRAVEL_TOOLS.has(name)
   );
 
   if (
     matchedBasicToolNames.includes("getCurrentDateTime") ||
     hasUncacheableLifestyle ||
+    UNCACHEABLE_COMMERCE_TRAVEL_PATTERN.test(normalizedMessage) ||
     PREFERENCE_MUTATION_OR_UNCACHEABLE_PATTERN.test(normalizedMessage) ||
     MEMORY_MUTATION_PATTERN.test(normalizedMessage) ||
     CREATIVE_VARIETY_PATTERN.test(normalizedMessage) ||
@@ -321,7 +366,7 @@ export async function buildResponseCacheDescriptor({
     return {
       cacheable: true,
       scope: "shared",
-      key: `shared\0${datePart}\0${normalizedMessage}`
+      key: `shared\0v3\0${datePart}\0${normalizedMessage}`
     };
   }
 
@@ -338,7 +383,7 @@ export async function buildResponseCacheDescriptor({
   return {
     cacheable: true,
     scope: "session",
-    key: `session\0${datePart}\0${sessionDigest}\0${normalizedMessage}`
+    key: `session\0v3\0${datePart}\0${sessionDigest}\0${normalizedMessage}`
   };
 }
 
@@ -372,7 +417,8 @@ export function resolveResponseCacheTtlMs({
     allToolNames.has("getCurrentDateTime") ||
     allToolNames.has("managePreferences") ||
     allToolNames.has("searchRecipes") ||
-    allToolNames.has("compareProducts")
+    allToolNames.has("compareProducts") ||
+    [...allToolNames].some((name) => UNCACHEABLE_COMMERCE_TRAVEL_TOOLS.has(name))
   ) {
     return 0;
   }

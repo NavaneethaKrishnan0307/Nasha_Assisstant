@@ -1,6 +1,8 @@
 package com.lovebot.connect.assistant.network
 
 import com.lovebot.connect.assistant.model.DeviceActionCommand
+import com.lovebot.connect.assistant.model.RichAssistantPayload
+import com.lovebot.connect.assistant.model.parseRichAssistantPayload
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -13,6 +15,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -41,7 +44,8 @@ class NashaAiApiService(
     sealed interface ApiOutcome {
         data class Success(
             val reply: String,
-            val deviceAction: DeviceActionCommand? = null
+            val deviceAction: DeviceActionCommand? = null,
+            val richPayload: RichAssistantPayload? = null
         ) : ApiOutcome
         data class Failure(val error: ApiError) : ApiOutcome
     }
@@ -50,7 +54,8 @@ class NashaAiApiService(
         message: String,
         history: List<ChatTurn> = emptyList(),
         memory: String = "",
-        profileId: String = ""
+        profileId: String = "",
+        deviceSecret: String = ""
     ): ApiOutcome {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) {
@@ -85,11 +90,18 @@ class NashaAiApiService(
         val payload = jsonPayload.toString()
         val requestBody = payload.toRequestBody(JSON_MEDIA_TYPE)
 
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(endpointUrl)
             .post(requestBody)
             .header("Accept", "application/json")
-            .build()
+        if (trimmedProfileId.isNotEmpty()) {
+            requestBuilder.header("X-LoveBot-Profile-Id", trimmedProfileId)
+        }
+        val trimmedSecret = deviceSecret.trim()
+        if (trimmedSecret.isNotEmpty()) {
+            requestBuilder.header("X-LoveBot-Device-Secret", trimmedSecret)
+        }
+        val request = requestBuilder.build()
 
         val call = httpClient.newCall(request)
 
@@ -101,9 +113,12 @@ class NashaAiApiService(
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (continuation.isCancelled) return
-                    val mapped = when (e) {
-                        is SocketTimeoutException -> ApiError.Timeout
-                        is UnknownHostException, is ConnectException -> ApiError.NetworkFailure(
+                    val mapped = when {
+                        e is SocketTimeoutException ||
+                            (e is InterruptedIOException &&
+                                e.message?.contains("timeout", ignoreCase = true) == true) ->
+                            ApiError.Timeout
+                        e is UnknownHostException || e is ConnectException -> ApiError.NetworkFailure(
                             e.message ?: "Unable to reach server"
                         )
                         else -> ApiError.NetworkFailure(e.message ?: "Network error")
@@ -164,7 +179,12 @@ class NashaAiApiService(
                 } else {
                     val actionObj = json.optJSONObject("deviceAction")
                     val deviceAction = actionObj?.let(::parseDeviceAction)
-                    ApiOutcome.Success(reply = reply, deviceAction = deviceAction)
+                    val richPayload = parseRichAssistantPayload(json.optJSONObject("richPayload"))
+                    ApiOutcome.Success(
+                        reply = reply,
+                        deviceAction = deviceAction,
+                        richPayload = richPayload
+                    )
                 }
             }
         } catch (_: JSONException) {
@@ -203,10 +223,10 @@ class NashaAiApiService(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .callTimeout(35, TimeUnit.SECONDS)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(130, TimeUnit.SECONDS)
             .build()
     }
 }

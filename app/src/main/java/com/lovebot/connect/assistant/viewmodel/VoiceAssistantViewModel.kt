@@ -14,10 +14,13 @@ import com.lovebot.connect.assistant.memory.SharedPreferencesUserMemoryStore
 import com.lovebot.connect.assistant.memory.UserMemoryStore
 import com.lovebot.connect.assistant.model.AssistantMessage
 import com.lovebot.connect.assistant.model.AssistantPhase
+import com.lovebot.connect.assistant.model.AssistedBookingState
 import com.lovebot.connect.assistant.model.CommandVerificationGate
 import com.lovebot.connect.assistant.model.MessageRole
 import com.lovebot.connect.assistant.model.MicPermissionState
 import com.lovebot.connect.assistant.model.OpenConversationVerificationGate
+import com.lovebot.connect.assistant.model.ProviderActionLink
+import com.lovebot.connect.assistant.model.RichAssistantPayload
 import com.lovebot.connect.assistant.model.SpeakerTrustLevel
 import com.lovebot.connect.assistant.model.VoiceAssistantUiState
 import com.lovebot.connect.assistant.network.NashaAiApiService
@@ -25,9 +28,12 @@ import com.lovebot.connect.assistant.repository.AssistantRepository
 import com.lovebot.connect.assistant.repository.NashaAiRepository
 import com.lovebot.connect.assistant.repository.NashaAiResult
 import com.lovebot.connect.assistant.repository.hasActiveInternetConnection
+import com.lovebot.connect.assistant.hardware.HttpEsp32AudioTransmitter
 import com.lovebot.connect.assistant.voice.AndroidSpeechRecognitionManager
-import com.lovebot.connect.assistant.voice.AndroidTextToSpeechManager
+import com.lovebot.connect.assistant.voice.DynamicVoiceTtsClient
+import com.lovebot.connect.assistant.voice.KokoroModelManager
 import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
+import com.lovebot.connect.assistant.voice.SherpaOnnxKokoroEngine
 import com.lovebot.connect.assistant.voice.SpeechCallbacks
 import com.lovebot.connect.assistant.voice.SpeechClient
 import com.lovebot.connect.assistant.voice.TtsClient
@@ -278,7 +284,52 @@ class VoiceAssistantViewModel(
                 errorMessage = null,
                 ttsWarning = null,
                 isSendingRequest = false,
-                pendingContactsPermissionAction = null
+                pendingContactsPermissionAction = null,
+                activeBookingState = null,
+                pendingProviderReturnVerification = null
+            )
+        }
+    }
+
+    fun submitUserPrompt(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || _uiState.value.isSendingRequest) return
+        happyResetJob?.cancel()
+        speechClient.cancelListening()
+        ttsClient.stop()
+        onTranscriptRecognized(trimmed, ++activeTurnId)
+    }
+
+    fun markProviderOpened(action: ProviderActionLink) {
+        _uiState.update { state ->
+            state.copy(
+                activeBookingState = AssistedBookingState.USER_COMPLETING_CHECKOUT,
+                pendingProviderReturnVerification = action
+            )
+        }
+    }
+
+    fun onReturnedFromProviderApp() {
+        _uiState.update { state ->
+            if (state.pendingProviderReturnVerification != null &&
+                state.activeBookingState == AssistedBookingState.USER_COMPLETING_CHECKOUT
+            ) {
+                state.copy(activeBookingState = AssistedBookingState.BOOKING_NOT_VERIFIED)
+            } else {
+                state
+            }
+        }
+    }
+
+    fun confirmOrDismissProviderReturn(completed: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                activeBookingState = if (completed) {
+                    AssistedBookingState.BOOKING_CONFIRMED
+                } else {
+                    AssistedBookingState.AWAITING_USER_CONFIRMATION
+                },
+                pendingProviderReturnVerification = null
             )
         }
     }
@@ -384,14 +435,14 @@ class VoiceAssistantViewModel(
     private fun handleRepositorySuccess(result: NashaAiResult.Success, turnId: Long) {
         val action = result.deviceAction
         if (action == null) {
-            handleAiReplySuccess(result.reply, turnId)
+            handleAiReplySuccess(result.reply, turnId, richPayload = result.richPayload)
             return
         }
 
         when (val execution = deviceActionExecutor.execute(action)) {
             is DeviceActionExecutionResult.Executed -> {
                 val replyText = execution.spokenFeedback?.takeIf { it.isNotBlank() } ?: result.reply
-                handleAiReplySuccess(replyText, turnId)
+                handleAiReplySuccess(replyText, turnId, richPayload = result.richPayload)
             }
             is DeviceActionExecutionResult.NeedsContactsPermission -> {
                 _uiState.update { it.copy(pendingContactsPermissionAction = execution.action) }
@@ -466,12 +517,23 @@ class VoiceAssistantViewModel(
             Regex("\\brepeat\\b.*\\b(?:last|that|again|sentence|slowly|slower)\\b").containsMatchIn(lower) ||
                 Regex("\\bsay\\s+that\\s+again\\b|^repeat[.!?]?$").containsMatchIn(lower)
         if (isRepeatRequest) {
+            val ignoredVoiceControlReplies = setOf(
+                "Sure, I'll speak faster from now on.",
+                "Got it, I'll speak more slowly from now on.",
+                "I have reset my voice speed to normal."
+            )
             val lastReply = previousMessages
-                .lastOrNull { it.role == MessageRole.ASSISTANT }
+                .lastOrNull {
+                    it.role == MessageRole.ASSISTANT && it.text.trim() !in ignoredVoiceControlReplies
+                }
                 ?.text
                 ?.trim()
                 .orEmpty()
-                .ifEmpty { _uiState.value.lastAssistantReply.trim() }
+                .ifEmpty {
+                    _uiState.value.lastAssistantReply.trim()
+                        .takeUnless { it in ignoredVoiceControlReplies }
+                        .orEmpty()
+                }
 
             if (lastReply.isEmpty()) {
                 return LocalVoiceResult("I haven't said anything yet in this conversation.")
@@ -501,7 +563,8 @@ class VoiceAssistantViewModel(
     private fun handleAiReplySuccess(
         reply: String,
         turnId: Long,
-        oneShotSpeedFactor: Float = 1.0f
+        oneShotSpeedFactor: Float = 1.0f,
+        richPayload: RichAssistantPayload? = null
     ) {
         val baseSettings = voiceSettingsProvider.getVoiceSettings()
         val effectiveSettings = baseSettings.copy(
@@ -510,20 +573,23 @@ class VoiceAssistantViewModel(
         val assistantMessage = AssistantMessage(
             id = UUID.randomUUID().toString(),
             role = MessageRole.ASSISTANT,
-            text = reply
+            text = reply,
+            richPayload = richPayload
         )
 
         _uiState.update { state ->
             state.copy(
-                phase = AssistantPhase.SPEAKING,
-                robotExpression = RobotExpression.SPEAKING,
+                // Keep THINKING while TTS prepares audio; switch to SPEAKING only in onStart so mouth syncs with real sound.
+                phase = AssistantPhase.THINKING,
+                robotExpression = RobotExpression.THINKING,
                 lastAssistantReply = reply,
                 messages = state.messages + assistantMessage,
                 voiceSettings = baseSettings.copy(
                     speed = (baseSettings.speed * sessionSpeedMultiplier).coerceIn(0.5f, 2.0f)
                 ),
                 isSendingRequest = false,
-                errorMessage = null
+                errorMessage = null,
+                activeBookingState = richPayload?.bookingState ?: state.activeBookingState
             )
         }
 
@@ -613,9 +679,19 @@ class VoiceAssistantViewModel(
                     val settingsProvider = SharedPrefsVoiceSettingsProvider(prefs)
                     val userMemoryStore = SharedPreferencesUserMemoryStore(memoryPrefs)
                     val speechManager = AndroidSpeechRecognitionManager(appContext)
-                    val ttsManager = AndroidTextToSpeechManager(appContext)
-                    val deviceActionExecutor = AndroidDeviceActionExecutor(appContext)
+                    val esp32Transmitter = HttpEsp32AudioTransmitter()
                     val profileId = settingsProvider.getOrCreateProfileId()
+                    val deviceSecret = settingsProvider.getOrCreateDeviceSecret()
+                    val kokoroModelManager = KokoroModelManager.getInstance(appContext)
+                    val localKokoroEngine = SherpaOnnxKokoroEngine(kokoroModelManager)
+                    val ttsManager = DynamicVoiceTtsClient(
+                        context = appContext,
+                        audioTransmitter = esp32Transmitter,
+                        profileId = profileId,
+                        deviceSecret = deviceSecret,
+                        localEngine = localKokoroEngine
+                    )
+                    val deviceActionExecutor = AndroidDeviceActionExecutor(appContext)
                     return VoiceAssistantViewModel(
                         repository = repository,
                         voiceSettingsProvider = settingsProvider,

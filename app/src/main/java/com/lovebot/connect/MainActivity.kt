@@ -11,6 +11,7 @@ import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.lovebot.connect.assistant.voice.cleanBotSpeechText
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -59,6 +60,7 @@ import com.lovebot.connect.ChatHistoryScreen
 import com.lovebot.connect.CustomizationScreen
 import com.lovebot.connect.ReminderAlarmScreen
 import com.lovebot.connect.WiFiSetupScreen
+import com.lovebot.connect.accounts.ui.AccountConnectionsScreen
 import com.lovebot.connect.assistant.ui.VoiceAssistantScreen
 import com.lovebot.connect.studio.ui.AnimationStudioScreen
 
@@ -131,6 +133,9 @@ fun LoveBotApp() {
         mutableStateOf(false)
     }
     var showVoiceAssistant by remember {
+        mutableStateOf(false)
+    }
+    var showAccountConnections by remember {
         mutableStateOf(false)
     }
 
@@ -326,11 +331,23 @@ fun LoveBotApp() {
                 }
             )
         }
+        else if (showAccountConnections) {
+            AccountConnectionsScreen(
+                isDarkMode = isDarkMode,
+                onBackClick = {
+                    showAccountConnections = false
+                }
+            )
+        }
         else if (showVoiceAssistant) {
             VoiceAssistantScreen(
                 isDarkMode = isDarkMode,
                 onBackClick = {
                     showVoiceAssistant = false
+                },
+                onOpenAccountsClick = {
+                    showVoiceAssistant = false
+                    showAccountConnections = true
                 }
             )
         }
@@ -499,7 +516,12 @@ fun LoveBotApp() {
                                 RobotExpression.SLEEPING ->
                                     RobotExpression.IDLE
                             }
-                            homeTts.value?.speak("Hello $userNickname! I'm $botName.", TextToSpeech.QUEUE_FLUSH, null, "bot_tap")
+                            homeTts.value?.speak(
+                                cleanBotSpeechText("Hello $userNickname! I'm $botName."),
+                                TextToSpeech.QUEUE_FLUSH,
+                                null,
+                                "bot_tap"
+                            )
                         },
                     shape = RoundedCornerShape(28.dp),
                     colors = CardDefaults.cardColors(
@@ -568,7 +590,7 @@ fun LoveBotApp() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            homeTts.value?.speak(cleanTextForSpeech(botGreeting), TextToSpeech.QUEUE_FLUSH, null, "home_bubble")
+                            homeTts.value?.speak(cleanBotSpeechText(botGreeting), TextToSpeech.QUEUE_FLUSH, null, "home_bubble")
                             Toast.makeText(context, "$botName: \"$botGreeting\"", Toast.LENGTH_SHORT).show()
                         },
                     shape = RoundedCornerShape(20.dp),
@@ -674,7 +696,7 @@ fun LoveBotApp() {
                                 color = if (isDarkMode) Color(0xFF241934) else Color.White
                             )
                             Text(
-                                text = "Voice AI assistant · tap mic & speak",
+                                text = "Voice & text AI assistant · speak or type",
                                 fontSize = 12.sp,
                                 color = (if (isDarkMode) Color(0xFF241934) else Color.White).copy(alpha = 0.85f)
                             )
@@ -892,6 +914,44 @@ fun LoveBotApp() {
                         isDarkMode = isDarkMode
                     ) {
                         showAnimationStudio = true
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Account Connections & Shopping / Tickets Voice Assistant
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    FeatureCard(
+                        title = "Accounts",
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Filled.ManageAccounts,
+                                contentDescription = "Account Connections",
+                                modifier = Modifier.size(30.dp)
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        isDarkMode = isDarkMode
+                    ) {
+                        showAccountConnections = true
+                    }
+
+                    FeatureCard(
+                        title = "Shop & Tickets",
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Filled.ShoppingBag,
+                                contentDescription = "Shopping and Tickets",
+                                modifier = Modifier.size(30.dp)
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        isDarkMode = isDarkMode
+                    ) {
+                        showVoiceAssistant = true
                     }
                 }
 

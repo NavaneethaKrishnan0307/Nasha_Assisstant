@@ -769,3 +769,172 @@ test("buildGeminiRequestPayload and normalizeGeminiResponse preserve thoughtSign
   assert.equal(normalized.response, "It is 29 degrees in Chennai.");
   assert.deepEqual(normalized.tool_calls, []);
 });
+
+test("Failover Scenarios 3, 4, 5, 6, 8: Backup enforces webSearch via ANY toolConfig, recovers when primary lacks tool access, and blocks outdated memory on search failure", async () => {
+  // Scenario 3 + 4 + 5: Primary fails because it cannot access/use tools -> backup activates,
+  // buildGeminiRequestPayload forces webSearch via mode=ANY, and backup summarizes verified results.
+  const observedGeminiToolConfigs = [];
+  let webSearchHits = 0;
+
+  const mockFetchSuccess = createDualProviderFetchMock({
+    cfResponder: async () =>
+      Response.json(
+        { success: false, errors: [{ message: "Function calling is not supported for this request" }] },
+        { status: 400 }
+      ),
+    geminiResponder: async (payload) => {
+      observedGeminiToolConfigs.push(payload.toolConfig || null);
+      const hasFnResponse = payload.contents.some((c) =>
+        c.parts?.some((p) => Boolean(p.functionResponse))
+      );
+      if (!hasFnResponse) {
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [
+                  {
+                    functionCall: {
+                      name: "webSearch",
+                      args: { query: "current Chief Minister Tamil Nadu" }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        });
+      }
+      const searchRes = payload.contents
+        .flatMap((c) => c.parts || [])
+        .find((p) => p.functionResponse?.name === "webSearch").functionResponse.response;
+      assert.equal(searchRes.ok, true);
+      assert.ok(searchRes.results.some((r) => r.title.includes("Joseph Vijay")));
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [
+                {
+                  text: `The current Chief Minister of Tamil Nadu is C. Joseph Vijay, according to the Government of Tamil Nadu (${searchRes.results[0].url}).`
+                }
+              ]
+            }
+          }
+        ]
+      });
+    },
+    externalResponder: async (url) => {
+      if (url.includes("bing.com/news/search")) {
+        webSearchHits++;
+        return new Response(
+          `<rss><channel><item><title>C. Joseph Vijay sworn in as Chief Minister of Tamil Nadu</title><link>https://www.bing.com/news/apiclick.aspx?url=${encodeURIComponent(
+            "https://www.tn.gov.in/cm"
+          )}</link><description>Official Tamil Nadu Government update: C. Joseph Vijay assumed office as Chief Minister.</description></item></channel></rss>`
+        );
+      }
+      return new Response("");
+    }
+  });
+
+  const handlerOk = createWorkerHandler({ fetchImpl: mockFetchSuccess });
+  const okRes = await handlerOk.fetch(
+    new Request("https://example.com/", {
+      method: "POST",
+      body: JSON.stringify({ message: "Who is the current Chief Minister of Tamil Nadu?" })
+    }),
+    {
+      Nasha_Assistant: "cf-secret",
+      GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
+    }
+  );
+
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.headers.get("X-Nasha-Ai-Provider"), "google_ai_studio");
+  assert.equal(okRes.headers.get("X-Nasha-Fallback-Reason"), "primary_tools_unsupported");
+  assert.equal(observedGeminiToolConfigs[0]?.functionCallingConfig?.mode, "ANY");
+  assert.deepEqual(observedGeminiToolConfigs[0]?.functionCallingConfig?.allowedFunctionNames, ["webSearch"]);
+  assert.equal(observedGeminiToolConfigs[1], null, "Turn 2 synthesis must NOT force another tool call");
+  assert.equal(webSearchHits, 1);
+  const okJson = await okRes.json();
+  assert.match(okJson.reply, /Joseph Vijay/);
+  assert.match(okJson.reply, /https:\/\/www\.tn\.gov\.in\/cm/);
+
+  // Scenario 6 + 8: Web search fails and backup attempts to answer from outdated memory ("M.K. Stalin") ->
+  // Router safety guard blocks outdated memory and reports verification failure honestly.
+  const mockFetchSearchFails = createDualProviderFetchMock({
+    cfResponder: async () =>
+      Response.json({ success: false, errors: [{ code: 4006, message: "Quota exhausted" }] }, { status: 400 }),
+    geminiResponder: async (payload) => {
+      const hasFnResponse = payload.contents.some((c) =>
+        c.parts?.some((p) => Boolean(p.functionResponse))
+      );
+      if (!hasFnResponse) {
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [{ functionCall: { name: "webSearch", args: { query: "Chief Minister Tamil Nadu" } } }]
+              }
+            }
+          ]
+        });
+      }
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [{ text: "The current Chief Minister of Tamil Nadu is M.K. Stalin." }]
+            }
+          }
+        ]
+      });
+    },
+    externalResponder: async () => new Response("Search unavailable", { status: 503 })
+  });
+
+  const handlerFail = createWorkerHandler({ fetchImpl: mockFetchSearchFails });
+  const failRes = await handlerFail.fetch(
+    new Request("https://example.com/", {
+      method: "POST",
+      body: JSON.stringify({ message: "Who is the current Chief Minister of Tamil Nadu?" })
+    }),
+    {
+      Nasha_Assistant: "cf-secret",
+      GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
+    }
+  );
+  assert.equal(failRes.status, 200);
+  const failJson = await failRes.json();
+  assert.equal(failJson.reply.includes("Stalin"), false, "Outdated memory must be blocked when live search fails");
+  assert.match(failJson.reply, /could not verify/i);
+});
+
+test("buildGeminiRequestPayload skips mode=ANY on Turn 1 for static queries once chooseTool returns []", () => {
+  const choosePayload = buildGeminiRequestPayload({
+    messages: [{ role: "user", content: "Who was the first Prime Minister of India?" }],
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "chooseTool",
+          description: "Choose tools",
+          parameters: { type: "object", properties: { tools: { type: "array" } } }
+        }
+      }
+    ]
+  });
+  assert.equal(choosePayload.toolConfig?.functionCallingConfig?.mode, "ANY");
+  assert.deepEqual(choosePayload.toolConfig?.functionCallingConfig?.allowedFunctionNames, ["chooseTool"]);
+
+  const staticAnswerPayload = buildGeminiRequestPayload({
+    messages: [{ role: "user", content: "Who was the first Prime Minister of India?" }],
+    tools: []
+  });
+  assert.equal(staticAnswerPayload.tools, undefined);
+  assert.equal(staticAnswerPayload.toolConfig, undefined);
+});

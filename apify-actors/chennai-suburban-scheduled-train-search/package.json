@@ -1,0 +1,20 @@
+{
+  "name": "chennai-suburban-scheduled-train-search",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Apify Actor for searching scheduled Chennai Suburban and MRTS local trains with verified route matching, intermediate stops, and Weekday/Saturday/Sunday schedule filtering.",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js",
+    "extract": "node scripts/extract-timetable.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "apify": "^3.2.6",
+    "cheerio": "^1.0.0",
+    "crawlee": "^3.11.4"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

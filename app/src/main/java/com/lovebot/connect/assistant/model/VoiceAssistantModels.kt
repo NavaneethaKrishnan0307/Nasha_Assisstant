@@ -20,7 +20,8 @@ data class AssistantMessage(
     val id: String,
     val role: MessageRole,
     val text: String,
-    val timestampMillis: Long = System.currentTimeMillis()
+    val timestampMillis: Long = System.currentTimeMillis(),
+    val richPayload: RichAssistantPayload? = null
 )
 
 enum class MicPermissionState {
@@ -57,7 +58,14 @@ data class VoiceSettings(
     val languageTag: String = "en-US",
     val persona: String = "Female",
     val botName: String = "LoveBot",
-    val userNickname: String = "Darling"
+    val userNickname: String = "Darling",
+    val selectedVoiceId: String = "kokoro_af_heart",
+    val selectedVoiceName: String = "Nasha Female (Heart)",
+    val selectedVoiceEngine: String = "kokoro",
+    val voiceEffect: String = "natural",
+    val ttsServerUrl: String = "https://nasha-ai.navaneethakrishnan0307.workers.dev",
+    val esp32AudioSyncEnabled: Boolean = false,
+    val esp32Host: String = "192.168.4.1"
 ) {
     val isMalePersona: Boolean
         get() = persona in listOf("Male", "Boy")
@@ -122,5 +130,7 @@ data class VoiceAssistantUiState(
     val ttsReady: Boolean = false,
     val voiceSettings: VoiceSettings = VoiceSettings(),
     val isSendingRequest: Boolean = false,
-    val pendingContactsPermissionAction: DeviceActionCommand? = null
+    val pendingContactsPermissionAction: DeviceActionCommand? = null,
+    val activeBookingState: AssistedBookingState? = null,
+    val pendingProviderReturnVerification: ProviderActionLink? = null
 )

@@ -176,7 +176,7 @@ test("createHybridTrimFunction handles mixed Tier 1 + Tier 2 combined questions 
   );
 });
 
-test("createHybridTrimFunction skips autoTrimTools for clear Tier 2 intents and invokes autoTrimTools with 14 ADVANCED_TOOLS for ambiguous queries", async () => {
+test("createHybridTrimFunction skips autoTrimTools for clear Tier 2 intents and invokes autoTrimTools with 45 ADVANCED_TOOLS for ambiguous queries", async () => {
   let receivedTools = null;
   let autoTrimCalls = 0;
   const trimFunction = createHybridTrimFunction({
@@ -189,12 +189,12 @@ test("createHybridTrimFunction skips autoTrimTools for clear Tier 2 intents and 
     }
   });
 
-  // Ambiguous query invokes autoTrimTools with all 14 ADVANCED_TOOLS
+  // Ambiguous query invokes autoTrimTools with all 61 ADVANCED_TOOLS (14 base + 47 commerce/travel/accounts/chennai-suburban/8-actors)
   const ambiguousSelected = await trimFunction([...basicTools, ...advancedTools], {}, "model", [
     { role: "user", content: "Tell me something interesting about space exploration" }
   ]);
   assert.equal(autoTrimCalls, 1);
-  assert.equal(receivedTools.length, 14);
+  assert.equal(receivedTools.length, 61);
   assert.deepEqual(
     ambiguousSelected.map((t) => t.name),
     ["getWikiSummary"]
@@ -539,7 +539,7 @@ test("VOICE_SYSTEM_PROMPT, sanitizeConversationHistory, tool schemas, and isQuot
 
   // Tool schemas remain intact after description tightening
   assert.equal(basicTools.length, 5);
-  assert.equal(advancedTools.length, 14);
+  assert.equal(advancedTools.length, 61);
   const managePref = advancedTools.find((t) => t.name === "managePreferences");
   assert.equal(managePref.parameters.properties.action.type, "string");
   assert.equal(managePref.parameters.properties.confirmed.type, "boolean");
@@ -577,4 +577,51 @@ test("VOICE_SYSTEM_PROMPT, sanitizeConversationHistory, tool schemas, and isQuot
   );
   assert.equal(isQuotaLimitError({ details: { upstream_status: 401, errors: [{ message: "Unauthorized" }] } }), false);
   assert.equal(isQuotaLimitError({ details: { upstream_status: 503, errors: [{ message: "Model busy" }] } }), false);
+});
+
+test("Live information detection routes live affairs/tech/sports/finance questions while leaving static questions unforced", () => {
+  const liveSearchQueries = [
+    "Who is the current Chief Minister of Tamil Nadu?",
+    "Who is the current Prime Minister of India?",
+    "Who is the current Governor of Tamil Nadu?",
+    "Who is the current President of India?",
+    "Who is the current Chief Minister of Kerala?",
+    "Who is the current Chief Minister of Karnataka?",
+    "What is the latest version of Android?",
+    "What are the latest developments in Google Gemini?",
+    "What are the latest developments in OpenAI?",
+    "What are the latest developments in artificial intelligence?",
+    "Who won the latest IPL?",
+    "What are the latest cricket match results?",
+    "What is the latest FIFA World Cup news?",
+    "Find the latest price of Samsung Galaxy S25 in India."
+  ];
+
+  for (const query of liveSearchQueries) {
+    assert.deepEqual(
+      detectClearTier2ToolNames(query),
+      ["webSearch"],
+      `Expected live query to route directly to webSearch: "${query}"`
+    );
+  }
+
+  assert.deepEqual(
+    detectClearTier2ToolNames("What is the current USD to INR exchange rate?"),
+    ["convertCurrency"]
+  );
+  assert.deepEqual(
+    matchBasicTools("What is today's gold price in India?", basicTools).map((t) => t.name),
+    ["getGoldPrice"]
+  );
+
+  const staticQueries = [
+    "Who was the first Prime Minister of India?",
+    "What is the capital of Tamil Nadu?",
+    "Explain how photosynthesis works.",
+    "What is the difference between RAM and ROM?"
+  ];
+  for (const query of staticQueries) {
+    assert.deepEqual(matchBasicTools(query, basicTools), [], `Static query must not match basic tools: "${query}"`);
+    assert.deepEqual(detectClearTier2ToolNames(query), [], `Static query must not force live search: "${query}"`);
+  }
 });

@@ -1,0 +1,57 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "trainNumber": { "type": "string" },
+    "trainName": { "type": "string" },
+    "serviceType": { "type": "string" },
+    "direction": { "type": "string" },
+    "originStation": { "type": "string" },
+    "originCode": { "type": "string" },
+    "destinationStation": { "type": "string" },
+    "destinationCode": { "type": "string" },
+    "departureTime": { "type": ["string", "null"] },
+    "arrivalTime": { "type": ["string", "null"] },
+    "durationMinutes": { "type": ["integer", "null"] },
+    "durationText": { "type": ["string", "null"] },
+    "operatingDays": { "type": "array" },
+    "dayType": { "type": "string" },
+    "intermediateStops": { "type": "array" },
+    "stopCount": { "type": "integer" },
+    "effectiveFrom": { "type": "string" },
+    "sourceUrl": { "type": "string" },
+    "lastVerifiedAt": { "type": "string" }
+  },
+  "views": {
+    "overview": {
+      "title": "Scheduled Trains",
+      "transformation": {
+        "fields": [
+          "trainNumber",
+          "trainName",
+          "serviceType",
+          "originStation",
+          "destinationStation",
+          "departureTime",
+          "arrivalTime",
+          "durationText",
+          "operatingDays",
+          "stopCount"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "trainNumber": { "label": "Train No.", "format": "text" },
+          "trainName": { "label": "Service", "format": "text" },
+          "serviceType": { "label": "Type", "format": "text" },
+          "originStation": { "label": "From", "format": "text" },
+          "destinationStation": { "label": "To", "format": "text" },
+          "departureTime": { "label": "Dep", "format": "text" },
+          "arrivalTime": { "label": "Arr", "format": "text" },
+          "durationText": { "label": "Duration", "format": "text" },
+          "stopCount": { "label": "Stops", "format": "number" }
+        }
+      }
+    }
+  }
+}

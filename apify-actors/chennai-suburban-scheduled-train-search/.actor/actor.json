@@ -1,0 +1,15 @@
+{
+  "actorSpecification": 1,
+  "name": "chennai-suburban-scheduled-train-search",
+  "title": "Chennai Suburban & MRTS Scheduled Train Search",
+  "description": "Searches scheduled Chennai Suburban EMU, Fast EMU, AC EMU, MEMU, and MRTS local trains using verified Southern Railway timetable data. Returns matching trains, timings, operating days, and intermediate stops.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "meta": {
+    "templateId": "js-crawlee-cheerio"
+  },
+  "input": "./input_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

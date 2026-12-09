@@ -6,12 +6,14 @@ import android.net.NetworkCapabilities
 import com.lovebot.connect.assistant.model.AssistantMessage
 import com.lovebot.connect.assistant.model.DeviceActionCommand
 import com.lovebot.connect.assistant.model.MessageRole
+import com.lovebot.connect.assistant.model.RichAssistantPayload
 import com.lovebot.connect.assistant.network.NashaAiApiService
 
 sealed interface NashaAiResult {
     data class Success(
         val reply: String,
-        val deviceAction: DeviceActionCommand? = null
+        val deviceAction: DeviceActionCommand? = null,
+        val richPayload: RichAssistantPayload? = null
     ) : NashaAiResult
     data class Error(
         val userMessage: String,
@@ -109,7 +111,8 @@ class NashaAiRepository(
         return when (val outcome = apiService.sendMessage(trimmed, historyTurns, memoryContext, profileId)) {
             is NashaAiApiService.ApiOutcome.Success -> NashaAiResult.Success(
                 reply = outcome.reply,
-                deviceAction = outcome.deviceAction
+                deviceAction = outcome.deviceAction,
+                richPayload = outcome.richPayload
             )
             is NashaAiApiService.ApiOutcome.Failure -> NashaAiResult.Error(
                 userMessage = mapErrorMessage(outcome.error),
@@ -126,7 +129,7 @@ class NashaAiRepository(
         NashaAiApiService.ApiError.NoInternet ->
             "No internet connection. Check your Wi-Fi or mobile data and try again."
         NashaAiApiService.ApiError.Timeout ->
-            "LoveBot AI took too long to respond. Please try again."
+            "Still couldn't finish fetching live results after waiting. Please try again."
         is NashaAiApiService.ApiError.HttpError -> {
             val lowerMsg = error.message.lowercase()
             if (lowerMsg.contains("4006") || lowerMsg.contains("10,000 neurons") || lowerMsg.contains("daily free allocation")) {

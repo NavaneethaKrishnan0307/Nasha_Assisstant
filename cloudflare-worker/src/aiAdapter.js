@@ -29,6 +29,9 @@ const RATE_LIMIT_TEXT_PATTERN =
 const BAD_REQUEST_TEXT_PATTERN =
   /\b(?:400|404|422)\b|bad\s+request|invalid\s+(?:request|input|parameter|argument|schema|message)|validation\s+failed/i;
 
+const PRIMARY_TOOLS_UNSUPPORTED_PATTERN =
+  /(?:function|tool)\s*(?:calling|use|s)?\s+(?:is\s+not|are\s+not|not)\s+(?:enabled|supported|available)|does\s+not\s+support\s+(?:tool|function)\s*(?:calling|use|s)/i;
+
 export function isQuotaLimitError(error) {
   if (!error) return false;
   const visited = new Set();
@@ -160,6 +163,15 @@ export function classifyCloudflareAiError(error) {
       reason: "rate_limited",
       category: "rate_limited",
       upstreamStatus: upstreamStatus || 429
+    };
+  }
+
+  if (PRIMARY_TOOLS_UNSUPPORTED_PATTERN.test(text)) {
+    return {
+      fallbackEligible: true,
+      reason: "primary_tools_unsupported",
+      category: "tools_unsupported",
+      upstreamStatus
     };
   }
 
