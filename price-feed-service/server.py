@@ -729,6 +729,19 @@ async def _irctc_fill_and_search(page, from_station: str, to_station: str, date_
     )
 
 
+# Worker platformKeys sometimes differ from Feed-B keys (e.g. the Worker's
+# Instamart def uses key "swiggy_instamart"); normalize at the boundary.
+PLATFORM_ALIASES = {
+    "swiggy_instamart": "instamart",
+    "grofers": "blinkit",
+}
+
+
+def normalize_platform(platform: str) -> str:
+    key = platform.strip().lower()
+    return PLATFORM_ALIASES.get(key, key)
+
+
 async def fetch_platform_items(
     platform: str,
     query: str,
@@ -738,6 +751,7 @@ async def fetch_platform_items(
     to_station: str = "",
     date_iso: str = "",
 ) -> List[Dict[str, Any]]:
+    platform = normalize_platform(platform)
     try:
         from playwright.async_api import async_playwright
     except ImportError as exc:  # pragma: no cover - environment dependent
@@ -834,7 +848,7 @@ async def search(
     to_station: str = Query(default=""),
     date: str = Query(default=""),
 ) -> JSONResponse:
-    platform_key = platform.strip().lower()
+    platform_key = normalize_platform(platform)
     if platform_key not in PLATFORMS:
         raise HTTPException(
             status_code=400,

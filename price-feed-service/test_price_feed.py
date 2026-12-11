@@ -273,6 +273,17 @@ class HttpContractTests(unittest.TestCase):
         self.assertTrue(res.json()["ok"])
         self.assertIn("zepto", res.json()["platforms"])
 
+    def test_worker_platform_alias_normalized(self):
+        # Worker sends platform=swiggy_instamart; Feed-B key is "instamart".
+        fetcher = AsyncMock(return_value=[])
+        with patch.object(server, "fetch_platform_items", fetcher):
+            res = self.client.get(
+                "/search",
+                params={"platform": "swiggy_instamart", "query": "milk"},
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(fetcher.await_args.args[0], "instamart")
+
     def test_unknown_platform_rejected(self):
         res = self.client.get("/search", params={"platform": "nope", "query": "milk"})
         self.assertEqual(res.status_code, 400)
