@@ -885,26 +885,39 @@ async def _irctc_fill_and_search(page, from_station: str, to_station: str, date_
         date_text = _dt.strptime(date_iso, "%Y-%m-%d").strftime("%d/%m/%Y")
     except (ValueError, TypeError):
         date_text = date_iso
+    picked = False
     if date_text:
+        # Preferred: open the Angular datepicker and really click the day
+        # cell (fill()+events alone leave the model at today on IRCTC).
         try:
-            await page.locator("#jDate").fill(date_text)
+            # Type the date slowly + Tab: PrimeNG commits the model on
+            # typed input; calendar-cell clicks and fill() do not (verified
+            # live — search silently fell back to today with those).
+            box = page.locator("#jDate")
+            await box.click(timeout=5_000)
+            await page.keyboard.press("Control+A")
+            await box.press_sequentially(date_text, delay=80)
+            await page.wait_for_timeout(500)
+            await page.keyboard.press("Tab")
+            await page.wait_for_timeout(500)
+            picked = (await box.input_value()).strip() == date_text
         except Exception:
-            pass
-        # Angular binds the date model on input/change/blur — dispatch them
-        # and verify, otherwise the search silently falls back to today.
-        try:
-            await page.evaluate(
-                f"""() => {{ const el = document.querySelector('#jDate'); if (el) {{ el.removeAttribute('readonly'); el.value = '{date_text}'; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); el.dispatchEvent(new Event('blur', {{bubbles:true}})); }} }}"""
-            )
-            await page.wait_for_timeout(400)
-            current = await page.locator("#jDate").input_value()
-            if current.strip() != date_text:
+            picked = False
+        if not picked:
+            try:
+                await page.locator("#jDate").fill(date_text)
+            except Exception:
+                pass
+            try:
                 await page.evaluate(
-                    f"""() => {{ const el = document.querySelector('#jDate'); if (el) {{ el.value = '{date_text}'; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }} }}"""
+                    f"""() => {{ const el = document.querySelector('#jDate'); if (el) {{ el.removeAttribute('readonly'); el.value = '{date_text}'; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); el.dispatchEvent(new Event('blur', {{bubbles:true}})); }} }}"""
                 )
-        except Exception:
-            pass
-    await page.keyboard.press("Escape")  # close datepicker popup covering the button
+            except Exception:
+                pass
+    if not picked:
+        # Only dismiss the calendar on the fallback path — Escape after a
+        # real day-cell click reverts the Angular date model to today.
+        await page.keyboard.press("Escape")
     await page.wait_for_timeout(600)
     await page.evaluate(
         """() => { const b = Array.from(document.querySelectorAll('button')).find(x => (x.innerText||'').includes('Search Trains')); if (b) b.click(); }"""
