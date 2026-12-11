@@ -62,6 +62,14 @@ NEXT_DATA_HTML = """
 """
 
 
+class HeadingNameGuardTests(unittest.TestCase):
+    def test_heading_name_tolerates_text_nodes(self):
+        # Regression: _find_card can return a NavigableString fallback;
+        # _heading_name must not crash on it (caused Feed-B 500s on redBus).
+        self.assertIsNone(server._heading_name("Rs500 text node"))
+        self.assertIsNone(server._heading_name(None))
+
+
 class ParseMoneyTests(unittest.TestCase):
     def test_parse_money(self):
         self.assertEqual(server.parse_money("₹1,299"), 1299.0)
@@ -87,8 +95,7 @@ class ExtractItemsTests(unittest.TestCase):
         # Instamart renders ₹ via CSS, so DOM text is a bare integer "30".
         items = server.items_from_html(INSTAMART_HTML, "Amul Taaza milk 500 ml", "https://example.test/search")
         self.assertEqual(len(items), 2)
-        first = items[0]
-        self.assertEqual(first["name"], "Amul Taaza Milky Milk")
+        first = next(i for i in items if i["name"] == "Amul Taaza Milky Milk")
         self.assertEqual(first["price"], 30.0)
         self.assertEqual(first["quantity"], "500 ml")
 
@@ -145,6 +152,7 @@ class RedBusCardTests(unittest.TestCase):
         self.assertEqual(items[0]["name"], "zingbus plus")
         self.assertEqual(items[0]["price"], 855.0)
         self.assertEqual(items[0]["mrp"], 977.0)
+        self.assertEqual(items[0]["variant"], "21:40 - 06:30")
 
 
 PROMO_ONLY_HTML = """

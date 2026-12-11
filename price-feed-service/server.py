@@ -246,12 +246,14 @@ def _card_name(card_text: str) -> Optional[str]:
         if not (4 <= len(cleaned) <= 200):
             continue
         # Journey/label lines that sit next to prices are not product names.
-        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return", "upto", "price", "let us know"):
+        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return", "upto", "price", "let us know", "view details"):
             continue
         if cleaned.lower().startswith("you are seeing"):
             continue
         # Promo banners are not products (e.g. Instamart "FREE DELIVERY" strip).
         if "free delivery" in cleaned.lower() or cleaned.lower().startswith(("offer", "sale ends")):
+            continue
+        if cleaned.lower().startswith(("save up", "save upto")) or "bank credit card" in cleaned.lower():
             continue
         if "seeing this ad" in cleaned.lower() or cleaned.lower().startswith("sponsored"):
             continue
@@ -263,7 +265,9 @@ def _card_name(card_text: str) -> Optional[str]:
     for candidate in candidates:
         if len(re.findall(r"[A-Za-z]{3,}", candidate)) >= 2:
             return candidate
-    return candidates[0] if candidates else None
+    # Single-word lines are labels/codes (CASH300, FIRST, View details…),
+    # never product names on their own. Headings are handled separately.
+    return None
 
 
 def _find_card(element):
@@ -327,6 +331,8 @@ def _is_chrome(element) -> bool:
 
 def _heading_name(card) -> Optional[str]:
     """Prefer a real heading (h1-h6) as the product name when present."""
+    if card is None or not hasattr(card, "find_all"):
+        return None
     best: Optional[str] = None
     for tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
         for heading in card.find_all(tag):
@@ -367,7 +373,7 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
         if not (4 <= len(cleaned) <= 140) or cleaned.lower() in seen:
             return
         seen.add(cleaned.lower())
-        anchor = card if getattr(card, "name", None) == "a" else card.find("a", href=True)
+        anchor = _card_anchor(card)
         href = anchor.get("href") if anchor else None
         url = urljoin(fallback_url, href) if href else fallback_url
         items.append(
@@ -542,7 +548,19 @@ _TIME_RANGE_RE = re.compile(r"\b(\d{1,2}:\d{2})\s*(?:—|–|-)\s*(\d{1,2}:\d{2}
 
 def _card_time_range(card_text: str) -> Optional[str]:
     match = _TIME_RANGE_RE.search(card_text)
-    return f"{match.group(1)} - {match.group(2)}" if match else None
+    if match:
+        return f"{match.group(1)} - {match.group(2)}"
+    # Times often sit on separate lines (departure / arrival columns).
+    times = re.findall(r"\b(\d{1,2}:\d{2})\b", card_text)
+    if len(times) >= 2:
+        return f"{times[0]} - {times[1]}"
+    return None
+
+
+def _card_anchor(card):
+    if card is None or isinstance(card, str) or not hasattr(card, "find"):
+        return None
+    return card if getattr(card, "name", None) == "a" else card.find("a", href=True)
 
 
 def _card_quantity(card_text: str) -> Optional[str]:
@@ -606,7 +624,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
-        anchor = card if getattr(card, "name", None) == "a" else card.find("a", href=True)
+        anchor = _card_anchor(card)
         url = anchor.get("href") if anchor and str(anchor.get("href", "")).startswith("http") else fallback_url
         items.append(
             {
@@ -618,20 +636,32 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 "brand": None,
                 "url": url,
                 "inStock": "out of stock" not in card_text.lower(),
+                "_cardLen": len(card_text),
             }
         )
-        if len(items) >= 6:
+        if len(items) >= 20:
             break
 
     # Prefer items that actually match the query tokens (promo-labeled cards
     # are already excluded as names, so an unmatched list here is genuine
     # results whose titles use different words than the query).
     tokens = [t for t in re.findall(r"[a-z]{3,}", query.lower()) if t not in ("the", "and", "for")]
+    # Real product cards are small; merged containers (SEO text, filter bars,
+    # whole grids) are large. Rank by card size so genuine cards win the cap.
+    items.sort(key=lambda it: it.get("_cardLen", 9999))
     if tokens:
-        matched = [it for it in items if _matches_tokens(it["name"], tokens)]
+        # Small cards are genuine products even when their name lacks query
+        # tokens (bus operators, train names); large merged containers are not.
+        matched = [
+            it for it in items
+            if _matches_tokens(it["name"], tokens) or it.get("_cardLen", 9999) <= 200
+        ]
         if matched:
             items = matched
     if items:
+        items = items[:6]
+        for it in items:
+            it.pop("_cardLen", None)
         return items
 
     # 1a) Embedded JSON state (e.g. Myntra window.__myx searchData products).
@@ -683,7 +713,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         if dedupe_key in numeric_seen:
             continue
         numeric_seen.add(dedupe_key)
-        anchor = card if getattr(card, "name", None) == "a" else card.find("a", href=True)
+        anchor = _card_anchor(card)
         url = anchor.get("href") if anchor and str(anchor.get("href", "")).startswith("http") else fallback_url
         numeric_items.append(
             {
@@ -695,15 +725,23 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 "brand": None,
                 "url": url,
                 "inStock": "out of stock" not in card_text.lower(),
+                "_cardLen": len(card_text),
             }
         )
-        if len(numeric_items) >= 6:
+        if len(numeric_items) >= 20:
             break
+    numeric_items.sort(key=lambda it: it.get("_cardLen", 9999))
     if tokens:
-        matched_numeric = [it for it in numeric_items if _matches_tokens(it["name"], tokens)]
+        matched_numeric = [
+            it for it in numeric_items
+            if _matches_tokens(it["name"], tokens) or it.get("_cardLen", 9999) <= 200
+        ]
         if matched_numeric:
             numeric_items = matched_numeric
     if numeric_items:
+        numeric_items = numeric_items[:6]
+        for it in numeric_items:
+            it.pop("_cardLen", None)
         return numeric_items
 
     # 1b2) Result tables (IRCTC train list): train number/fare rows.
