@@ -125,6 +125,28 @@ OFFER_HTML = """
 """
 
 
+REDBUS_HTML = """
+<html><body>
+  <div class="buscard">
+    <div>Direct Bus</div>
+    <div>zingbus plus</div>
+    <div>A/C Semi Sleeper / Sleeper (2+1)</div>
+    <div>21:40 — 06:30</div>
+    <div><span>₹977</span><span>₹855</span><div>Onwards</div></div>
+  </div>
+</body></html>
+"""
+
+
+class RedBusCardTests(unittest.TestCase):
+    def test_operator_name_wins_over_price_container_label(self):
+        items = server.items_from_html(REDBUS_HTML, "Chennai to Madurai bus", "https://www.redbus.in/")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "zingbus plus")
+        self.assertEqual(items[0]["price"], 855.0)
+        self.assertEqual(items[0]["mrp"], 977.0)
+
+
 class PlatformConfigTests(unittest.TestCase):
     def test_exact_platform_urls(self):
         p = server.PLATFORMS
@@ -142,6 +164,9 @@ class PlatformConfigTests(unittest.TestCase):
         self.assertEqual(p["amazon"]["login_url"], "https://www.amazon.in/ap/signin")
         self.assertEqual(p["meesho"]["login_url"], "https://www.meesho.com/")
         self.assertEqual(p["myntra"]["login_url"], "https://www.myntra.com/login")
+        self.assertEqual(p["redbus"]["login_url"], "https://www.redbus.in/")
+        self.assertEqual(p["irctc"]["login_url"], "https://www.irctc.co.in/nget/train-search")
+        self.assertEqual(p["irctc"]["search_url"], "https://www.irctc.co.in/nget/train-search")
 
     def test_isolated_profile_per_platform(self):
         dirs = {str(server.PROFILE_ROOT / k) for k in server.PLATFORMS}
@@ -161,6 +186,31 @@ class ListingAndOfferTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["name"], "Waves Bar & Lounge")
         self.assertEqual(items[0]["price"], 2600.0)
+
+
+TABLE_HTML = """
+<html><body><table>
+  <tr><td>12635</td><td>Vaigai Express</td><td>13:50</td><td>SL ₹340</td></tr>
+  <tr><td>HEADERONLY</td><td>x</td><td>y</td></tr>
+</table></body></html>
+"""
+
+
+class RouteAndTableTests(unittest.TestCase):
+    def test_redbus_url_builder(self):
+        url = server._redbus_search_url("Chennai", "Madurai", "2026-12-12")
+        self.assertEqual(url, "https://www.redbus.in/bus-tickets/chennai-to-madurai?onward=12-Dec-2026")
+
+    def test_route_query_parse(self):
+        self.assertEqual(server._parse_route_query("Chennai to Madurai"), ("Chennai", "Madurai"))
+        self.assertEqual(server._parse_route_query("milk"), ("milk", ""))
+
+    def test_table_items_extract_train_rows(self):
+        items = server.items_from_html(TABLE_HTML, "Chennai to Madurai train", "https://www.irctc.co.in/nget/train-search")
+        self.assertEqual(len(items), 1)
+        # DOM card pass wins: name from the row text, fare as price.
+        self.assertIn("Vaigai", items[0]["name"])
+        self.assertEqual(items[0]["price"], 340.0)
 
 
 class HttpContractTests(unittest.TestCase):

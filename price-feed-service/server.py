@@ -40,7 +40,7 @@ LISTEN_PORT = int(os.environ.get("PRICE_FEED_PORT", "17861"))
 # the real search results with prices. Set PRICE_FEED_HEADLESS=1 to try
 # headless on platforms that allow it.
 HEADLESS = os.environ.get("PRICE_FEED_HEADLESS", "0") in ("1", "true", "yes")
-SEARCH_TIMEOUT_S = float(os.environ.get("PRICE_FEED_SEARCH_TIMEOUT_S", "45"))
+SEARCH_TIMEOUT_S = float(os.environ.get("PRICE_FEED_SEARCH_TIMEOUT_S", "90"))
 
 # Exact platform URLs (single source of truth for Feed-B). Search patterns
 # were verified live where possible (Zepto, Instamart, District). Login uses
@@ -109,6 +109,17 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
         "name": "Myntra",
         "search_url": "https://www.myntra.com/search?text={q}",
         "login_url": "https://www.myntra.com/login",
+    },
+    # --- Buses & trains (form-driven; see fetch_platform_items) ---
+    "redbus": {
+        "name": "redBus",
+        "search_url": "https://www.redbus.in/bus-tickets/{from}-to-{to}?onward={date}",
+        "login_url": "https://www.redbus.in/",
+    },
+    "irctc": {
+        "name": "IRCTC",
+        "search_url": "https://www.irctc.co.in/nget/train-search",
+        "login_url": "https://www.irctc.co.in/nget/train-search",
     },
 }
 
@@ -230,6 +241,9 @@ def _card_name(card_text: str) -> Optional[str]:
         cleaned = re.sub(r"\s+", " ", line).strip(" •|")
         if not (4 <= len(cleaned) <= 120):
             continue
+        # Journey/label lines that sit next to prices are not product names.
+        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return"):
+            continue
         if "₹" in cleaned or "%" in cleaned or re.search(r"\b(off|discount|added|add)\b", cleaned, re.I):
             continue
         if not re.search(r"[A-Za-z]{3,}", cleaned):
@@ -342,6 +356,46 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
             _add(lines[0], anchor, lines[1] if len(lines) > 1 else None)
             if len(items) >= 6:
                 break
+    return items
+
+
+def _table_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
+    """Result-table rows (e.g. IRCTC train list): rows mentioning a 5-digit
+    train number or a ₹ fare become items (name = train cell, price = fare)."""
+    items: List[Dict[str, Any]] = []
+    seen = set()
+    for row in soup.find_all("tr"):
+        cells = [c.get_text(" ").strip() for c in row.find_all(["td", "th"])]
+        cells = [c for c in cells if c]
+        if len(cells) < 3:
+            continue
+        row_text = " ".join(cells)
+        amounts = _card_amounts(row_text)
+        train_match = re.search(r"\b\d{5}\b", row_text)
+        if not amounts and not train_match:
+            continue
+        name_cell = next((c for c in cells if train_match and train_match.group(0) in c), None)
+        if not name_cell:
+            name_cell = max(cells, key=len)
+        name = re.sub(r"\s+", " ", name_cell).strip()[:160]
+        if len(name) < 4 or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        variant = next((c for c in cells if c != name_cell and len(c) <= 160), None)
+        items.append(
+            {
+                "name": name,
+                "price": min(amounts) if amounts else None,
+                "mrp": max(amounts) if len(amounts) > 1 and max(amounts) > min(amounts) else None,
+                "quantity": _card_quantity(row_text),
+                "brand": None,
+                "variant": variant,
+                "url": fallback_url,
+                "inStock": True,
+            }
+        )
+        if len(items) >= 6:
+            break
     return items
 
 
@@ -474,6 +528,11 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     if numeric_items:
         return numeric_items
 
+    # 1b2) Result tables (IRCTC train list): train number/fare rows.
+    table_items = _table_items(soup, fallback_url)
+    if table_items:
+        return table_items
+
     # 1c) Unpriced listings (District/Zomato/BookMyShow search results show
     #     names + links; prices live on detail pages). Honest price=None.
     listing_items = _listing_items(soup, fallback_url)
@@ -507,8 +566,105 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
 # --------------------------------------------------------------------------
 
 
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.strip().lower())
+    return re.sub(r"-{2,}", "-", slug).strip("-")
+
+
+def _tomorrow_ist_iso() -> str:
+    from datetime import timedelta
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    return (datetime.now(ist).date() + timedelta(days=1)).isoformat()
+
+
+def _redbus_search_url(from_city: str, to_city: str, date_iso: str) -> str:
+    """redBus pattern: /bus-tickets/<from>-to-<to>?onward=DD-Mon-YYYY (site-native format)."""
+    try:
+        from datetime import datetime as _dt
+
+        onward = _dt.strptime(date_iso, "%Y-%m-%d").strftime("%d-%b-%Y")
+    except (ValueError, TypeError):
+        onward = date_iso
+    return f"https://www.redbus.in/bus-tickets/{_slugify(from_city)}-to-{_slugify(to_city)}?onward={onward}"
+
+
+def _parse_route_query(query: str):
+    match = re.match(r"^(.+?)\s+to\s+(.+)$", query.strip(), re.I)
+    if match:
+        return match.group(1).strip(), match.group(2).strip()
+    return query.strip(), ""
+
+
+async def _irctc_pick_station(page, selector: str, text: str) -> None:
+    """Type a station and pick its autocomplete entry (token-matched).
+    Best-effort: falls back to ArrowDown+Enter. Never bypasses OTP/CAPTCHA —
+    if IRCTC demands verification, the search simply yields no results."""
+    box = page.locator(selector).first
+    await box.click(timeout=10_000)
+    await box.fill("")
+    await box.press_sequentially(text, delay=50)
+    token = text.strip().upper()
+    picked = False
+    for _ in range(12):
+        await page.wait_for_timeout(400)
+        items = page.locator(".ui-menu-item, .ui-autocomplete li, li[role='option']")
+        count = await items.count()
+        for i in range(min(count, 12)):
+            try:
+                label = await items.nth(i).inner_text(timeout=800)
+            except Exception:
+                continue
+            if token in label.upper():
+                await items.nth(i).click(timeout=5_000)
+                picked = True
+                break
+        if picked or count:
+            break
+    if not picked:
+        await page.keyboard.press("ArrowDown")
+        await page.keyboard.press("Enter")
+    await page.wait_for_timeout(500)
+
+
+async def _irctc_fill_and_search(page, from_station: str, to_station: str, date_iso: str) -> None:
+    try:
+        await page.locator("button:has-text('English')").first.click(timeout=3_000)
+        await page.wait_for_timeout(1_000)
+    except Exception:
+        pass
+    if from_station:
+        await _irctc_pick_station(page, "#origin", from_station)
+    if to_station:
+        await _irctc_pick_station(page, "#destination", to_station)
+    try:
+        from datetime import datetime as _dt
+
+        date_text = _dt.strptime(date_iso, "%Y-%m-%d").strftime("%d/%m/%Y")
+    except (ValueError, TypeError):
+        date_text = date_iso
+    if date_text:
+        try:
+            await page.locator("#jDate").fill(date_text)
+        except Exception:
+            await page.evaluate(
+                f"""() => {{ const el = document.querySelector('#jDate'); if (el) {{ el.removeAttribute('readonly'); el.value = '{date_text}'; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }} }}"""
+            )
+    await page.keyboard.press("Escape")  # close datepicker popup covering the button
+    await page.wait_for_timeout(600)
+    await page.evaluate(
+        """() => { const b = Array.from(document.querySelectorAll('button')).find(x => (x.innerText||'').includes('Search Trains')); if (b) b.click(); }"""
+    )
+
+
 async def fetch_platform_items(
-    platform: str, query: str, pincode: str, location: str
+    platform: str,
+    query: str,
+    pincode: str,
+    location: str,
+    from_station: str = "",
+    to_station: str = "",
+    date_iso: str = "",
 ) -> List[Dict[str, Any]]:
     try:
         from playwright.async_api import async_playwright
@@ -520,7 +676,16 @@ async def fetch_platform_items(
 
     from urllib.parse import quote_plus
 
-    search_url = PLATFORMS[platform]["search_url"].format(q=quote_plus(query))
+    route_from, route_to = _parse_route_query(query)
+    from_city = (from_station or route_from).strip()
+    to_city = (to_station or route_to).strip()
+    journey_date = (date_iso or _tomorrow_ist_iso()).strip()
+    if platform == "redbus":
+        search_url = _redbus_search_url(from_city, to_city, journey_date)
+    elif platform == "irctc":
+        search_url = PLATFORMS[platform]["search_url"]
+    else:
+        search_url = PLATFORMS[platform]["search_url"].format(q=quote_plus(query))
     profile_dir = PROFILE_ROOT / platform
     profile_dir.mkdir(parents=True, exist_ok=True)
 
@@ -535,6 +700,11 @@ async def fetch_platform_items(
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
+                if platform == "irctc":
+                    try:
+                        await _irctc_fill_and_search(page, from_city, to_city, journey_date)
+                    except Exception:
+                        pass  # honest empty result if IRCTC blocks automation/login/captcha
                 # Give the SPA time to render live prices for this exact query.
                 # Some platforms (Instamart) render products several seconds
                 # after load, so also wait until the body carries real content.
@@ -588,6 +758,9 @@ async def search(
     query: str = Query(...),
     pincode: str = Query(default=""),
     location: str = Query(default=""),
+    from_station: str = Query(default=""),
+    to_station: str = Query(default=""),
+    date: str = Query(default=""),
 ) -> JSONResponse:
     platform_key = platform.strip().lower()
     if platform_key not in PLATFORMS:
@@ -599,7 +772,15 @@ async def search(
         raise HTTPException(status_code=400, detail="query is required")
     try:
         items = await asyncio.wait_for(
-            fetch_platform_items(platform_key, query.strip(), pincode.strip(), location.strip()),
+            fetch_platform_items(
+                platform_key,
+                query.strip(),
+                pincode.strip(),
+                location.strip(),
+                from_station.strip(),
+                to_station.strip(),
+                date.strip(),
+            ),
             timeout=SEARCH_TIMEOUT_S,
         )
     except asyncio.TimeoutError:
