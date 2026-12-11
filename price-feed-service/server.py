@@ -246,7 +246,7 @@ def _card_name(card_text: str) -> Optional[str]:
         if not (4 <= len(cleaned) <= 200):
             continue
         # Journey/label lines that sit next to prices are not product names.
-        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return", "upto", "price", "let us know", "view details"):
+        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return", "upto", "price", "let us know", "view details", "customer ratings"):
             continue
         if cleaned.lower().startswith("you are seeing"):
             continue
