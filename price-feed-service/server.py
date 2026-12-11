@@ -411,6 +411,14 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
         cleaned = re.sub(r"\s+", " ", name).strip()
         if not (4 <= len(cleaned) <= 140) or cleaned.lower() in seen:
             return
+        if _is_junk_name(cleaned):
+            return
+        # IRCTC page headings ("Welcome to IRCTC", ...) are not trains:
+        # a genuine train listing name carries its number or EXP marker.
+        if "irctc" in (fallback_url or "") and not (
+            re.search(r"\d{4,5}", cleaned) or " exp" in cleaned.lower()
+        ):
+            return
         seen.add(cleaned.lower())
         anchor = _card_anchor(card)
         href = anchor.get("href") if anchor else None
@@ -438,11 +446,11 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
                 break
             card = card.parent
         if card is None:
-            continue
+            card = heading
         lines = [l.strip() for l in card.get_text("\n").splitlines() if l.strip()]
         subline = next((l for l in lines if l != name.strip() and len(l) <= 120), None)
         _add(name, card, subline)
-        if len(items) >= 6:
+        if len(items) >= 30:
             return items
 
     if not items:
@@ -453,7 +461,7 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
             if len(lines) < 2:
                 continue
             _add(lines[0], anchor, lines[1] if len(lines) > 1 else None)
-            if len(items) >= 6:
+            if len(items) >= 30:
                 break
     return items
 
@@ -554,6 +562,50 @@ def _matches_tokens(name: str, tokens) -> bool:
     return any(re.sub(r"[^a-z0-9]", "", t) in haystack for t in tokens if t)
 
 
+_JUNK_NAME_PREFIXES = (
+    "quick filters",
+    "sort by",
+    "sort:",
+    "filters",
+    "filter by",
+    "welcome to irctc",
+    "welcome to",
+    "you are seeing",
+)
+
+
+def _is_junk_name(name: Any) -> bool:
+    """Filter-bar headings, page chrome and welcome banners that parsers
+    sometimes pick up as product/train names (e.g. Instamart 'Quick
+    filters' with a ₹99 chip price, IRCTC 'Welcome to IRCTC' headings).
+    Junk must never reach the UI as a priced result."""
+    low = re.sub(r"\s+", " ", str(name or "")).strip().lower()
+    if not low:
+        return True
+    if "स्वागत" in low or "welcome to irctc" in low:
+        return True
+    return any(
+        low == p or low.startswith(p + " ") or low.startswith(p + "·") or low.startswith(p + ":")
+        for p in _JUNK_NAME_PREFIXES
+    )
+
+
+_SHOPPING_HOSTS = (
+    "amazon.in",
+    "flipkart.com",
+    "myntra.com",
+    "meesho.com",
+    "zepto.com",
+    "zeptonow.com",
+    "blinkit.com",
+    "instamart.in",
+)
+
+
+def _is_shopping_url(fallback_url: str) -> bool:
+    return any(h in (fallback_url or "") for h in _SHOPPING_HOSTS)
+
+
 def _collect_json_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
     """Embedded JSON state from all scripts (handles prefixed assignments
     like Myntra's window.__myx = {...}), deduplicated by name+price."""
@@ -577,7 +629,7 @@ def _collect_json_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
                 continue
             seen.add(key)
             merged.append(it)
-            if len(merged) >= 12:
+            if len(merged) >= 40:
                 return merged
     return merged
 
@@ -662,6 +714,8 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
             continue
         heading = _heading_name(card)
         candidate = _card_name(card_text)
+        if heading and _is_junk_name(heading):
+            heading = None
         name = heading or candidate
         # Brand-heading layouts (Myntra: brand h3 + product line beneath):
         # combine a short heading with the next product line when distinct.
@@ -676,7 +730,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 and len(re.findall(r"[A-Za-z]{3,}", product_line)) >= 3
             ):
                 name = f"{heading} {product_line}"
-        if not name:
+        if not name or _is_junk_name(name):
             continue
         # Selling price is the lowest genuine amount; MRP is a larger struck amount.
         price = min(amounts)
@@ -701,7 +755,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 "_cardLen": len(card_text),
             }
         )
-        if len(items) >= 20:
+        if len(items) >= 40:
             break
 
     # Prefer items that actually match the query tokens (promo-labeled cards
@@ -721,8 +775,12 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         ]
         if matched:
             items = matched
+        elif _is_shopping_url(fallback_url):
+            # Nothing on a shopping/grocery results page matches the query:
+            # report honestly empty instead of unrelated products/prices.
+            return []
     if items:
-        items = items[:6]
+        items = items[:30]
         for it in items:
             it.pop("_cardLen", None)
         return items
@@ -734,9 +792,9 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         if tokens:
             matched_json = [it for it in json_items if _matches_tokens(it["name"], tokens)]
             if matched_json:
-                return matched_json[:6]
+                return matched_json[:30]
         else:
-            return json_items[:6]
+            return json_items[:30]
 
     # 1b) Bare-integer price cards (e.g. Instamart, where ₹ is a CSS
     #     pseudo-element and DOM text is just "30"). Only used when no
@@ -767,8 +825,11 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         ]
         if not amounts:
             continue
-        name = _heading_name(card) or _card_name(card_text)
-        if not name:
+        heading = _heading_name(card)
+        if heading and _is_junk_name(heading):
+            heading = None
+        name = heading or _card_name(card_text)
+        if not name or _is_junk_name(name):
             continue
         price = min(amounts)
         mrp = max(amounts) if len(amounts) > 1 and max(amounts) > price else None
@@ -792,7 +853,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 "_cardLen": len(card_text),
             }
         )
-        if len(numeric_items) >= 20:
+        if len(numeric_items) >= 40:
             break
     numeric_items.sort(key=lambda it: it.get("_cardLen", 9999))
     if tokens:
@@ -802,8 +863,10 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         ]
         if matched_numeric:
             numeric_items = matched_numeric
+        elif _is_shopping_url(fallback_url):
+            numeric_items = []
     if numeric_items:
-        numeric_items = numeric_items[:6]
+        numeric_items = numeric_items[:30]
         for it in numeric_items:
             it.pop("_cardLen", None)
         return numeric_items

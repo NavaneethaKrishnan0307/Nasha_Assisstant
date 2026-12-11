@@ -563,6 +563,80 @@ class ReviewsTests(unittest.TestCase):
         self.assertEqual(body["platformKey"], "amazon")
 
 
+class JunkNameFilterTests(unittest.TestCase):
+    def test_is_junk_name(self):
+        self.assertTrue(server._is_junk_name("Quick filters"))
+        self.assertTrue(server._is_junk_name("Quick filters · 1 kg"))
+        self.assertTrue(server._is_junk_name("Welcome to IRCTC"))
+        self.assertTrue(server._is_junk_name("आईआरसीटीसी में आपका स्वागत है"))
+        self.assertTrue(server._is_junk_name("Sort by: Price"))
+        self.assertFalse(server._is_junk_name("Yoga Bar High Protein Oats 1 kg"))
+        self.assertFalse(server._is_junk_name("VAIGAI SF EXP (12635)"))
+        self.assertTrue(server._is_junk_name(""))
+
+    def test_filter_bar_heading_never_becomes_priced_item(self):
+        # Regression (screenshot): Instamart merged card named the filter
+        # bar "Quick filters" and priced it ₹99 next to a real product URL.
+        html = (
+            "<html><body><div>"
+            "<h3>Quick filters</h3>"
+            "<div>Yoga Bar High Protein Oats Dark Chocolate 1 kg</div>"
+            "<div>₹407</div>"
+            '<a href="/p/yoga-bar-oats">View</a>'
+            "</div></body></html>"
+        )
+        items = server.items_from_html(
+            html, "Yoga Bar protein oats", "https://instamart.in/search?q=oats"
+        )
+        for item in items:
+            self.assertNotEqual(item["name"].lower(), "quick filters")
+        if items:
+            self.assertIn("Yoga Bar", items[0]["name"])
+
+    def test_shopping_no_match_returns_honest_empty(self):
+        html = (
+            "<html><body><div>"
+            "<h3>Samsung Galaxy S25 Ultra 5G</h3>"
+            "<div>₹79999</div>"
+            '<a href="/dp/B0TEST">View</a>'
+            "</div></body></html>"
+        )
+        items = server.items_from_html(
+            html, "motorola edge 70 pro", "https://www.amazon.in/s?k=motorola+edge+70+pro"
+        )
+        self.assertEqual(items, [])
+
+    def test_irctc_listing_rejects_welcome_headings(self):
+        html = (
+            "<html><body>"
+            "<h1>Welcome to IRCTC</h1>"
+            "<h1>आईआरसीटीसी में आपका स्वागत है</h1>"
+            "<h3>KASHI VISHWANATH EXP (15128)</h3>"
+            "</body></html>"
+        )
+        items = server.items_from_html(
+            html, "", "https://www.irctc.co.in/nget/train-search"
+        )
+        names = [i["name"] for i in items]
+        self.assertTrue(any("KASHI VISHWANATH" in n for n in names), names)
+        for n in names:
+            self.assertNotIn("welcome", n.lower())
+            self.assertNotIn("स्वागत", n)
+
+    def test_result_cap_allows_more_than_six(self):
+        cards = "".join(
+            f'<div><h3>Edge Phone Model {i} 5G Android Smartphone</h3>'
+            f"<div>₹{20000 + i * 100}</div>"
+            f'<a href="/dp/B000000{i:03d}">View</a></div>'
+            for i in range(10)
+        )
+        html = f"<html><body>{cards}</body></html>"
+        items = server.items_from_html(
+            html, "edge phone smartphone", "https://www.amazon.in/s?k=edge+phone"
+        )
+        self.assertEqual(len(items), 10)
+
+
 class HttpContractTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)
