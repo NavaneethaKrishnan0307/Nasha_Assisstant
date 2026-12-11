@@ -16,6 +16,11 @@ import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import com.lovebot.connect.assistant.control.AndroidWhatsAppMessageSender
+import com.lovebot.connect.assistant.control.ControlManagerRepository
+import com.lovebot.connect.assistant.control.RecipientPermissionDecision
+import com.lovebot.connect.assistant.control.WhatsAppMessageSender
+import com.lovebot.connect.assistant.control.WhatsAppSendResult
 import com.lovebot.connect.assistant.model.DeviceActionCommand
 import java.util.Calendar
 import java.util.Locale
@@ -36,7 +41,9 @@ object NoOpDeviceActionExecutor : DeviceActionExecutor {
 }
 
 class AndroidDeviceActionExecutor(
-    private val context: Context
+    private val context: Context,
+    private val controlManager: ControlManagerRepository = ControlManagerRepository.getInstance(context),
+    private val whatsAppSender: WhatsAppMessageSender = AndroidWhatsAppMessageSender(context)
 ) : DeviceActionExecutor {
 
     private var isTorchOn: Boolean = false
@@ -138,52 +145,67 @@ class AndroidDeviceActionExecutor(
     }
 
     private fun executeSendWhatsApp(action: DeviceActionCommand): DeviceActionExecutionResult {
-        val messageText = action.messageText.orEmpty()
-        val resolved = resolveRecipient(action.phoneNumber, action.contactName)
-        if (resolved is RecipientResolution.NeedsPermission) {
-            return DeviceActionExecutionResult.NeedsContactsPermission(action)
+        val messageText = action.messageText.orEmpty().trim()
+        if (messageText.isEmpty()) {
+            return DeviceActionExecutionResult.Failed(
+                "Please tell me what message you want to send on WhatsApp."
+            )
         }
-
-        val digits = when (resolved) {
-            is RecipientResolution.ResolvedNumber -> resolved.number.filter { it.isDigit() }
-            else -> ""
-        }
-
-        if (digits.isNotEmpty()) {
-            val waUrl = "https://api.whatsapp.com/send?phone=$digits" +
-                if (messageText.isNotEmpty()) "&text=${Uri.encode(messageText)}" else ""
-            for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b", null)) {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(waUrl)).apply {
-                    if (pkg != null) setPackage(pkg)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                if (canResolve(intent)) {
-                    return launchActivitySafely(intent, "WhatsApp is not installed on this device.")
-                }
-            }
-            return DeviceActionExecutionResult.Failed("WhatsApp is not installed on this device.")
-        }
-
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            if (messageText.isNotEmpty()) {
-                putExtra(Intent.EXTRA_TEXT, messageText)
-            }
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b")) {
-            val pkgIntent = Intent(shareIntent).setPackage(pkg)
-            if (canResolve(pkgIntent)) {
-                return launchActivitySafely(pkgIntent, "WhatsApp is not installed on this device.")
-            }
-        }
-        return DeviceActionExecutionResult.Failed(
-            if (resolved is RecipientResolution.NotFound) {
-                "I couldn't find ${resolved.name} in your contacts, and WhatsApp could not be opened."
-            } else {
-                "WhatsApp is not installed on this device."
-            }
+        val settings = controlManager.getSettings()
+        val decision = controlManager.evaluateRecipientPermission(
+            recipientName = action.contactName,
+            phoneNumber = action.phoneNumber,
+            isGroup = action.isGroup == true
         )
+        return when (decision) {
+            RecipientPermissionDecision.DisabledGlobally -> DeviceActionExecutionResult.Failed(
+                "WhatsApp messaging is currently disabled in Control Manager."
+            )
+            RecipientPermissionDecision.MissingRecipient -> DeviceActionExecutionResult.Failed(
+                "Please tell me which authorized contact or group should receive the WhatsApp message."
+            )
+            is RecipientPermissionDecision.ContactDisabled -> DeviceActionExecutionResult.Failed(
+                "${decision.contact.name} is currently disabled in Control Manager."
+            )
+            is RecipientPermissionDecision.GroupDisabled -> DeviceActionExecutionResult.Failed(
+                "${decision.group.name} group is currently disabled in Control Manager."
+            )
+            is RecipientPermissionDecision.Unauthorized -> DeviceActionExecutionResult.Failed(
+                if (decision.isGroup) {
+                    "${decision.recipientName} group is not authorized in Control Manager."
+                } else {
+                    "${decision.recipientName} is not authorized in Control Manager."
+                }
+            )
+            is RecipientPermissionDecision.AmbiguousContacts -> {
+                val options = decision.matches.mapIndexed { idx, c ->
+                    "${idx + 1}. ${c.name} (${c.phoneNumber})"
+                }.joinToString(", ")
+                DeviceActionExecutionResult.Failed(
+                    "Multiple contacts matched ${decision.query}: $options. Please specify which contact."
+                )
+            }
+            is RecipientPermissionDecision.AmbiguousGroups -> {
+                val options = decision.matches.mapIndexed { idx, g ->
+                    "${idx + 1}. ${g.name}"
+                }.joinToString(", ")
+                DeviceActionExecutionResult.Failed(
+                    "Multiple groups matched ${decision.query}: $options. Please specify which group."
+                )
+            }
+            is RecipientPermissionDecision.AllowedContact -> {
+                when (val result = whatsAppSender.sendToContact(decision.contact, messageText, settings)) {
+                    is WhatsAppSendResult.Failed -> DeviceActionExecutionResult.Failed(result.reason)
+                    else -> DeviceActionExecutionResult.Executed(result.userMessage)
+                }
+            }
+            is RecipientPermissionDecision.AllowedGroup -> {
+                when (val result = whatsAppSender.sendToGroup(decision.group, messageText, settings)) {
+                    is WhatsAppSendResult.Failed -> DeviceActionExecutionResult.Failed(result.reason)
+                    else -> DeviceActionExecutionResult.Executed(result.userMessage)
+                }
+            }
+        }
     }
 
     private fun executeCreateCalendarEvent(action: DeviceActionCommand): DeviceActionExecutionResult {
