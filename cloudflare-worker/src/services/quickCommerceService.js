@@ -604,7 +604,17 @@ export function createQuickCommerceService({
           items: [
             {
               name: cart.added?.name || query,
-              price: cart.added?.price ?? null,
+              // Prefer the search-verified price when the cart card matches
+              // the search result (cart-page amount parsing can pick up
+              // stray promo fragments).
+              price:
+                bestItem &&
+                String(cart.added?.name || "")
+                  .toLowerCase()
+                  .split(/[^a-z0-9]+/)
+                  .some((w) => w.length >= 3 && String(bestItem.productName || "").toLowerCase().includes(w))
+                  ? bestItem.productPrice
+                  : cart.added?.price ?? null,
               platform: platformDef.platformName
             }
           ],

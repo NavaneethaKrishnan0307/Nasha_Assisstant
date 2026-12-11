@@ -71,6 +71,10 @@ class HeadingNameGuardTests(unittest.TestCase):
 
 
 class ParseMoneyTests(unittest.TestCase):
+    def test_card_amounts_skip_cashback_lines(self):
+        amounts = server._card_amounts("₹32\nRs2 cashback offer\nRs500 OFF")
+        self.assertEqual(amounts, [32.0])
+
     def test_parse_money(self):
         self.assertEqual(server.parse_money("₹1,299"), 1299.0)
         self.assertEqual(server.parse_money("MRP 28"), 28.0)

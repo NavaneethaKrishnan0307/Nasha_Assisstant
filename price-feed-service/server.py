@@ -352,7 +352,7 @@ def _card_amounts(card_text: str) -> List[float]:
     'Rs. 592' / 'Rs-1799' spellings used by Myntra-style cards."""
     amounts: List[float] = []
     for line in card_text.splitlines():
-        if re.search(r"\boff\b", line, re.I):
+        if re.search(r"\boff\b|cashback|wallet|coupon", line, re.I):
             continue
         amounts.extend(a for a in (parse_money(m) for m in _RUPEE_RE.findall(line)) if a)
         amounts.extend(a for a in (parse_money(m) for m in _RS_RE.findall(line)) if a)
