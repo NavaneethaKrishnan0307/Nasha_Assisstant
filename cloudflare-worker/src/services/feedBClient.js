@@ -43,16 +43,16 @@ export async function fetchFeedBCartAdd({
   timeoutMs = 8000
 } = {}) {
   const cfg = getFeedBConfig(env);
-  if (!cfg.configured || !platform || !query) return null;
+  if (!cfg.configured || !platform || !(query || url)) return null;
   try {
-    const url = new URL(cfg.baseUrl);
+    const endpointUrl = new URL(cfg.baseUrl);
     // FEED_B_URL conventionally ends with /search; cart endpoint sits beside it.
-    url.pathname = url.pathname.endsWith("/search")
-      ? `${url.pathname.slice(0, -"/search".length)}/cart/add`
-      : `${url.pathname.replace(/\/$/, "")}/cart/add`;
-    url.search = "";
+    endpointUrl.pathname = endpointUrl.pathname.endsWith("/search")
+      ? `${endpointUrl.pathname.slice(0, -"/search".length)}/cart/add`
+      : `${endpointUrl.pathname.replace(/\/$/, "")}/cart/add`;
+    endpointUrl.search = "";
     const data = await fetchJsonWithTimeout(
-      url.toString(),
+      endpointUrl.toString(),
       {
         method: "POST",
         headers: {
@@ -63,7 +63,7 @@ export async function fetchFeedBCartAdd({
         },
         body: JSON.stringify({ platform, query, pincode, location, url })
       },
-      Math.max(timeoutMs, 90000),
+      Math.max(timeoutMs, 240000),
       fetchImpl
     );
     if (!data?.ok) return null;
@@ -121,7 +121,7 @@ export async function fetchFeedBSeatmap({
           operator
         })
       },
-      Math.max(timeoutMs, 90000),
+      Math.max(timeoutMs, 180000),
       fetchImpl
     );
     if (!data?.ok || !Array.isArray(data?.seats) || data.seats.length === 0) return null;
@@ -169,7 +169,7 @@ export async function fetchFeedBReviews({
         },
         body: JSON.stringify({ platform, url })
       },
-      Math.max(timeoutMs, 90000),
+      Math.max(timeoutMs, 180000),
       fetchImpl
     );
     if (!data?.ok) return null;

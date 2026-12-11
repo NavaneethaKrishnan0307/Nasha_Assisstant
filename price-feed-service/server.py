@@ -185,6 +185,34 @@ def parse_money(value: Any) -> Optional[float]:
     return amount if amount > 0 else None
 
 
+_AMAZON_ASIN_RES = [
+    re.compile(r"/dp/([A-Z0-9]{10})\b"),
+    re.compile(r"/gp/aw/d/([A-Z0-9]{10})\b"),
+    re.compile(r"/gp/product/([A-Z0-9]{10})\b"),
+    re.compile(r"[?&](?:asin|ASIN)=([A-Z0-9]{10})\b"),
+]
+
+
+def amazon_asin_from_url(url: Any) -> Optional[str]:
+    """Extract an Amazon ASIN from plain, /dp/, /gp/aw/d/ or sponsored
+    redirect URLs (the real target sits percent-encoded in the r= param)."""
+    if not url:
+        return None
+    from urllib.parse import unquote
+
+    text = unquote(str(url))
+    for pattern in _AMAZON_ASIN_RES:
+        m = pattern.search(text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def normalize_amazon_url(url: Any) -> Optional[str]:
+    asin = amazon_asin_from_url(url)
+    return f"https://www.amazon.in/dp/{asin}" if asin else None
+
+
 def _first_value(obj: Dict[str, Any], keys) -> Any:
     for key in keys:
         if key in obj and obj[key] not in (None, ""):
@@ -1014,7 +1042,15 @@ async def fetch_platform_items(
             finally:
                 await context.close()
 
-    return items_from_html(html, query, search_url)
+    items = items_from_html(html, query, search_url)
+    if platform == "amazon":
+        # Sponsored-ad click URLs are useless for opening/reviews/cart;
+        # normalize every item to its clean /dp/<ASIN> product page.
+        for item in items:
+            clean = normalize_amazon_url(item.get("url"))
+            if clean:
+                item["url"] = clean
+    return items
 
 
 # --------------------------------------------------------------------------
@@ -1310,6 +1346,10 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
     from playwright.async_api import async_playwright
 
     product_url = (url or "").strip()
+    if platform == "amazon" and product_url:
+        clean = normalize_amazon_url(product_url)
+        if clean:
+            product_url = clean
     if not product_url:
         found = await fetch_platform_items(platform, query, "", "")
         for item in found or []:
@@ -1340,17 +1380,23 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
                 except Exception:
                     pass
                 await page.wait_for_timeout(2_000)
-                # Search-page URL handed in instead of a product page: open first result.
-                if "/s?" in page.url or "search?" in page.url:
-                    opened = await page.evaluate(
-                        """() => {
-                            const a = document.querySelector('a[href*="/dp/"], a[href*="/p/"]');
-                            if (a) { a.scrollIntoView({block:'center'}); a.click(); return true; }
-                            return false;
-                        }"""
-                    )
-                    if opened:
-                        await page.wait_for_timeout(3_000)
+                # Search-page URL handed in instead of a product page: jump
+                # straight to the first result's ASIN product page.
+                if "/dp/" not in page.url and ("/s?" in page.url or "search?" in page.url or "/s/" in page.url):
+                    try:
+                        hrefs = await page.evaluate(
+                            """() => Array.from(document.querySelectorAll('a[href*="/dp/"], a[href*="/gp/"], a[href*="/p/"]')).map(a => a.getAttribute('href') || '').filter(Boolean).slice(0, 8)"""
+                        )
+                    except Exception:
+                        hrefs = []
+                    target = None
+                    for href in hrefs or []:
+                        target = normalize_amazon_url(href) if platform == "amazon" else href
+                        if target:
+                            break
+                    if target:
+                        await page.goto(target, wait_until="domcontentloaded", timeout=30_000)
+                        await page.wait_for_timeout(2_000)
                 title = await page.evaluate(
                     """() => {
                         const el = document.querySelector('#productTitle');
@@ -1359,8 +1405,20 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
                 )
                 price_text = await page.evaluate(
                     """() => {
-                        const el = document.querySelector('.a-offscreen, span.a-price-whole');
-                        return el ? (el.innerText || '').trim() : '';
+                        const selectors = [
+                            '#corePriceDisplay_desktop_feature_div .a-offscreen',
+                            '#apex_desktop .a-offscreen',
+                            '#priceblock_ourprice',
+                            '#priceblock_dealprice',
+                            '.a-price .a-offscreen',
+                            '.a-offscreen',
+                            'span.a-price-whole'
+                        ];
+                        for (const sel of selectors) {
+                            const el = document.querySelector(sel);
+                            if (el && (el.innerText || '').trim()) return (el.innerText || '').trim();
+                        }
+                        return '';
                     }"""
                 )
                 clicked = False
@@ -1388,7 +1446,7 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
                 body_text = await page.locator("body").inner_text()
                 confirmed = "added to cart" in body_text.lower() or "cart subtotal" in body_text.lower()
                 total_text = None
-                m = re.search(r"(cart subtotal|price \( indian rupees|total)[^\n]{0,40}₹\s*([\d,]+(?:\.\d+)?)", body_text, re.I)
+                m = re.search(r"(cart subtotal|price \( indian rupees|subtotal|total)[^\n₹]{0,40}?(?:₹|Rs\.?)\s*([\d,]+(?:\.\d+)?)", body_text, re.I)
                 if m:
                     total_text = re.sub(r"\s+", " ", m.group(0)).strip()[:160]
                 if not confirmed:
@@ -1591,9 +1649,13 @@ async def reviews(req: ReviewsRequest) -> JSONResponse:
     expected_host = "amazon.in" if platform_key == "amazon" else "flipkart.com"
     if expected_host not in url:
         raise HTTPException(status_code=400, detail=f"url must be a {expected_host} product page")
+    if platform_key == "amazon":
+        clean_url = normalize_amazon_url(url)
+        if clean_url:
+            url = clean_url
     try:
         result = await asyncio.wait_for(
-            _reviews_impl(platform_key, url), timeout=SEARCH_TIMEOUT_S
+            _reviews_impl(platform_key, url), timeout=max(SEARCH_TIMEOUT_S, 180)
         )
     except asyncio.TimeoutError:
         result = {"ok": False, "error": "TIMEOUT", "message": "Review fetch timed out; open the product page to read reviews."}
@@ -1637,7 +1699,7 @@ async def cart_add(req: CartAddRequest) -> JSONResponse:
         if platform_key in ("amazon", "flipkart"):
             result = await asyncio.wait_for(
                 _shopping_cart_add_impl(platform_key, req.query.strip(), (req.url or "").strip()),
-                timeout=SEARCH_TIMEOUT_S,
+                timeout=max(SEARCH_TIMEOUT_S, 240),
             )
         else:
             result = await asyncio.wait_for(

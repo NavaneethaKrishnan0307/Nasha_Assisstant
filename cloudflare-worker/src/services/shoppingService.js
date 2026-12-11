@@ -1027,6 +1027,28 @@ export function createShoppingService({
     };
   }
 
+  // Pick the live search candidate whose name best matches the query
+  // (sponsored results for a different variant/model rank first often).
+  function pickBestProductMatch(candidates, query) {
+    const list = Array.isArray(candidates) ? candidates : [];
+    if (list.length === 0) return null;
+    const tokens = String(query || "")
+      .toLowerCase()
+      .match(/[a-z0-9]+/g) || [];
+    let best = null;
+    let bestScore = -1;
+    for (const item of list) {
+      const name = String(item?.productName || item?.name || "").toLowerCase();
+      let score = tokens.filter((t) => t.length < 2 || name.includes(t)).length;
+      if (item?.productUrl && /\/(dp|p)\//.test(item.productUrl)) score += 0.5;
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
+      }
+    }
+    return bestScore > 0 ? best : list[0];
+  }
+
   async function getProductReviews(args = {}) {
     const query = coerceOptionalString(args.query || args.product);
     let platformKey = coerceOptionalString(args.platform).toLowerCase();
@@ -1047,8 +1069,7 @@ export function createShoppingService({
           ? await searchAmazonProducts({ query })
           : await searchFlipkartProducts({ query });
       const candidates = Array.isArray(searched?.items) ? searched.items : [];
-      const first =
-        candidates.find((i) => i.productUrl && /\/(dp|p)\//.test(i.productUrl)) || candidates[0];
+      const first = pickBestProductMatch(candidates, query);
       url = coerceOptionalString(first?.productUrl);
     }
     if (!url) {
@@ -1111,8 +1132,7 @@ export function createShoppingService({
           ? await searchAmazonProducts({ query })
           : await searchFlipkartProducts({ query });
       const candidates = Array.isArray(searched?.items) ? searched.items : [];
-      product =
-        candidates.find((i) => i.productUrl && /\/(dp|p)\//.test(i.productUrl)) || candidates[0] || null;
+      product = pickBestProductMatch(candidates, query);
       productUrl = coerceOptionalString(product?.productUrl);
     }
     if (!productUrl) {

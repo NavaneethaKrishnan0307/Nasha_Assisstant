@@ -89,6 +89,37 @@ class ParseMoneyTests(unittest.TestCase):
         self.assertIsNone(server.parse_money(0))
 
 
+class AmazonAsinTests(unittest.TestCase):
+    def test_dp_url(self):
+        url = "https://www.amazon.in/Noise-Buds/dp/B0H6FSKJ5K?th=1"
+        self.assertEqual(server.amazon_asin_from_url(url), "B0H6FSKJ5K")
+        self.assertEqual(
+            server.normalize_amazon_url(url),
+            "https://www.amazon.in/dp/B0H6FSKJ5K",
+        )
+
+    def test_gp_aw_d_url(self):
+        url = "https://www.amazon.in/gp/aw/d/B0D4QJY239?pd_rd_plhdr=t"
+        self.assertEqual(server.amazon_asin_from_url(url), "B0D4QJY239")
+
+    def test_sponsored_redirect_url(self):
+        # Real target sits percent-encoded in the r= parameter.
+        url = (
+            "https://sponsored-ads.amazon.in/clk/?p=abc&"
+            "r=https%3A%2F%2Fwww.amazon.in%2Fgp%2Faw%2Fd%2FB0D4QJY239%3Fpd_rd_plhdr%3Dt"
+        )
+        self.assertEqual(server.amazon_asin_from_url(url), "B0D4QJY239")
+        self.assertEqual(
+            server.normalize_amazon_url(url),
+            "https://www.amazon.in/dp/B0D4QJY239",
+        )
+
+    def test_non_product_url(self):
+        self.assertIsNone(server.amazon_asin_from_url("https://www.amazon.in/s?k=earbuds"))
+        self.assertIsNone(server.amazon_asin_from_url(""))
+        self.assertIsNone(server.normalize_amazon_url(None))
+
+
 class ExtractItemsTests(unittest.TestCase):
     def test_dom_cards_parsed_and_deduplicated(self):
         items = server.items_from_html(CARD_HTML, "Amul Taaza milk 500 ml", "https://example.test/search")
