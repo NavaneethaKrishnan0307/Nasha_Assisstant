@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createPreferenceStore } from "../src/preferenceStore.js";
 import { fetchFeedBItems, getFeedBConfig } from "../src/services/feedBClient.js";
 import { createCommerceTravelTools } from "../src/tools/commerceTravelTools.js";
+import { detectClearTier2ToolNames } from "../src/router.js";
 
 const nowProvider = () => new Date("2026-12-11T10:00:00.000Z");
 
@@ -14,7 +15,8 @@ const FEED_ITEMS = {
   zomato: [{ name: "As Is Cafe", price: 1100, variant: "Cafe, Continental", url: "https://www.zomato.com/x", inStock: true }],
   redbus: [{ name: "zingbus plus", price: 855, variant: "21:40 - 06:30", url: "https://www.redbus.in/x", inStock: true }],
   irctc: [{ name: "VAIGAI SF EXP (12635)", price: null, variant: "13:15 | CHENNAI EGMORE", url: "https://www.irctc.co.in/nget/train-search", inStock: true }],
-  district: [{ name: "Pushpa 2", price: null, url: "https://www.district.in/movies/pushpa-2", inStock: true }]
+  district: [{ name: "Pushpa 2", price: null, url: "https://www.district.in/movies/pushpa-2", inStock: true }],
+  swiggy: [{ name: "Chicken Biriyani", price: 330, url: "https://www.swiggy.com/search?query=chicken+biryani", inStock: true }]
 };
 
 function mockFetch(url) {
@@ -119,6 +121,37 @@ test("bus and train searches use Feed-B live results", async () => {
   assert.match(train.source, /Feed-B/);
   assert.equal(train.trains[0].trainNumber, "12635");
   assert.match(train.trains[0].trainName, /Vaigai/i);
+});
+
+test("swiggy menu search uses Feed-B dish prices", async () => {
+  const byName = buildTools();
+  const res = await byName.get("searchZomatoMenu").function({
+    restaurantName: "Althaf Food Court",
+    dish: "chicken biryani",
+    location: "Adyar"
+  });
+  assert.equal(res.ok, true);
+  assert.match(res.source, /Feed-B/);
+  assert.equal(res.menuItems[0].title, "Chicken Biriyani");
+  assert.equal(res.menuItems[0].reportedPrice, 330);
+});
+
+test("composed movie tool lists theatres/showtimes honestly without partner feed", async () => {
+  const byName = buildTools();
+  const res = await byName.get("listMovieTheatresAndShowtimes").function({
+    movieName: "Pushpa 2",
+    city: "Chennai",
+    date: "2026-12-12"
+  });
+  assert.equal(res.ok, true);
+  // No partner feed configured: district listings, showtimes honestly unavailable.
+  assert.equal(res.liveShowtimesSupported, false);
+  assert.deepEqual(res.theatres, []);
+  assert.equal(res.movies[0].title, "Pushpa 2");
+
+  assert.deepEqual(detectClearTier2ToolNames("Book two tickets for Pushpa 2 in Chennai today"), [
+    "listMovieTheatresAndShowtimes"
+  ]);
 });
 
 test("movie search uses Feed-B District listings", async () => {

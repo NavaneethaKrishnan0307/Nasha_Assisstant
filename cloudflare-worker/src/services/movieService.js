@@ -929,6 +929,133 @@ export function createMovieService({
       return service.searchTheatres(args);
     },
 
+    /**
+     * Composed movie flow: theatres currently running <movie> in <city>
+     * with their real upcoming showtimes (partner feed), filtered to future
+     * shows and sorted by next show. Without a partner feed it delegates to
+     * searchMovies (Feed-B District/Google discovery) and honestly reports
+     * showtimes as unavailable — never invents times, theatres or prices.
+     */
+    async listTheatresWithShowtimes(args = {}) {
+      const city = coerceOptionalString(args.city);
+      if (!city) {
+        return {
+          ok: false,
+          error: "MISSING_CITY",
+          message: "Please tell me the city to list theatres and showtimes in."
+        };
+      }
+      const dateRes = resolveAsiaKolkataDate(args.date, nowProvider);
+      if (!dateRes.ok) {
+        return { ok: false, error: dateRes.error, message: dateRes.message };
+      }
+      const movieName = coerceOptionalString(args.movieName || args.movie);
+      const theatreChain = coerceOptionalString(args.theatreChain || args.chain);
+      const locality = coerceOptionalString(args.locality);
+      const timestamp = buildVerifiedTimestamp(nowProvider);
+      const urls = buildOfficialMovieSearchUrls({
+        city,
+        movie: movieName,
+        theatreChain,
+        dateIso: dateRes.isoDate
+      });
+
+      try {
+        const theatresRes = await callAuthorizedMoviePartner(
+          env,
+          "/theatres/search",
+          { city, date: dateRes.isoDate, movieName, theatreChain, locality },
+          fetchImpl,
+          timeoutMs
+        );
+        if (theatresRes.configured && theatresRes.ok && Array.isArray(theatresRes.data?.theatres)) {
+          const nowIstTime = new Date(nowProvider().getTime()).toLocaleTimeString("en-GB", {
+            timeZone: "Asia/Kolkata",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false
+          });
+          const todayIstIso = new Date(nowProvider().getTime()).toLocaleDateString("en-CA", {
+            timeZone: "Asia/Kolkata"
+          });
+          const isToday = dateRes.isoDate === todayIstIso;
+          const theatresOut = [];
+          const flatShowtimes = [];
+          for (const t of theatresRes.data.theatres.slice(0, 6)) {
+            const theatreId = coerceOptionalString(t.theatreId || t.id || t.name);
+            if (!theatreId) continue;
+            const showsRes = await callAuthorizedMoviePartner(
+              env,
+              "/movies/showtimes",
+              { theatreId, movieId: movieName, city, date: dateRes.isoDate },
+              fetchImpl,
+              timeoutMs
+            );
+            if (!showsRes.configured || !showsRes.ok || !Array.isArray(showsRes.data?.showtimes)) continue;
+            const normalized = showsRes.data.showtimes.map(normalizePartnerShowtime);
+            const upcoming = normalized.filter((s) => {
+              if (!isToday) return true;
+              const m = String(s.showtime || "").match(/^(\d{1,2}):(\d{2})$/);
+              if (!m) return true; // unparseable formats are kept, labelled by provider
+              return `${m[1].padStart(2, "0")}:${m[2]}` >= nowIstTime;
+            });
+            if (upcoming.length === 0) continue;
+            const prices = upcoming.map((s) => s.startingPrice).filter((v) => typeof v === "number");
+            theatresOut.push({
+              ...t,
+              theatreId,
+              showtimes: upcoming.map((s) => s.showtime).filter(Boolean),
+              startingPrice: prices.length ? Math.min(...prices) : null,
+              _nextShowtime: upcoming[0].showtime || ""
+            });
+            for (const s of upcoming) flatShowtimes.push({ ...s, theatreId });
+          }
+          theatresOut.sort((a, b) => String(a._nextShowtime).localeCompare(String(b._nextShowtime)));
+          for (const t of theatresOut) delete t._nextShowtime;
+          return {
+            ok: true,
+            source: "Authorized Movie Partner",
+            verificationStatus: DATA_VERIFICATION_STATUS.LIVE_VERIFIED,
+            liveShowtimesSupported: true,
+            liveTicketInventorySupported: true,
+            lastCheckedAt: timestamp.iso,
+            city,
+            dateIso: dateRes.isoDate,
+            dateReadable: dateRes.readableDate,
+            movieName: movieName || null,
+            theatres: theatresOut,
+            showtimes: flatShowtimes,
+            officialUrls: urls,
+            richPayload: {
+              bookingState: BOOKING_STATES.RESULTS_AVAILABLE,
+              verificationStatus: DATA_VERIFICATION_STATUS.LIVE_VERIFIED,
+              lastCheckedAt: timestamp.istLabel,
+              theatres: theatresOut,
+              showtimes: flatShowtimes,
+              providerAction: {
+                label: "Browse on Official Provider",
+                url: urls.preferredUrl,
+                provider: theatreChain || "BookMyShow / PVR"
+              }
+            }
+          };
+        }
+      } catch {
+        // Fall through to discovery delegation below
+      }
+
+      const delegated = await service.searchMovies(args);
+      return {
+        ...delegated,
+        theatres: [],
+        showtimes: [],
+        liveShowtimesSupported: false,
+        liveTicketInventorySupported: false,
+        message:
+          "Live theatre showtimes need an authorized ticketing partner feed. I can show currently listed movies and open BookMyShow/District for exact showtimes and ticket prices."
+      };
+    },
+
     async getMovieSeatAvailability(args = {}) {
       const showId = coerceOptionalString(args.showId);
       const ticketCount = coerceOptionalNumber(args.ticketCount || args.tickets) || 2;

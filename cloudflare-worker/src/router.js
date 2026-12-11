@@ -295,7 +295,7 @@ const DETAILED_RESPONSE_PATTERN =
 
 // -------- Commerce, Quick Commerce, Zomato, Movie, Train & Bus Intent Patterns --------
 const MOVIE_INTENT_PATTERN =
-  /\b(?:movies?|films?|cinema|cinemas|theatres?|theaters?|showtimes?|bookmyshow|pvr|inox|imax|multiplex|movie\s+tickets?|watch\s+(?:a\s+)?movie|adjacent\s+seats?|two\s+seats?\s+together)\b/i;
+  /\b(?:movies?|films?|cinema|cinemas|theatres?|theaters?|showtimes?|bookmyshow|pvr|inox|imax|multiplex|movie\s+tickets?|watch\s+(?:a\s+)?movie|adjacent\s+seats?|two\s+seats?\s+together|book\s+(?:two\s+|three\s+|\d+\s+)?tickets?\s+for)\b/i;
 
 const MOVIE_SEAT_ACTION_PATTERN =
   /\b(?:seat\s+(?:availability|layout|map)|available\s+seats?|adjacent\s+seats?|seats?\s+together|recliner|pick\s+seats?|select\s+.*\bseats?\b|validate\s+.*\bseats?)\b/i;
@@ -874,7 +874,11 @@ function matchDirectAdvancedToolNames(
   }
 
   // 4. Movie Ticket Discovery & Assisted Booking
-  if (MOVIE_INTENT_PATTERN.test(text)) {
+  // Guard: "book tickets for <city> train/bus" must fall through to rail/bus.
+  const railOrBusOnly =
+    /\b(train|bus|irctc|redbus)\b/i.test(text) &&
+    !/\b(movies?|films?|cinema|showtimes?)\b/i.test(text);
+  if (MOVIE_INTENT_PATTERN.test(text) && !railOrBusOnly) {
     if (BOOKING_OPEN_CONFIRM_PATTERN.test(text)) {
       matched.add("openMovieBooking");
       return [...matched];
@@ -887,6 +891,15 @@ function matchDirectAdvancedToolNames(
       matched.add("getMovieSeatAvailability");
       matched.add("validateMovieSeatSelection");
       matched.add("getMovieBookingDetails");
+      return [...matched];
+    }
+    // Generic book/showtime request without a named theatre chain ->
+    // composed theatres+showtimes listing (future shows only).
+    if (
+      /\b(?:book|ticket|tickets|showtime|showtimes)\b/i.test(text) &&
+      !/\b(pvr|inox|imax|cinepolis|ags|sathyam|escape|devi|rohini)\b/i.test(text)
+    ) {
+      matched.add("listMovieTheatresAndShowtimes");
       return [...matched];
     }
     if (MOVIE_SHOWTIME_ACTION_PATTERN.test(text)) {
@@ -2383,7 +2396,11 @@ function buildFallbackToolArgs(toolName, message) {
       ...(pincodeMatch?.[1] ? { pincode: pincodeMatch[1] } : {})
     };
   }
-  if (toolName === "searchMovies" || toolName === "searchTheatres") {
+  if (
+    toolName === "searchMovies" ||
+    toolName === "searchTheatres" ||
+    toolName === "listMovieTheatresAndShowtimes"
+  ) {
     const city = extractIndianLocationFromText(message)?.displayLocation ||
       String(message || "").match(/\b(?:in|at)\s+([A-Za-z][A-Za-z\s]{2,25})(?:\b|$)/i)?.[1]?.trim() ||
       "";
@@ -2391,7 +2408,11 @@ function buildFallbackToolArgs(toolName, message) {
       /\b(today|tomorrow|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/i
     );
     const chainMatch = String(message || "").match(/\b(pvr|inox|imax|cinepolis|ags|sathyam)\b/i);
+    const movieMatch = String(message || "").match(
+      /(?:for|watch|see)\s+([A-Za-z][A-Za-z0-9\s]{1,30}?)(?:\s+(?:at|in|today|tomorrow|tonight)\b|[?!.,]|$)/i
+    );
     return {
+      ...(movieMatch?.[1] ? { movieName: movieMatch[1].trim() } : {}),
       ...(city ? { city } : {}),
       ...(dateMatch?.[1] ? { date: dateMatch[1] } : {}),
       ...(chainMatch?.[1] ? { theatreChain: chainMatch[1].toUpperCase() } : {})

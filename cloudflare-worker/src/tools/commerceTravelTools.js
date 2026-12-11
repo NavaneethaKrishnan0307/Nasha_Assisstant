@@ -214,6 +214,23 @@ export function createCommerceTravelTools({
       function: wrap(movieService.getMovieShowtimes)
     },
     {
+      name: "listMovieTheatresAndShowtimes",
+      description:
+        "List theatres currently running a movie in a city with their upcoming showtimes (today filtered to future shows, sorted by next show). Use for 'book a ticket for <movie>', 'what are showtimes for <movie>' when no specific theatre is named. Never fabricates showtimes or prices; without a ticketing partner feed it returns movie listings with showtimes marked unavailable.",
+      parameters: {
+        type: "object",
+        properties: {
+          movieName: { type: "string", description: "Movie title, e.g. Pushpa 2" },
+          city: { type: "string", description: "City name, e.g., Chennai" },
+          date: { type: "string", description: "Show date (today/tomorrow/ISO)" },
+          theatreChain: { type: "string" },
+          locality: { type: "string" }
+        },
+        required: ["city"]
+      },
+      function: wrap(movieService.listTheatresWithShowtimes)
+    },
+    {
       name: "getCinemaAvailability",
       description: "Check cinema availability for a movie and date in a city.",
       parameters: {

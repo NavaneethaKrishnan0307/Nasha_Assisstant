@@ -516,6 +516,37 @@ export function createFoodDeliveryService({
       }
     }
 
+    // Free local Feed-B tier (Swiggy dish prices via headed home-PC browser)
+    const feedMenu = await fetchFeedBItems({
+      env,
+      fetchImpl,
+      platform: "swiggy",
+      query: dish || restaurantName,
+      location: locality,
+      timeoutMs,
+      requirePriced: true
+    });
+    if (feedMenu?.items?.length) {
+      return {
+        ok: true,
+        source: "Feed-B (Swiggy local browser)",
+        restaurantName,
+        locality: locality || null,
+        dish: dish || null,
+        lastCheckedAt: feedMenu.collectedAt || timestamp.iso,
+        verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+        menuItems: feedMenu.items.slice(0, 6).map((it) => ({
+          title: it.name,
+          restaurant: restaurantName,
+          reportedPrice: it.price,
+          currency: "INR",
+          url: it.url || zomatoUrl,
+          verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED
+        })),
+        zomatoUrl
+      };
+    }
+
     let menuItems = [];
     if (webSearchTool && typeof webSearchTool.function === "function") {
       const sr = await webSearchTool.function({
