@@ -242,7 +242,7 @@ def _card_name(card_text: str) -> Optional[str]:
         if not (4 <= len(cleaned) <= 120):
             continue
         # Journey/label lines that sit next to prices are not product names.
-        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return"):
+        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return", "upto", "price"):
             continue
         # Promo banners are not products (e.g. Instamart "FREE DELIVERY" strip).
         if "free delivery" in cleaned.lower() or cleaned.lower().startswith(("offer", "sale ends")):

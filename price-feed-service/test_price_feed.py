@@ -163,6 +163,25 @@ class PromoFilterTests(unittest.TestCase):
         self.assertEqual(items, [])
 
 
+FLIPKART_HTML = """
+<html><body>
+  <div class="card">
+    <div><div>Upto</div><div>₹550</div></div>
+    <div>Noise Buds Wireless Earbuds</div>
+    <div>55% off</div>
+  </div>
+</body></html>
+"""
+
+
+class FlipkartCardTests(unittest.TestCase):
+    def test_upto_promo_label_not_product_name(self):
+        items = server.items_from_html(FLIPKART_HTML, "wireless earbuds", "https://www.flipkart.com/search")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "Noise Buds Wireless Earbuds")
+        self.assertEqual(items[0]["price"], 550.0)
+
+
 class PlatformConfigTests(unittest.TestCase):
     def test_exact_platform_urls(self):
         p = server.PLATFORMS
