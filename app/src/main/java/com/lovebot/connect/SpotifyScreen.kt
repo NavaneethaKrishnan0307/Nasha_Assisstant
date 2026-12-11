@@ -264,7 +264,7 @@ fun SpotifyScreen(
                         if (receiverTransportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
                             "Mobile 2 Test Receiver · Cloudflare Relay → Phone Speaker"
                         } else {
-                            "Mobile 2 Test Receiver · Local Wi-Fi Direct → Phone Speaker"
+                            "Mobile 2 Test Receiver · Same Wi-Fi (LAN) → Phone Speaker"
                         }
                     } else {
                         "Universal Android audio → Cloudflare / Wi-Fi → LoveBot"
@@ -1593,10 +1593,10 @@ fun SpotifyScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "How to test Local Wi-Fi Direct with 2 phones:\n" +
+                        text = "How to test Same Wi-Fi (LAN) with 2 phones:\n" +
                             "1. Put both phones on the same Wi-Fi router (or turn on Mobile Hotspot on Mobile 2 and connect Mobile 1 to it).\n" +
                             "2. Tap Start Listening below on Mobile 2.\n" +
-                            "3. On Mobile 1 (Transmitter), choose Local Wi-Fi Direct, enter ${localRxState.primaryEndpoint.ifBlank { "<Mobile2-IP>:8889" }}, play music, and tap Start Streaming.",
+                            "3. On Mobile 1 (Transmitter), choose Same Wi-Fi (LAN), enter ${localRxState.primaryEndpoint.ifBlank { "<Mobile2-IP>:8889" }}, play music, and tap Start Streaming.",
                         fontSize = 11.sp,
                         color = subtitleColor,
                         lineHeight = 16.sp,
