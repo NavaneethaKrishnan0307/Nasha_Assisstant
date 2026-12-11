@@ -399,6 +399,56 @@ def _table_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
     return items
 
 
+def _train_card_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
+    """IRCTC-style result cards: a line like 'NAME (12345)' plus HH:MM times.
+    Fares often sit behind a Refresh/login click, so price may be absent —
+    those items honestly carry price=None with the train name/number."""
+    items: List[Dict[str, Any]] = []
+    seen = set()
+    processed = set()
+    for element in soup.find_all(string=lambda t: t and re.search(r"\(\d{5}\)", t)):
+        # Climb past the name node itself until the card text includes times.
+        card = element.parent
+        card_text = ""
+        for _ in range(7):
+            if card is None or getattr(card, "name", None) in ("script", "style"):
+                card = None
+                card_text = ""
+                break
+            card_text = card.get_text("\n")
+            if re.search(r"\b\d{1,2}:\d{2}\b", card_text) or len(card_text) > 600:
+                break
+            card = card.parent
+        if not card_text or card is None or id(card) in processed:
+            continue
+        processed.add(id(card))
+        lines = [l.strip() for l in card_text.splitlines() if l.strip()]
+        name_line = next((l for l in lines if re.search(r"\(\d{5}\)", l)), None)
+        if not name_line:
+            continue
+        dedupe_key = name_line.lower()
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        amounts = _card_amounts(card_text)
+        time_line = next((l for l in lines if re.search(r"\b\d{1,2}:\d{2}\b", l)), None)
+        items.append(
+            {
+                "name": re.sub(r"\s+", " ", name_line)[:160],
+                "price": min(amounts) if amounts else None,
+                "mrp": None,
+                "quantity": _card_quantity(card_text),
+                "brand": None,
+                "variant": time_line,
+                "url": fallback_url,
+                "inStock": True,
+            }
+        )
+        if len(items) >= 6:
+            break
+    return items
+
+
 def _card_quantity(card_text: str) -> Optional[str]:
     match = re.search(r"\b\d+(?:\.\d+)?\s*(?:ml|g|kg|ltr|litre|litres|l)\b", card_text, re.I)
     return re.sub(r"\s+", " ", match.group(0)).strip() if match else None
@@ -533,6 +583,11 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     if table_items:
         return table_items
 
+    # 1b3) Train result cards (IRCTC div cards with '(12345)' + times).
+    train_items = _train_card_items(soup, fallback_url)
+    if train_items:
+        return train_items
+
     # 1c) Unpriced listings (District/Zomato/BookMyShow search results show
     #     names + links; prices live on detail pages). Honest price=None.
     listing_items = _listing_items(soup, fallback_url)
@@ -647,9 +702,21 @@ async def _irctc_fill_and_search(page, from_station: str, to_station: str, date_
         try:
             await page.locator("#jDate").fill(date_text)
         except Exception:
+            pass
+        # Angular binds the date model on input/change/blur — dispatch them
+        # and verify, otherwise the search silently falls back to today.
+        try:
             await page.evaluate(
-                f"""() => {{ const el = document.querySelector('#jDate'); if (el) {{ el.removeAttribute('readonly'); el.value = '{date_text}'; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }} }}"""
+                f"""() => {{ const el = document.querySelector('#jDate'); if (el) {{ el.removeAttribute('readonly'); el.value = '{date_text}'; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); el.dispatchEvent(new Event('blur', {{bubbles:true}})); }} }}"""
             )
+            await page.wait_for_timeout(400)
+            current = await page.locator("#jDate").input_value()
+            if current.strip() != date_text:
+                await page.evaluate(
+                    f"""() => {{ const el = document.querySelector('#jDate'); if (el) {{ el.value = '{date_text}'; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }} }}"""
+                )
+        except Exception:
+            pass
     await page.keyboard.press("Escape")  # close datepicker popup covering the button
     await page.wait_for_timeout(600)
     await page.evaluate(

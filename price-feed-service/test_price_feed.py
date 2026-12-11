@@ -213,6 +213,32 @@ class RouteAndTableTests(unittest.TestCase):
         self.assertEqual(items[0]["price"], 340.0)
 
 
+TRAIN_CARD_HTML = """
+<html><body>
+  <div class="card">
+    <div>MS NCJ VB EXP (20627)</div>
+    <div>05:00 | CHENNAI EGMORE | 10:38 | MADURAI JN.</div>
+    <div>AC Chair car (CC) Refresh</div>
+  </div>
+  <div class="card">
+    <div>TEJAS EXPRESS (22671)</div>
+    <div>06:15 | CHENNAI EGMORE | 13:10 | MADURAI JN.</div>
+    <div>Sleeper (SL) Refresh</div>
+  </div>
+</body></html>
+"""
+
+
+class TrainCardTests(unittest.TestCase):
+    def test_train_cards_extracted_with_number_and_times(self):
+        items = server.items_from_html(TRAIN_CARD_HTML, "Chennai to Madurai train", "https://www.irctc.co.in/nget/train-search")
+        self.assertEqual(len(items), 2)
+        self.assertIn("20627", items[0]["name"])
+        self.assertIn("05:00", items[0]["variant"])
+        self.assertIsNone(items[0]["price"])  # fare behind Refresh -> honest None
+        self.assertIsNone(items[1]["price"])
+
+
 class HttpContractTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)
