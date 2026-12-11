@@ -209,7 +209,10 @@ test("Station resolver & date validation reject invalid/ambiguous inputs cleanly
   // Chennai to Bangalore is NOT a Chennai suburban pair
   assert.equal(isPureChennaiSuburbanPair("Chennai", "Bangalore"), false);
   assert.deepEqual(detectClearTier2ToolNames("Find trains from Chennai to Bangalore"), ["searchTrains"]);
-  assert.deepEqual(detectClearTier2ToolNames("Show movie tickets in Velachery"), ["searchMovies", "searchTheatres"]);
+  // Ticket/showtime phrasing without a named chain routes to the composed
+  // theatres+showtimes tool (introduced with that feature; this assertion
+  // predated it and kept the old searchMovies route).
+  assert.deepEqual(detectClearTier2ToolNames("Show movie tickets in Velachery"), ["listMovieTheatresAndShowtimes"]);
 });
 
 test("Chennai Suburban service integrates with configured Apify Actor and safely validates timetable updates in KV", async () => {

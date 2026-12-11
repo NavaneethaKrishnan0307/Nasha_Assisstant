@@ -210,7 +210,11 @@ class NashaAiApiService(
                         currentEvent = ""
                         return
                     }
-                    val rawData = dataBuffer.toString().trim()
+                    // Keep the untrimmed block: SSE deltas are word fragments
+                    // and the spaces between them are meaningful. Trimming
+                    // each delta glued words together ("Captain,I am...").
+                    val rawBlock = dataBuffer.toString()
+                    val rawData = rawBlock.trim()
                     val ev = currentEvent.ifBlank { "message" }.lowercase()
                     dataBuffer.setLength(0)
                     currentEvent = ""
@@ -219,11 +223,11 @@ class NashaAiApiService(
 
                     when (ev) {
                         "delta" -> {
-                            val deltaText = cleanReplyText(try {
-                                val j = JSONObject(rawData)
+                            val deltaText = cleanReplyTextKeepSpacing(try {
+                                val j = JSONObject(rawBlock)
                                 j.optString("delta", "").ifEmpty { j.optString("text", "") }
                             } catch (_: JSONException) {
-                                rawData
+                                rawBlock
                             })
                             if (deltaText.isNotEmpty()) {
                                 accumulated.append(deltaText)
@@ -448,6 +452,25 @@ class NashaAiApiService(
             .replace(Regex("<[^>]+>"), " ")
             .replace(Regex("[ \\t]+"), " ")
             .trim()
+    }
+
+    /**
+     * Cleans one streamed delta while preserving a single boundary space.
+     * SSE fragments are word-sized ("Hey Captain, " + "I am ..."), so trimming
+     * each fragment produced "Captain,I" and fed glued text to the TTS
+     * chunker. The completed reply still goes through cleanReplyText().
+     */
+    internal fun cleanReplyTextKeepSpacing(text: String): String {
+        if (text.isEmpty()) return ""
+        val leadingSpace = text.first().isWhitespace()
+        val trailingSpace = text.last().isWhitespace()
+        val core = cleanReplyText(text)
+        if (core.isEmpty()) return ""
+        return buildString {
+            if (leadingSpace) append(' ')
+            append(core)
+            if (trailingSpace) append(' ')
+        }
     }
 
     internal fun parseSuccessBody(rawBody: String): ApiOutcome {
