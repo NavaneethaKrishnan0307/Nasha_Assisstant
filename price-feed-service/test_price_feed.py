@@ -99,6 +99,17 @@ class ExtractItemsTests(unittest.TestCase):
         self.assertEqual(first["price"], 30.0)
         self.assertEqual(first["quantity"], "500 ml")
 
+    def test_unrelated_related_products_filtered_by_query_tokens(self):
+        html = """
+        <html><body>
+          <div class="card"><div>Tomato Hybrid</div><div>500 g</div><div>₹22</div></div>
+          <div class="card"><div>Capsicum Green</div><div>500 g</div><div>₹14</div></div>
+          <div class="card"><div>Sweet Corn</div><div>₹18</div></div>
+        </body></html>
+        """
+        items = server.items_from_html(html, "Tomato 500g", "https://example.test/search")
+        self.assertEqual([i["name"] for i in items], ["Tomato Hybrid"])
+
     def test_next_data_json_parsed_and_deduplicated(self):
         items = server.items_from_html(NEXT_DATA_HTML, "milk", "https://example.test/search")
         self.assertEqual(len(items), 1)

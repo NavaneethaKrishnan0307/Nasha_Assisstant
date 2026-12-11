@@ -650,11 +650,12 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     # whole grids) are large. Rank by card size so genuine cards win the cap.
     items.sort(key=lambda it: it.get("_cardLen", 9999))
     if tokens:
-        # Small cards are genuine products even when their name lacks query
-        # tokens (bus operators, train names); large merged containers are not.
+        # Name-token match wins. Time-range cards (bus/train departures) are
+        # also trusted — operator names never contain route tokens. Small
+        # related-product rails (groceries) must NOT pass on size alone.
         matched = [
             it for it in items
-            if _matches_tokens(it["name"], tokens) or it.get("_cardLen", 9999) <= 200
+            if _matches_tokens(it["name"], tokens) or it.get("variant")
         ]
         if matched:
             items = matched
@@ -734,7 +735,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     if tokens:
         matched_numeric = [
             it for it in numeric_items
-            if _matches_tokens(it["name"], tokens) or it.get("_cardLen", 9999) <= 200
+            if _matches_tokens(it["name"], tokens) or it.get("variant")
         ]
         if matched_numeric:
             numeric_items = matched_numeric
