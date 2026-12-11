@@ -1300,6 +1300,113 @@ class CartAddRequest(BaseModel):
     query: str
     pincode: str = ""
     location: str = ""
+    url: str = ""
+
+
+async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[str, Any]:
+    """Amazon/Flipkart: resolve a direct product page, click its real
+    Add-to-Cart button in the logged-in/guest profile, verify the cart
+    confirmation, and report the cart subtotal when shown. Never pays."""
+    from playwright.async_api import async_playwright
+
+    product_url = (url or "").strip()
+    if not product_url:
+        found = await fetch_platform_items(platform, query, "", "")
+        for item in found or []:
+            candidate = item.get("url") or ""
+            if "/dp/" in candidate or "/p/" in candidate:
+                product_url = candidate
+                break
+        if not product_url and found:
+            product_url = found[0].get("url") or ""
+    if not product_url:
+        return {"ok": False, "error": "PRODUCT_NOT_FOUND", "message": f"No matching product found for '{query}'."}
+
+    profile_dir = PROFILE_ROOT / platform
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    async with _lock_for(platform):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 800},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(product_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_000)
+                # Search-page URL handed in instead of a product page: open first result.
+                if "/s?" in page.url or "search?" in page.url:
+                    opened = await page.evaluate(
+                        """() => {
+                            const a = document.querySelector('a[href*="/dp/"], a[href*="/p/"]');
+                            if (a) { a.scrollIntoView({block:'center'}); a.click(); return true; }
+                            return false;
+                        }"""
+                    )
+                    if opened:
+                        await page.wait_for_timeout(3_000)
+                title = await page.evaluate(
+                    """() => {
+                        const el = document.querySelector('#productTitle');
+                        return el ? (el.innerText || '').trim().slice(0, 160) : document.title.slice(0, 160);
+                    }"""
+                )
+                price_text = await page.evaluate(
+                    """() => {
+                        const el = document.querySelector('.a-offscreen, span.a-price-whole');
+                        return el ? (el.innerText || '').trim() : '';
+                    }"""
+                )
+                clicked = False
+                for selector in ("#add-to-cart-button",):
+                    try:
+                        await page.locator(selector).first.click(timeout=8_000)
+                        clicked = True
+                        break
+                    except Exception:
+                        continue
+                if not clicked:
+                    try:
+                        await page.get_by_role("button", name=re.compile(r"add to cart", re.I)).first.click(timeout=8_000)
+                        clicked = True
+                    except Exception:
+                        clicked = False
+                if not clicked:
+                    return {
+                        "ok": False,
+                        "error": "ADD_BUTTON_NOT_FOUND",
+                        "message": f"Could not find an Add to Cart button on the {platform} product page (login may be required).",
+                        "productUrl": page.url,
+                    }
+                await page.wait_for_timeout(4_000)
+                body_text = await page.locator("body").inner_text()
+                confirmed = "added to cart" in body_text.lower() or "cart subtotal" in body_text.lower()
+                total_text = None
+                m = re.search(r"(cart subtotal|price \( indian rupees|total)[^\n]{0,40}₹\s*([\d,]+(?:\.\d+)?)", body_text, re.I)
+                if m:
+                    total_text = re.sub(r"\s+", " ", m.group(0)).strip()[:160]
+                if not confirmed:
+                    return {
+                        "ok": False,
+                        "error": "ADD_NOT_CONFIRMED",
+                        "message": f"The {platform} page did not confirm the item was added. Open the product page to check your cart.",
+                        "productUrl": page.url,
+                    }
+                return {
+                    "ok": True,
+                    "added": {"name": title or query, "price": parse_money(price_text)},
+                    "totalText": total_text,
+                    "cartUrl": page.url,
+                    "collectedAt": datetime.now(timezone.utc).isoformat(),
+                }
+            finally:
+                await context.close()
 
 
 async def _cart_add_impl(platform: str, query: str, pincode: str, location: str) -> Dict[str, Any]:
@@ -1519,18 +1626,24 @@ async def seatmap(req: SeatmapRequest) -> JSONResponse:
 @app.post("/cart/add", dependencies=[Depends(require_api_key)])
 async def cart_add(req: CartAddRequest) -> JSONResponse:
     platform_key = normalize_platform(req.platform)
-    if platform_key not in ("zepto", "blinkit", "instamart"):
+    if platform_key not in ("zepto", "blinkit", "instamart", "amazon", "flipkart"):
         raise HTTPException(
             status_code=400,
             detail=f"cart add not supported for platform '{req.platform}'. Use prepareQuickCommercePurchase handoff instead.",
         )
-    if not req.query.strip():
+    if not req.query.strip() and not (req.url or "").strip():
         raise HTTPException(status_code=400, detail="query is required")
     try:
-        result = await asyncio.wait_for(
-            _cart_add_impl(platform_key, req.query.strip(), req.pincode.strip(), req.location.strip()),
-            timeout=SEARCH_TIMEOUT_S,
-        )
+        if platform_key in ("amazon", "flipkart"):
+            result = await asyncio.wait_for(
+                _shopping_cart_add_impl(platform_key, req.query.strip(), (req.url or "").strip()),
+                timeout=SEARCH_TIMEOUT_S,
+            )
+        else:
+            result = await asyncio.wait_for(
+                _cart_add_impl(platform_key, req.query.strip(), req.pincode.strip(), req.location.strip()),
+                timeout=SEARCH_TIMEOUT_S,
+            )
     except asyncio.TimeoutError:
         result = {"ok": False, "error": "TIMEOUT", "message": "Cart add timed out; open the platform app to add the item manually."}
     return JSONResponse({**result, "platform": PLATFORMS[platform_key]["name"], "platformKey": platform_key, "query": req.query.strip()})

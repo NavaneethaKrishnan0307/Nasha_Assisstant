@@ -20,7 +20,7 @@ const FEED_ITEMS = {
   zepto: [{ name: "Amul Gold Special Fresh Milk | Pouch", price: 38, quantity: "500 ml", url: "https://zepto.com/search?query=x", inStock: true }]
 };
 
-function mockFetch(url) {
+function mockFetch(url, opts = {}) {
   const u = String(url);
   if (u.includes("feed.test/reviews")) {
     return Promise.resolve(
@@ -56,13 +56,22 @@ function mockFetch(url) {
     );
   }
   if (u.includes("feed.test/cart/add")) {
+    let platform = "zepto";
+    try {
+      platform = JSON.parse(opts.body || "{}").platform || platform;
+    } catch {}
+    const addedByPlatform = {
+      amazon: { name: "Test Earbuds Pro", price: 1099 },
+      zepto: { name: "Amul Gold Special Fresh Milk | Pouch", price: 38 }
+    };
+    const added = addedByPlatform[platform] || addedByPlatform.zepto;
     return Promise.resolve(
       new Response(
         JSON.stringify({
           ok: true,
-          added: { name: "Amul Gold Special Fresh Milk | Pouch", price: 38 },
-          totalText: "To pay ₹38",
-          cartUrl: "https://zepto.com/cart",
+          added,
+          totalText: platform === "amazon" ? "Cart subtotal: ₹1,099.00" : "To pay ₹38",
+          cartUrl: platform === "amazon" ? "https://www.amazon.in/cart" : "https://zepto.com/cart",
           collectedAt: "2026-12-11T10:00:00.000Z"
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
@@ -261,6 +270,18 @@ test("product reviews come from Feed-B live product page", async () => {
   assert.equal(res.positives[0].title, "Great sound");
   assert.equal(res.negatives[0].rating, 1);
   assert.equal(res.richPayload.reviews.platform, "Amazon India");
+});
+
+test("buyShoppingProduct adds Amazon item to cart via Feed-B and keeps payment manual", async () => {
+  const byName = buildTools();
+  const res = await byName.get("buyShoppingProduct").function({
+    platform: "amazon",
+    query: "wireless earbuds"
+  });
+  assert.equal(res.ok, true);
+  assert.match(res.message, /Added/);
+  assert.equal(res.cartSummary.items[0].price, 1099);
+  assert.equal(res.cartSummary.totalText, "Cart subtotal: ₹1,099.00");
 });
 
 test("router routes seat-layout requests to the seat tools", () => {

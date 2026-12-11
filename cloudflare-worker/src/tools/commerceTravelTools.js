@@ -695,6 +695,21 @@ export function createCommerceTravelTools({
       function: wrap(shoppingService.getProductReviews)
     },
     {
+      name: "buyShoppingProduct",
+      description:
+        "Add an Amazon/Flipkart product to the user's cart via the live Feed-B browser (explicit buy/order intent only). Resolves the exact product first, clicks its real Add to Cart, and returns the cart summary/total. Payment is NEVER automated — the user reviews and pays in the platform app.",
+      parameters: {
+        type: "object",
+        properties: {
+          platform: { type: "string", description: "amazon or flipkart" },
+          url: { type: "string", description: "Direct product page URL when known" },
+          query: { type: "string", description: "Product name/variant to search when no URL" }
+        },
+        required: ["platform"]
+      },
+      function: wrap(shoppingService.buyShoppingProduct)
+    },
+    {
       name: "getPriceHistory",
       description:
         "Retrieve real stored historical price snapshots for a product (never fabricates history from a single scrape). Optionally adds the product to periodic tracking.",

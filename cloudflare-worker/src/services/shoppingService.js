@@ -4,7 +4,7 @@ import { createApifyClient } from "./apifyClient.js";
 import { areVariantsCompatible, comparePrices, parseProductVariantAttributes } from "./comparisonService.js";
 import { inspectPublicPage, inspectTopCandidateUrls } from "./pageInspector.js";
 import { createPriceHistoryStore } from "./priceHistoryStore.js";
-import { fetchFeedBItems, fetchFeedBReviews } from "./feedBClient.js";
+import { fetchFeedBItems, fetchFeedBReviews, fetchFeedBCartAdd } from "./feedBClient.js";
 import {
   normalizeAmazonJungleeItems,
   normalizeEcommerceActorItems,
@@ -1090,6 +1090,85 @@ export function createShoppingService({
     };
   }
 
+  async function buyShoppingProduct(args = {}) {
+    const query = coerceOptionalString(args.query || args.product);
+    let platformKey = coerceOptionalString(args.platform).toLowerCase();
+    let productUrl = coerceOptionalString(args.url);
+    if (productUrl.includes("flipkart.")) platformKey = "flipkart";
+    else if (productUrl.includes("amazon.")) platformKey = "amazon";
+    if (platformKey !== "amazon" && platformKey !== "flipkart") {
+      return {
+        ok: false,
+        error: "UNSUPPORTED_CART_PLATFORM",
+        message: "Cart adding is available for Amazon and Flipkart products."
+      };
+    }
+    const platformName = platformKey === "amazon" ? "Amazon India" : "Flipkart";
+    let product = null;
+    if (!productUrl && query) {
+      const searched =
+        platformKey === "amazon"
+          ? await searchAmazonProducts({ query })
+          : await searchFlipkartProducts({ query });
+      const candidates = Array.isArray(searched?.items) ? searched.items : [];
+      product =
+        candidates.find((i) => i.productUrl && /\/(dp|p)\//.test(i.productUrl)) || candidates[0] || null;
+      productUrl = coerceOptionalString(product?.productUrl);
+    }
+    if (!productUrl) {
+      return {
+        ok: false,
+        error: "PRODUCT_NOT_FOUND",
+        message: `Could not find a matching ${platformName} product to add to cart.`
+      };
+    }
+    const cart = await fetchFeedBCartAdd({
+      env,
+      fetchImpl,
+      platform: platformKey,
+      query: query || coerceOptionalString(product?.productName) || productUrl,
+      url: productUrl,
+      timeoutMs
+    });
+    if (!cart?.added) {
+      return {
+        ok: false,
+        error: "CART_ADD_FAILED",
+        platform: platformName,
+        productUrl,
+        message: `Could not add it to your ${platformName} cart automatically (login may be required). Open the product page to add it manually — payment always happens in the ${platformName} app.`
+      };
+    }
+    const cartSummary = {
+      items: [
+        {
+          name: cart.added.name || coerceOptionalString(product?.productName) || query,
+          price: cart.added.price ?? product?.productPrice ?? null,
+          platform: platformName
+        }
+      ],
+      totalText: cart.totalText || null,
+      cartUrl: cart.cartUrl || productUrl
+    };
+    return {
+      ok: true,
+      source: `Feed-B (${platformName} local browser)`,
+      platform: platformName,
+      productUrl,
+      cartSummary,
+      message: `Added ${cartSummary.items[0].name} to your ${platformName} cart${cartSummary.totalText ? ` (${cartSummary.totalText})` : ""}. Review and pay in the ${platformName} app — I won't pay on my own.`,
+      richPayload: {
+        cartSummary,
+        providerAction: {
+          label: `Review Cart on ${platformName}`,
+          url: cartSummary.cartUrl,
+          provider: platformName,
+          autoOpen: false
+        }
+      }
+    };
+  }
+
   return {
     searchAmazonProducts,
     searchFlipkartProducts,
@@ -1097,6 +1176,7 @@ export function createShoppingService({
     searchMeeshoProducts,
     compareProductPrices,
     getPriceHistory,
-    getProductReviews
+    getProductReviews,
+    buyShoppingProduct
   };
 }

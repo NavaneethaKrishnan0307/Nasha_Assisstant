@@ -193,12 +193,12 @@ test("createHybridTrimFunction skips autoTrimTools for clear Tier 2 intents and 
     }
   });
 
-  // Ambiguous query invokes autoTrimTools with all 64 ADVANCED_TOOLS (14 base + 50 commerce/travel/accounts/chennai-suburban/8-actors)
+  // Ambiguous query invokes autoTrimTools with all 65 ADVANCED_TOOLS (14 base + 51 commerce/travel/accounts/chennai-suburban/8-actors)
   const ambiguousSelected = await trimFunction([...basicTools, ...advancedTools], {}, "model", [
     { role: "user", content: "Tell me something interesting about space exploration" }
   ]);
   assert.equal(autoTrimCalls, 1);
-  assert.equal(receivedTools.length, 64);
+  assert.equal(receivedTools.length, 65);
   assert.deepEqual(
     ambiguousSelected.map((t) => t.name),
     ["getWikiSummary"]
@@ -543,7 +543,7 @@ test("VOICE_SYSTEM_PROMPT, sanitizeConversationHistory, tool schemas, and isQuot
 
   // Tool schemas remain intact after description tightening
   assert.equal(basicTools.length, 5);
-  assert.equal(advancedTools.length, 64);
+  assert.equal(advancedTools.length, 65);
   const managePref = advancedTools.find((t) => t.name === "managePreferences");
   assert.equal(managePref.parameters.properties.action.type, "string");
   assert.equal(managePref.parameters.properties.confirmed.type, "boolean");

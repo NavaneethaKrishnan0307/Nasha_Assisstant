@@ -39,6 +39,7 @@ export async function fetchFeedBCartAdd({
   query = "",
   pincode = "",
   location = "",
+  url = "",
   timeoutMs = 8000
 } = {}) {
   const cfg = getFeedBConfig(env);
@@ -60,7 +61,7 @@ export async function fetchFeedBCartAdd({
           "Content-Type": "application/json",
           Accept: "application/json"
         },
-        body: JSON.stringify({ platform, query, pincode, location })
+        body: JSON.stringify({ platform, query, pincode, location, url })
       },
       Math.max(timeoutMs, 90000),
       fetchImpl

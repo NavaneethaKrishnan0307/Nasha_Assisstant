@@ -810,6 +810,12 @@ function matchDirectAdvancedToolNames(
     return [...matched];
   }
 
+  // 0h. Shopping purchase intent (Amazon/Flipkart cart add via Feed-B)
+  if (/\b(?:buy|order|purchase)\b/i.test(text) && /\b(amazon|flipkart)\b/i.test(text)) {
+    matched.add("buyShoppingProduct");
+    return [...matched];
+  }
+
   // 1. Online Shopping Comparison (Amazon India, Flipkart, Myntra, Meesho)
   const hasAmazon = /\bamazon(?:\.in)?\b/i.test(text);
   const hasFlipkart = /\bflipkart\b/i.test(text);
@@ -2403,7 +2409,7 @@ function buildFallbackToolArgs(toolName, message) {
       ...(pincodeMatch?.[1] ? { pincode: pincodeMatch[1] } : {})
     };
   }
-  if (toolName === "getProductReviews") {
+  if (toolName === "getProductReviews" || toolName === "buyShoppingProduct") {
     const urlMatch = String(message || "").match(/https?:\/\/\S+/i);
     const platform = /flipkart/i.test(lower)
       ? "flipkart"
