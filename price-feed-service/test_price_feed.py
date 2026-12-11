@@ -644,6 +644,22 @@ class JunkNameFilterTests(unittest.TestCase):
         self.assertEqual(len(items), 10)
 
 
+class SlugAndTokenVariantTests(unittest.TestCase):
+    def test_redbus_city_aliases(self):
+        self.assertEqual(server._slugify("Bengaluru"), "bangalore")
+        self.assertEqual(server._slugify("Mysuru"), "mysore")
+        self.assertEqual(server._slugify("Chennai Egmore"), "chennai-egmore")
+        url = server._redbus_search_url("Chennai", "Bengaluru", "2026-12-20")
+        self.assertIn("chennai-to-bangalore", url)
+        self.assertIn("onward=20-Dec-2026", url)
+
+    def test_token_variants_singular_plural(self):
+        self.assertTrue(server._matches_tokens("Fresh Tomato 500 g", ["tomatoes"]))
+        self.assertTrue(server._matches_tokens("Desi Tomatoes", ["tomato"]))
+        self.assertTrue(server._matches_tokens("Jivika Pretty Kurtis", ["kurti"]))
+        self.assertFalse(server._matches_tokens("Samsung Galaxy S25", ["tomatoes"]))
+
+
 class RouteQueryAndListingJunkTests(unittest.TestCase):
     def test_parse_route_query_strips_itinerary_tail(self):
         self.assertEqual(

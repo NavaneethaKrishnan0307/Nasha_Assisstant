@@ -426,6 +426,7 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
         if cleaned.lower() in (
             "about us", "support & legal", "support", "explore", "apps",
             "traveller tools", "company", "policies", "redbus", "book",
+            "global sites", "our partners", "live tracking",
             "sorry, you have been blocked", "you are unable to access bookmyshow.com",
             "why have i been blocked?", "what can i do to resolve this?",
             "attention required! | cloudflare",
@@ -575,9 +576,27 @@ def _train_card_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
     return items
 
 
+def _token_variants(token: str):
+    """Singular/plural variants so 'tomatoes' matches a 'Tomato' listing
+    (verified live: Zepto tomato search returned honest-empty before)."""
+    t = re.sub(r"[^a-z0-9]", "", str(token or "").lower())
+    if not t:
+        return []
+    variants = [t]
+    if t.endswith("oes") and len(t) > 4:
+        variants.append(t[:-2])
+    elif t.endswith("s") and len(t) > 3:
+        variants.append(t[:-1])
+    return variants
+
+
 def _matches_tokens(name: str, tokens) -> bool:
     haystack = re.sub(r"[^a-z0-9]", "", name.lower())
-    return any(re.sub(r"[^a-z0-9]", "", t) in haystack for t in tokens if t)
+    return any(
+        variant in haystack
+        for t in tokens if t
+        for variant in _token_variants(t)
+    )
 
 
 _JUNK_NAME_PREFIXES = (
@@ -601,6 +620,8 @@ def _is_junk_name(name: Any) -> bool:
     if not low:
         return True
     if "स्वागत" in low or "welcome to irctc" in low:
+        return True
+    if low in ("live tracking", "global sites", "our partners"):
         return True
     return any(
         low == p or low.startswith(p + " ") or low.startswith(p + "·") or low.startswith(p + ":")
@@ -1024,9 +1045,18 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
 # --------------------------------------------------------------------------
 
 
+_REDBUS_CITY_ALIASES = {
+    # redBus uses its legacy city names in search URLs; "Bengaluru" returns
+    # an empty results page (verified live in TC-08), "bangalore" works.
+    "bengaluru": "bangalore",
+    "mysuru": "mysore",
+}
+
+
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.strip().lower())
-    return re.sub(r"-{2,}", "-", slug).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    return _REDBUS_CITY_ALIASES.get(slug, slug)
 
 
 def _tomorrow_ist_iso() -> str:
