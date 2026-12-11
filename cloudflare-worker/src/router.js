@@ -2228,7 +2228,7 @@ async function tryExecuteDeterministicDirect({
   return null;
 }
 
-function buildFallbackToolArgs(toolName, message) {
+export function buildFallbackToolArgs(toolName, message) {
   const lower = String(message || "").toLowerCase();
   if (toolName === "getCurrentDateTime") return extractCityForDateTime(message);
   if (toolName === "getWeather") return extractWeatherArgs(message);
@@ -2475,15 +2475,22 @@ function buildFallbackToolArgs(toolName, message) {
     const routeMatch = String(message || "").match(
       /\b(?:from|between)\s+([a-z][a-z\s]{1,28}?)\s+(?:to|and)\s+([a-z][a-z\s]{1,28}?)(?:\s+(?:on|for|tomorrow|today|tonight|under|morning|afternoon|evening|night|\d)|[?!.,]|$)/i
     );
-    const operatorMatch = String(message || "").match(
-      /\b(?:for|of)\s+([A-Za-z][A-Za-z\s&-]{2,30}?)\s+(?:bus|travels?)\b/i
-    );
+    const operatorMatch =
+      String(message || "").match(
+        /\b([A-Z][A-Za-z0-9]*(?:\s+[A-Z][A-Za-z0-9]*)*\s+(?:Travels?|Roadlines|Transport|Tours))\b/
+      ) ||
+      String(message || "").match(
+        /\b(?:for|of)\s+([A-Za-z][A-Za-z\s&-]{2,30}?)\s+(?:bus|travels?)\b/i
+      );
     const dateMatch = String(message || "").match(
       /\b(today|tomorrow|tonight|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/i
     );
     const tripMatch = String(message || "").match(/\b(\d{6,})\b/);
+    const operatorName = operatorMatch?.[1]
+      ? operatorMatch[1].trim().replace(/^(?:select|show|view|open|get|book)\s+/i, "")
+      : "";
     return {
-      ...(operatorMatch?.[1] ? { operator: operatorMatch[1].trim() } : {}),
+      ...(operatorName ? { operator: operatorName } : {}),
       ...(routeMatch?.[1] ? { fromCity: routeMatch[1].trim() } : {}),
       ...(routeMatch?.[2] ? { toCity: routeMatch[2].trim() } : {}),
       ...(dateMatch?.[1] ? { date: dateMatch[1] } : {}),

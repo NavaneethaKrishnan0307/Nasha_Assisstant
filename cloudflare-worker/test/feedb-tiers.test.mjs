@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createPreferenceStore } from "../src/preferenceStore.js";
 import { fetchFeedBItems, getFeedBConfig } from "../src/services/feedBClient.js";
 import { createCommerceTravelTools } from "../src/tools/commerceTravelTools.js";
-import { detectClearTier2ToolNames } from "../src/router.js";
+import { buildFallbackToolArgs, detectClearTier2ToolNames } from "../src/router.js";
 
 const nowProvider = () => new Date("2026-12-11T10:00:00.000Z");
 
@@ -282,6 +282,24 @@ test("buyShoppingProduct adds Amazon item to cart via Feed-B and keeps payment m
   assert.match(res.message, /Added/);
   assert.equal(res.cartSummary.items[0].price, 1099);
   assert.equal(res.cartSummary.totalText, "Cart subtotal: ₹1,099.00");
+});
+
+test("seat-layout direct args extract the full operator name", () => {
+  assert.equal(
+    buildFallbackToolArgs("getBusSeatLayout", "Show seats for ATS Travels").operator,
+    "ATS Travels"
+  );
+  assert.equal(
+    buildFallbackToolArgs("getBusSeatLayout", "Select KPN Travels").operator,
+    "KPN Travels"
+  );
+  const routed = buildFallbackToolArgs(
+    "getBusSeatLayout",
+    "Show seat layout for ATS Travels bus from Chennai to Salem tomorrow"
+  );
+  assert.equal(routed.operator, "ATS Travels");
+  assert.equal(routed.fromCity, "Chennai");
+  assert.equal(routed.toCity, "Salem");
 });
 
 test("router routes seat-layout requests to the seat tools", () => {
