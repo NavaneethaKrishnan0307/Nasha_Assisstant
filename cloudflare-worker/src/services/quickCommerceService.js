@@ -5,6 +5,7 @@ import { normalizeToCommonProductSchema, PRICE_TYPES } from "./resultNormalizer.
 import { createSearchStorageStore, STORAGE_AREAS } from "./searchStorageStore.js";
 import { createSupabaseRepository } from "./supabaseRepository.js";
 import {
+  BOOKING_STATES,
   buildVerifiedTimestamp,
   createProviderRateLimiter,
   DATA_VERIFICATION_STATUS
@@ -16,6 +17,9 @@ const PLATFORM_DEFS = Object.freeze({
   zepto: {
     platformKey: "zepto",
     platformName: "Zepto",
+    // Android consumer app package (Google Play: com.zeptoconsumerapp). Used only to
+    // open the installed Zepto app at its search page; null means generic VIEW intent.
+    packageName: "com.zeptoconsumerapp",
     buildSearchUrl: (q) => `https://www.zeptonow.com/search?query=${encodeURIComponent(q)}`,
     envUrlKey: "ZEPTO_API_URL",
     envApiKey: "ZEPTO_API_KEY",
@@ -24,6 +28,7 @@ const PLATFORM_DEFS = Object.freeze({
   blinkit: {
     platformKey: "blinkit",
     platformName: "Blinkit",
+    packageName: null,
     buildSearchUrl: (q) => `https://blinkit.com/s/?q=${encodeURIComponent(q)}`,
     envUrlKey: "BLINKIT_API_URL",
     envApiKey: "BLINKIT_API_KEY",
@@ -32,6 +37,7 @@ const PLATFORM_DEFS = Object.freeze({
   swiggy_instamart: {
     platformKey: "swiggy_instamart",
     platformName: "Swiggy Instamart",
+    packageName: null,
     buildSearchUrl: (q) => `https://www.swiggy.com/instamart/search?query=${encodeURIComponent(q)}`,
     envUrlKey: "INSTAMART_API_URL",
     envApiKey: "INSTAMART_API_KEY",
@@ -364,6 +370,128 @@ export function createQuickCommerceService({
     });
   }
 
+  /**
+   * Buy handoff for spoken commands like "buy 500 ml milk on Zepto".
+   * Checks the live/tracked price when a partner feed is configured, records a
+   * price snapshot (and optionally adds the item to scheduled tracking), then
+   * hands off to the platform app at its product search page. The USER adds the
+   * item, checks out, and pays by scanning the UPI QR shown by the platform's
+   * own checkout — the bot never places or pays for an order (platforms expose
+   * no consumer checkout API, and their payment QR is generated per-order by
+   * the platform/payment gateway, so it cannot be produced here).
+   */
+  async function preparePurchase(args = {}) {
+    const query = coerceOptionalString(args.query || args.product || args.item);
+    const platformDef = resolvePlatformDef(args.platform);
+    if (!platformDef) {
+      return {
+        ok: false,
+        error: "UNSUPPORTED_QUICK_COMMERCE_PLATFORM",
+        message: `Unsupported platform "${args.platform || ""}". Supported: Zepto, Blinkit, Swiggy Instamart.`
+      };
+    }
+    if (!query) {
+      return {
+        ok: false,
+        error: "MISSING_GROCERY_QUERY",
+        message: `Please tell me which item to buy on ${platformDef.platformName} (for example, 'Amul Taaza milk 500 ml').`
+      };
+    }
+
+    const loc = await resolveDeliveryLocation({ args, preferenceStore, profileId });
+    if (!loc.ok) return loc;
+
+    const search = await runSingle(platformDef.platformKey, {
+      ...args,
+      query,
+      location: loc.locality,
+      pincode: loc.pincode || ""
+    });
+
+    const officialUrl = platformDef.buildSearchUrl(query);
+    const pricedItems = (Array.isArray(search?.items) ? search.items : []).filter(
+      (it) => typeof it?.productPrice === "number" && it.productPrice > 0
+    );
+    const bestItem = pricedItems[0] || null;
+    const targetUrl =
+      coerceOptionalString(bestItem?.productUrl) && /^https?:\/\//i.test(bestItem.productUrl)
+        ? bestItem.productUrl
+        : officialUrl;
+
+    // Track the verified price (snapshot now; watchlist only when user asks to track).
+    let priceHistory = null;
+    if (bestItem) {
+      const comparison =
+        search?.richPayload?.priceComparison ||
+        comparePrices(pricedItems, { query, domain: "quick_commerce", location: loc.label, nowProvider });
+      priceHistory = await activeHistoryStore
+        .recordComparisonSnapshot({ query, domain: "quick_commerce", comparison })
+        .catch(() => null);
+    }
+
+    let trackingAdded = false;
+    if (args.track === true) {
+      const tracked = await activeHistoryStore
+        .addWatchlistItem({
+          query,
+          domain: "quick_commerce",
+          platforms: [platformDef.platformKey],
+          location: loc.label
+        })
+        .catch(() => null);
+      trackingAdded = tracked?.ok === true;
+    }
+
+    const attrs = parseProductVariantAttributes(query);
+    const paymentHandoff = {
+      stage: "USER_COMPLETES_IN_PROVIDER_APP",
+      botCompletesPayment: false,
+      steps: [
+        `Opening ${platformDef.platformName} for "${query}"`,
+        `Tap Add on the ${attrs.quantityLabel || query} pack`,
+        `Tap Checkout in ${platformDef.platformName}`,
+        `Pay by scanning the UPI QR shown by ${platformDef.platformName} at checkout (or choose another payment option there)`
+      ],
+      qrNote: `${platformDef.platformName} generates the payment QR at its own checkout after you place the order. I can't generate that QR here — please scan the QR shown in the ${platformDef.platformName} app to complete payment.`
+    };
+
+    return {
+      ok: true,
+      source: `${platformDef.platformName} Purchase Handoff`,
+      platform: platformDef.platformName,
+      platformKey: platformDef.platformKey,
+      packageName: platformDef.packageName || null,
+      product: query,
+      quantity: attrs.quantityLabel || bestItem?.quantity || null,
+      selling_price: bestItem?.productPrice ?? null,
+      mrp: bestItem?.mrp ?? null,
+      priceVerified: bestItem !== null,
+      ...(search?.missingProvider ? { missingProvider: true } : {}),
+      ...(priceHistory ? { priceHistory } : {}),
+      ...(trackingAdded ? { trackingAdded: true } : {}),
+      delivery_location: loc.label,
+      product_url: targetUrl,
+      officialSearchUrl: officialUrl,
+      collected_at: search?.collected_at || buildVerifiedTimestamp(nowProvider).iso,
+      bookingState: BOOKING_STATES.OPENING_PROVIDER,
+      paymentHandoff,
+      message: `Opening ${platformDef.platformName} for ${query}. Add it to cart and complete payment there by scanning the UPI QR at ${platformDef.platformName} checkout — I won't pay on my own.`,
+      richPayload: {
+        bookingState: BOOKING_STATES.OPENING_PROVIDER,
+        verificationStatus: search?.verificationStatus,
+        lastCheckedAt: search?.richPayload?.lastCheckedAt || search?.collected_at || null,
+        priceComparison: search?.richPayload?.priceComparison || null,
+        providerAction: {
+          label: `Buy on ${platformDef.platformName}`,
+          url: targetUrl,
+          provider: platformDef.platformName,
+          autoOpen: true,
+          ...(platformDef.packageName ? { packageName: platformDef.packageName } : {})
+        }
+      }
+    };
+  }
+
   return {
     async searchQuickCommerce(platform, query, location, extra = {}) {
       return searchQuickCommerce(platform, query, location, {
@@ -375,6 +503,10 @@ export function createQuickCommerceService({
         profileId,
         pincode: coerceOptionalString(extra?.pincode)
       });
+    },
+
+    async prepareQuickCommercePurchase(args = {}) {
+      return preparePurchase(args);
     },
 
     async searchZeptoProducts(args = {}) {

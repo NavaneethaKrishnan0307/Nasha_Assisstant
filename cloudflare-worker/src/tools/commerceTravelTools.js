@@ -664,7 +664,7 @@ export function createCommerceTravelTools({
       function: wrap(shoppingService.getPriceHistory)
     },
 
-    // -------- Module 5: Quick Commerce Comparison (4 tools) --------
+    // -------- Module 5: Quick Commerce Comparison & Purchase (5 tools) --------
     {
       name: "searchZeptoProducts",
       description: "Search groceries or daily essentials on Zepto for a delivery locality or pincode.",
@@ -721,6 +721,29 @@ export function createCommerceTravelTools({
         required: ["query"]
       },
       function: wrap(quickCommerceService.compareGroceryPrices)
+    },
+    {
+      name: "prepareQuickCommercePurchase",
+      description:
+        "Use when the user asks to BUY, ORDER, or purchase a grocery/daily item on ONE quick-commerce platform (e.g. 'buy 500ml milk on Zepto', 'order Amul butter on Blinkit'). Checks and tracks the price when a live feed is configured, then opens the platform app at the product search (autoOpen provider action) so the USER can add to cart, checkout, and pay by scanning the UPI QR shown by the platform at checkout. Never claim you purchased, placed the order, or paid — payment is always completed by the user inside the platform app.",
+      parameters: {
+        type: "object",
+        properties: {
+          platform: {
+            type: "string",
+            description: "Single platform: zepto, blinkit, or swiggy_instamart"
+          },
+          query: { type: "string", description: "Item name with exact pack size, e.g. Amul Taaza milk 500 ml" },
+          location: { type: "string", description: "Delivery locality or city" },
+          pincode: { type: "string", description: "6-digit Indian pincode" },
+          track: {
+            type: "boolean",
+            description: "Set true to also add the item to scheduled price tracking"
+          }
+        },
+        required: ["platform", "query"]
+      },
+      function: wrap(quickCommerceService.prepareQuickCommercePurchase)
     },
 
     // -------- Module 6: Zomato Restaurant & Menu Search (4 tools) --------

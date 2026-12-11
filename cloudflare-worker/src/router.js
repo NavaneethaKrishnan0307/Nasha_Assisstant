@@ -30,7 +30,7 @@ export const VOICE_SYSTEM_PROMPT = [
   "Never guess live date, time, weather, gold/stock prices, FX, holidays, officials, sports, product prices, showtimes, seats, train/bus schedules, or grocery stock; call tools first or state unavailable.",
   "Use webSearch (2-5 keywords, no domains) for live info; fetchWebpage for URLs; getWikiSummary only for static topics.",
   "Fashion: neutral tone, 2-3 ideas, ask occasion/budget. Food: if Saved food region exists, never ask location; exclude allergies; if FOOD_LOCATION_REQUIRED/EXPIRED, reply only 'Please tell me your state or city so I can suggest food popular in your region.'. Cosmetics: cite live prices/URLs, NO medical claims. Preferences: confirm (confirmed=true) unless asked to change; never claim retraining.",
-  "Assisted Booking (Movies/Trains/Buses/Zomato) & Comparison (Amazon/Flipkart/Myntra/Meesho/Zepto/Blinkit/Instamart): use Asia/Kolkata dates (reject past); default 2 tickets with girlfriend/partner; ask only missing city/movie/pincode; match exact variant/size; never fabricate prices/seats/times or price history; require confirmed=true before open*Booking/openZomatoRestaurant. Keep spoken reply short.",
+  "Assisted Booking (Movies/Trains/Buses/Zomato) & Comparison (Amazon/Flipkart/Myntra/Meesho/QC): Asia/Kolkata dates (reject past); default 2 tickets/partner; ask only missing city/movie/pincode; exact variant/size; never fabricate prices/seats/history; confirmed=true before open*Booking/openZomatoRestaurant. QC buy: prepareQuickCommercePurchase opens the app; user pays via platform QR — never claim paid. Keep spoken reply short.",
   "Gold: INR 24K/22K per gram. Stocks: name, exchange, price, change/%, day & 52W range, trend. Phone: call executeDeviceAction."
 ].join(" ");
 
@@ -841,6 +841,11 @@ function matchDirectAdvancedToolNames(
     const platformCount = [hasZepto, hasBlinkit, hasInstamart].filter(Boolean).length;
     if (platformCount >= 2 || /\bcompare|grocery|groceries\b/i.test(text)) {
       matched.add("compareGroceryPrices");
+      return [...matched];
+    }
+    // Single-platform buy/order intent -> prepare purchase handoff (opens provider app)
+    if (platformCount === 1 && /\b(?:buy|order|purchase)\b/i.test(text)) {
+      matched.add("prepareQuickCommercePurchase");
       return [...matched];
     }
     if (hasZepto) matched.add("searchZeptoProducts");
@@ -2310,6 +2315,39 @@ function buildFallbackToolArgs(toolName, message) {
       .trim();
     return {
       query: cleaned || String(message || "").trim().slice(0, 120),
+      track: /\btrack\b/i.test(lower)
+    };
+  }
+  if (toolName === "prepareQuickCommercePurchase") {
+    const platform = /\bzepto\b/i.test(lower)
+      ? "zepto"
+      : /\bblinkit\b/i.test(lower)
+        ? "blinkit"
+        : /\binstamart\b/i.test(lower)
+          ? "swiggy_instamart"
+          : "";
+    const pincodeMatch = String(message || "").match(/\b(\d{6})\b/);
+    const locMatch = String(message || "").match(
+      /\b(?:in|at|for|near)\s+([a-z][a-z\s]{2,35}?)(?:\s+(?:pincode|\d{6}|on\s+zepto|on\s+blinkit|on\s+instamart)|[?!.,]|$)/i
+    );
+    const rawLoc = locMatch?.[1]?.trim() || "";
+    // "buy milk in Zepto" captures the platform name as location — discard it.
+    const loc = /^(?:zepto|blinkit|swiggy(?:\s+instamart)?|instamart)$/i.test(rawLoc)
+      ? extractIndianLocationFromText(message)?.displayLocation || ""
+      : rawLoc || extractIndianLocationFromText(message)?.displayLocation || "";
+    const cleaned = String(message || "")
+      .replace(/^(?:please\s+)?(?:can\s+you\s+)?(?:buy|order|purchase|get\s+me|get|bring)\s+/i, "")
+      .replace(/\b(?:in|on|at|from)\s+(?:swiggy\s+instamart|zepto|blinkit|instamart)\b/gi, "")
+      .replace(/\b(?:in|at|for|near)\s+\d{6}\b/gi, "")
+      .replace(/\b(?:track|and\s+track)\b/gi, "")
+      .replace(/[?!.]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      platform,
+      query: cleaned || String(message || "").trim().slice(0, 120),
+      ...(loc ? { location: loc } : {}),
+      ...(pincodeMatch?.[1] ? { pincode: pincodeMatch[1] } : {}),
       track: /\btrack\b/i.test(lower)
     };
   }

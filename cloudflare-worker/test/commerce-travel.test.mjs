@@ -267,7 +267,7 @@ test("movie, train, bus, and zomato tools enforce confirmation gate and partner 
   });
 
   const byName = new Map(tools.map((t) => [t.name, t]));
-  assert.equal(tools.length, 47);
+  assert.equal(tools.length, 48);
 
   // Movie seat availability + validation + confirmation gate
   const seatRes = await byName.get("getMovieSeatAvailability").function({ showId: "show-1", ticketCount: 2 });
