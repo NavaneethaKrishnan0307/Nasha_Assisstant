@@ -519,31 +519,37 @@ export function createCommerceTravelTools({
     },
     {
       name: "getBusSeatLayout",
-      description: "Retrieve live bus lower/upper deck seat layout for a tripId when an authorized partner API is connected.",
+      description:
+        "Show the LIVE redBus seat layout (with screenshot) for a chosen bus. ALWAYS call this when the user asks to see seats, seat layout, or select seats for a bus — pass operator + fromCity + toCity + date (from the earlier search results in conversation) even without a tripId; the Feed-B browser opens that exact bus on redBus and returns real seat numbers, availability, prices and a live screenshot. Never say you cannot show seats.",
       parameters: {
         type: "object",
         properties: {
-          tripId: { type: "string" },
+          tripId: { type: "string", description: "Optional partner tripId when known" },
+          operator: { type: "string", description: "Bus operator name exactly as shown in results, e.g. ATS Travels" },
           fromCity: { type: "string" },
           toCity: { type: "string" },
+          date: { type: "string", description: "Journey date ISO or 'tomorrow'" },
           bookingUrl: { type: "string" }
         },
-        required: ["tripId"]
+        required: []
       },
       function: wrap(busService.getBusSeatLayout)
     },
     {
       name: "getBusSeatAvailability",
-      description: "Check available seats and fares for a specific bus tripId.",
+      description:
+        "Check available seats and fares for a bus. Accepts tripId, or operator + fromCity + toCity + date for the live Feed-B seat layout.",
       parameters: {
         type: "object",
         properties: {
           tripId: { type: "string" },
+          operator: { type: "string" },
           fromCity: { type: "string" },
           toCity: { type: "string" },
+          date: { type: "string" },
           bookingUrl: { type: "string" }
         },
-        required: ["tripId"]
+        required: []
       },
       function: wrap(busService.getBusSeatAvailability)
     },
