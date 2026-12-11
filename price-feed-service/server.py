@@ -275,6 +275,7 @@ def _card_name(card_text: str) -> Optional[str]:
     candidates: List[str] = []
     for line in card_text.splitlines():
         cleaned = re.sub(r"\s+", " ", line).strip(" •|")
+        cleaned = re.sub(r"^\d{1,3}\.\s+", "", cleaned)
         if not (4 <= len(cleaned) <= 200):
             continue
         # Journey/label lines that sit next to prices are not product names.
@@ -1164,6 +1165,50 @@ def normalize_platform(platform: str) -> str:
     return PLATFORM_ALIASES.get(key, key)
 
 
+async def _verify_top_item_price(page, url: str) -> Optional[float]:
+    """Open a product page and read its actual current selling price.
+    Amazon: prioritized price selectors. Flipkart/generic: the largest
+    non-struck exact ₹ amount element on the page. Returns None when the
+    price cannot be verified (caller keeps the search-listing price)."""
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=6_000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(1_200)
+        price_text = await page.evaluate(
+            """() => {
+                const sels = [
+                    '#corePriceDisplay_desktop_feature_div .a-offscreen',
+                    '#apex_desktop .a-offscreen',
+                    '#priceblock_ourprice',
+                    '#priceblock_dealprice',
+                    '.a-price .a-offscreen'
+                ];
+                for (const s of sels) {
+                    const el = document.querySelector(s);
+                    if (el && (el.innerText || '').trim()) return (el.innerText || '').trim();
+                }
+                const cands = [];
+                for (const el of document.querySelectorAll('*')) {
+                    const t = (el.textContent || '').trim();
+                    if (!/^₹[\\d,]+(\\.\\d+)?$/.test(t) || el.children.length > 1) continue;
+                    const cs = getComputedStyle(el);
+                    if ((cs.textDecorationLine || '').includes('line-through')) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 10 || r.height < 8) continue;
+                    cands.push({t, area: r.width * r.height});
+                }
+                cands.sort((a, b) => b.area - a.area);
+                return cands.length ? cands[0].t : '';
+            }"""
+        )
+        return parse_money(price_text)
+    except Exception:
+        return None
+
+
 async def fetch_platform_items(
     platform: str,
     query: str,
@@ -1196,6 +1241,7 @@ async def fetch_platform_items(
         search_url = PLATFORMS[platform]["search_url"].format(q=quote_plus(query))
     profile_dir = PROFILE_ROOT / platform
     profile_dir.mkdir(parents=True, exist_ok=True)
+    verified_items = None
 
     async with _lock_for(platform):
         async with async_playwright() as pw:
@@ -1238,6 +1284,29 @@ async def fetch_platform_items(
                         except Exception:
                             break
                 html = await page.content()
+                # Price verification (spec §5.5): for Amazon/Flipkart, open
+                # the top result's actual product page in this same session
+                # and correct its price when the product page disagrees
+                # with the search listing (never present a promo starting
+                # price as the product's price).
+                if platform in ("amazon", "flipkart"):
+                    try:
+                        prefetched = items_from_html(html, query, search_url)
+                        if platform == "amazon":
+                            for _item in prefetched:
+                                _clean = normalize_amazon_url(_item.get("url"))
+                                if _clean:
+                                    _item["url"] = _clean
+                        if prefetched and prefetched[0].get("url"):
+                            verified = await _verify_top_item_price(page, prefetched[0]["url"])
+                            if verified:
+                                if prefetched[0].get("price") and abs(verified - prefetched[0]["price"]) > 0.5:
+                                    prefetched[0]["searchPrice"] = prefetched[0]["price"]
+                                prefetched[0]["price"] = verified
+                                prefetched[0]["priceVerifiedAt"] = datetime.now(timezone.utc).isoformat()
+                        verified_items = prefetched
+                    except Exception:
+                        verified_items = None
             finally:
                 await context.close()
 
@@ -1246,6 +1315,8 @@ async def fetch_platform_items(
     html_low = html.lower()
     if "you have been blocked" in html_low or "sorry, you have been blocked" in html_low:
         return []
+    if verified_items is not None:
+        return verified_items
     items = items_from_html(html, query, search_url)
     if platform == "amazon":
         # Sponsored-ad click URLs are useless for opening/reviews/cart;
