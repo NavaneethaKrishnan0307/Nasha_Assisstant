@@ -43,12 +43,50 @@ class SharedPrefsVoiceSettingsProvider(
         val userNickname = preferences.getString(KEY_USER_NICKNAME, DEFAULT_NICKNAME)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_NICKNAME
 
-        val selectedVoiceId = preferences.getString(KEY_SELECTED_VOICE_ID, DEFAULT_VOICE_ID)
+        val rawVoiceId = preferences.getString(KEY_SELECTED_VOICE_ID, DEFAULT_VOICE_ID)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE_ID
-        val selectedVoiceName = preferences.getString(KEY_SELECTED_VOICE_NAME, DEFAULT_VOICE_NAME)
+        val rawVoiceName = preferences.getString(KEY_SELECTED_VOICE_NAME, DEFAULT_VOICE_NAME)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE_NAME
-        val selectedVoiceEngine = preferences.getString(KEY_SELECTED_VOICE_ENGINE, DEFAULT_VOICE_ENGINE)
+        val rawVoiceEngine = preferences.getString(KEY_SELECTED_VOICE_ENGINE, DEFAULT_VOICE_ENGINE)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE_ENGINE
+
+        val isRemovedVoice = PiperVoiceCatalog.isRemovedVoice(
+            voiceId = rawVoiceId,
+            voiceName = rawVoiceName,
+            engine = rawVoiceEngine
+        )
+        val piperSpec = if (isRemovedVoice) null else PiperVoiceCatalog.findSpec(rawVoiceId)
+
+        val selectedVoiceId = when {
+            isRemovedVoice -> DEFAULT_VOICE_ID
+            piperSpec != null -> piperSpec.id
+            else -> rawVoiceId
+        }
+        val selectedVoiceName = when {
+            isRemovedVoice -> DEFAULT_VOICE_NAME
+            piperSpec != null -> piperSpec.displayName
+            else -> rawVoiceName
+        }
+        val selectedVoiceEngine = when {
+            isRemovedVoice -> DEFAULT_VOICE_ENGINE
+            piperSpec != null -> ENGINE_PIPER
+            else -> rawVoiceEngine
+        }
+
+        val rawModelPath = preferences.getString(KEY_SELECTED_VOICE_MODEL_PATH, "") ?: ""
+        val selectedVoiceModelPath = if (isRemovedVoice) "" else rawModelPath
+
+        val rawSpeakerId = preferences.getInt(KEY_SELECTED_SPEAKER_ID, Int.MIN_VALUE)
+        val selectedSpeakerId = when {
+            isRemovedVoice -> KokoroVoiceCatalog.resolveSpeakerId(DEFAULT_VOICE_ID)
+            piperSpec != null -> {
+                val candidate = if (rawSpeakerId == Int.MIN_VALUE) piperSpec.defaultSpeakerId else rawSpeakerId
+                PiperVoiceCatalog.resolveSpeakerId(piperSpec.id, candidate)
+            }
+            rawSpeakerId != Int.MIN_VALUE -> rawSpeakerId
+            else -> KokoroVoiceCatalog.resolveSpeakerId(selectedVoiceId)
+        }
+
         val voiceEffect = preferences.getString(KEY_VOICE_EFFECT, DEFAULT_VOICE_EFFECT)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE_EFFECT
         val ttsServerUrl = preferences.getString(KEY_TTS_SERVER_URL, DEFAULT_TTS_SERVER_URL)
@@ -68,6 +106,8 @@ class SharedPrefsVoiceSettingsProvider(
             selectedVoiceId = selectedVoiceId,
             selectedVoiceName = selectedVoiceName,
             selectedVoiceEngine = selectedVoiceEngine,
+            selectedVoiceModelPath = selectedVoiceModelPath,
+            selectedSpeakerId = selectedSpeakerId,
             voiceEffect = voiceEffect,
             ttsServerUrl = ttsServerUrl,
             esp32AudioSyncEnabled = esp32AudioSyncEnabled,
@@ -80,15 +120,97 @@ class SharedPrefsVoiceSettingsProvider(
         preferences.edit().putString(KEY_VOICE_EFFECT, clean).apply()
     }
 
-    fun saveSelectedVoice(entry: VoiceEntry) {
+    fun saveSelectedVoice(
+        entry: VoiceEntry,
+        modelPath: String = "",
+        speakerId: Int? = null
+    ) {
+        if (PiperVoiceCatalog.isRemovedVoice(entry.id, entry.name, entry.engine)) {
+            return
+        }
+        val piperSpec = PiperVoiceCatalog.findSpec(entry.id)
+        val canonicalId = piperSpec?.id ?: entry.id
+        val canonicalName = piperSpec?.displayName ?: entry.name
+        val canonicalEngine = if (piperSpec != null) ENGINE_PIPER else entry.engine
+        val resolvedSpeakerId = when {
+            piperSpec != null -> {
+                val base = speakerId ?: piperSpec.defaultSpeakerId
+                PiperVoiceCatalog.resolveSpeakerId(piperSpec.id, base)
+            }
+            speakerId != null -> speakerId
+            else -> KokoroVoiceCatalog.resolveSpeakerId(canonicalId)
+        }
         val personaLabel = entry.genderDisplay.takeIf { it == "Female" || it == "Male" }
             ?: preferences.getString(KEY_VOICE_PERSONA, DEFAULT_PERSONA)
             ?: DEFAULT_PERSONA
         preferences.edit()
-            .putString(KEY_SELECTED_VOICE_ID, entry.id)
-            .putString(KEY_SELECTED_VOICE_NAME, entry.name)
-            .putString(KEY_SELECTED_VOICE_ENGINE, entry.engine)
+            .putString(KEY_SELECTED_VOICE_ID, canonicalId)
+            .putString(KEY_SELECTED_VOICE_NAME, canonicalName)
+            .putString(KEY_SELECTED_VOICE_ENGINE, canonicalEngine)
+            .putString(KEY_SELECTED_VOICE_MODEL_PATH, modelPath)
+            .putInt(KEY_SELECTED_SPEAKER_ID, resolvedSpeakerId)
             .putString(KEY_VOICE_PERSONA, personaLabel)
+            .apply()
+    }
+
+    fun saveSelectedSpeakerId(voiceId: String, speakerId: Int) {
+        val resolved = if (PiperVoiceCatalog.isPiperVoice(voiceId)) {
+            PiperVoiceCatalog.resolveSpeakerId(voiceId, speakerId)
+        } else {
+            speakerId.coerceAtLeast(0)
+        }
+        preferences.edit()
+            .putInt(KEY_SELECTED_SPEAKER_ID, resolved)
+            .apply()
+    }
+
+    fun updateSelectedVoiceModelPath(modelPath: String) {
+        preferences.edit()
+            .putString(KEY_SELECTED_VOICE_MODEL_PATH, modelPath)
+            .apply()
+    }
+
+    /**
+     * Synchronizes a Personality selection with LoveBot's active neural voice so selecting a
+     * character (e.g. Father, Mother, JARVIS/Professional, Girlfriend, Child) immediately
+     * switches the active voice profile across Voice Studio, Bot Identity, Home, and Voice Chat.
+     */
+    fun savePersonalitySelection(
+        personalityName: String,
+        greeting: String
+    ): PersonalityVoicePreset {
+        val preset = personalityVoicePresetFor(personalityName)
+        val speakerId = KokoroVoiceCatalog.resolveSpeakerId(preset.voiceId)
+        preferences.edit()
+            .putString(KEY_PERSONALITY, personalityName)
+            .putString(KEY_BOT_GREETING, greeting)
+            .putString(KEY_VOICE_PERSONA, preset.personaLabel)
+            .putString(KEY_SELECTED_VOICE_ID, preset.voiceId)
+            .putString(KEY_SELECTED_VOICE_NAME, preset.voiceName)
+            .putString(KEY_SELECTED_VOICE_ENGINE, preset.voiceEngine)
+            .putString(KEY_SELECTED_VOICE_MODEL_PATH, "")
+            .putInt(KEY_SELECTED_SPEAKER_ID, speakerId)
+            .putFloat(KEY_VOICE_PITCH, 1.0f)
+            .putString(KEY_VOICE_EFFECT, DEFAULT_VOICE_EFFECT)
+            .apply()
+        return preset
+    }
+
+    /**
+     * Persists Bot Identity fields without clobbering the user's selected Voice Studio /
+     * Personality voice, pitch, speed, or language preferences.
+     */
+    fun saveIdentitySettings(
+        botName: String,
+        userNickname: String,
+        botGreeting: String
+    ) {
+        val cleanBotName = botName.trim().ifBlank { DEFAULT_BOT_NAME }
+        val cleanNickname = userNickname.trim().ifBlank { DEFAULT_NICKNAME }
+        preferences.edit()
+            .putString(KEY_BOT_NAME, cleanBotName)
+            .putString(KEY_USER_NICKNAME, cleanNickname)
+            .putString(KEY_BOT_GREETING, botGreeting)
             .apply()
     }
 
@@ -104,14 +226,23 @@ class SharedPrefsVoiceSettingsProvider(
             .apply()
     }
 
+    data class PersonalityVoicePreset(
+        val voiceId: String,
+        val voiceName: String,
+        val voiceEngine: String,
+        val personaLabel: String
+    )
+
     companion object {
         const val PREFS_NAME = "lovebot_preferences"
         const val KEY_VOICE_PITCH = "voice_pitch"
         const val KEY_VOICE_SPEED = "voice_speed"
         const val KEY_VOICE_LANGUAGE = "voice_language"
         const val KEY_VOICE_PERSONA = "voice_persona"
+        const val KEY_PERSONALITY = "personality"
         const val KEY_BOT_NAME = "bot_name"
         const val KEY_USER_NICKNAME = "user_nickname"
+        const val KEY_BOT_GREETING = "bot_greeting"
         const val KEY_MIC_PERMISSION_REQUESTED = "mic_permission_requested"
         const val KEY_PROFILE_ID = "lifestyle_profile_id"
         const val KEY_DEVICE_SECRET = "lovebot_device_secret"
@@ -119,34 +250,59 @@ class SharedPrefsVoiceSettingsProvider(
         const val KEY_SELECTED_VOICE_ID = "selected_voice_id"
         const val KEY_SELECTED_VOICE_NAME = "selected_voice_name"
         const val KEY_SELECTED_VOICE_ENGINE = "selected_voice_engine"
+        const val KEY_SELECTED_VOICE_MODEL_PATH = "selected_voice_model_path"
+        const val KEY_SELECTED_SPEAKER_ID = "selected_speaker_id"
         const val KEY_VOICE_EFFECT = "voice_effect"
         const val KEY_TTS_SERVER_URL = "tts_server_url"
         const val KEY_ESP32_AUDIO_SYNC = "esp32_audio_sync_enabled"
         const val KEY_ESP32_HOST = "esp32_host"
+
+        const val ENGINE_KOKORO = "kokoro"
+        const val ENGINE_PIPER = "piper"
 
         const val DEFAULT_LANGUAGE = "English (US)"
         const val DEFAULT_PERSONA = "Female"
         const val DEFAULT_BOT_NAME = "LoveBot"
         const val DEFAULT_NICKNAME = "Darling"
         const val DEFAULT_VOICE_ID = "kokoro_af_heart"
-        const val DEFAULT_VOICE_NAME = "Nasha Female (Heart)"
-        const val DEFAULT_VOICE_ENGINE = "kokoro"
+        const val DEFAULT_VOICE_NAME = "Nasha Heart"
+        const val DEFAULT_VOICE_ENGINE = ENGINE_KOKORO
         const val DEFAULT_VOICE_EFFECT = "natural"
         const val DEFAULT_TTS_SERVER_URL = "https://nasha-ai.navaneethakrishnan0307.workers.dev"
         const val DEFAULT_ESP32_HOST = "192.168.4.1"
+
+        fun personalityVoicePresetFor(personalityName: String): PersonalityVoicePreset {
+            return when (personalityName.trim().lowercase()) {
+                "father" -> PersonalityVoicePreset("kokoro_am_michael", "Michael", "kokoro", "Male")
+                "grandfather" -> PersonalityVoicePreset("kokoro_am_adam", "Adam", "kokoro", "Male")
+                "boy" -> PersonalityVoicePreset("kokoro_am_liam", "Liam", "kokoro", "Male")
+                "funny" -> PersonalityVoicePreset("kokoro_am_puck", "Puck", "kokoro", "Male")
+                "playful" -> PersonalityVoicePreset("kokoro_am_eric", "Eric", "kokoro", "Male")
+                "professional" -> PersonalityVoicePreset("kokoro_bm_george_jarvis", "JARVIS AI", "kokoro", "Male")
+                "girlfriend" -> PersonalityVoicePreset("kokoro_af_bella", "Bella", "kokoro", "Female")
+                "lady" -> PersonalityVoicePreset("kokoro_bf_emma", "Emma", "kokoro", "Female")
+                "grandmother" -> PersonalityVoicePreset("kokoro_bf_isabella", "Isabella", "kokoro", "Female")
+                "child", "small baby" -> PersonalityVoicePreset("kokoro_af_sky", "Sky", "kokoro", "Female")
+                "girl" -> PersonalityVoicePreset("kokoro_af_nova", "Nova", "kokoro", "Female")
+                "friendly" -> PersonalityVoicePreset("kokoro_af_sarah", "Sarah", "kokoro", "Female")
+                "romantic" -> PersonalityVoicePreset("kokoro_bf_lily", "Lily", "kokoro", "Female")
+                "calm" -> PersonalityVoicePreset("kokoro_af_nicole", "Nicole", "kokoro", "Female")
+                else -> PersonalityVoicePreset(DEFAULT_VOICE_ID, DEFAULT_VOICE_NAME, DEFAULT_VOICE_ENGINE, "Female")
+            }
+        }
 
         fun resolveLocale(languageName: String): Locale = when (languageName) {
             "English (US)" -> Locale.US
             "English (UK)" -> Locale.UK
             "Spanish" -> Locale.forLanguageTag("es-ES")
-            "French" -> Locale.FRENCH
-            "German" -> Locale.GERMAN
-            "Japanese" -> Locale.JAPANESE
-            "Korean" -> Locale.KOREAN
+            "French" -> Locale.FRANCE
+            "German" -> Locale.GERMANY
+            "Japanese" -> Locale.JAPAN
+            "Korean" -> Locale.KOREA
             "Hindi" -> Locale.forLanguageTag("hi-IN")
             "Tamil" -> Locale.forLanguageTag("ta-IN")
             "Telugu" -> Locale.forLanguageTag("te-IN")
-            "Italian" -> Locale.ITALIAN
+            "Italian" -> Locale.ITALY
             "Portuguese" -> Locale.forLanguageTag("pt-BR")
             "Polish" -> Locale.forLanguageTag("pl-PL")
             "Russian" -> Locale.forLanguageTag("ru-RU")

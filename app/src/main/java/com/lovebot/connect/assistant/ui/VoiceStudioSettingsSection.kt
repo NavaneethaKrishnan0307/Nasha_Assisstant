@@ -7,7 +7,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,12 +21,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.OfflinePin
@@ -41,14 +44,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -61,6 +63,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,18 +77,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lovebot.connect.assistant.hardware.HttpEsp32AudioTransmitter
+import com.lovebot.connect.assistant.voice.CompositeLocalNeuralTtsEngine
 import com.lovebot.connect.assistant.voice.DynamicVoiceTtsClient
 import com.lovebot.connect.assistant.voice.KokoroModelManager
 import com.lovebot.connect.assistant.voice.KokoroModelState
 import com.lovebot.connect.assistant.voice.KokoroVoiceCatalog
+import com.lovebot.connect.assistant.voice.PiperModelManager
+import com.lovebot.connect.assistant.voice.PiperVoiceCatalog
+import com.lovebot.connect.assistant.voice.PiperVoiceDownloadState
 import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
 import com.lovebot.connect.assistant.voice.SherpaOnnxKokoroEngine
+import com.lovebot.connect.assistant.voice.SherpaOnnxPiperEngine
 import com.lovebot.connect.assistant.voice.TtsServerHealth
 import com.lovebot.connect.assistant.voice.VoiceEntry
 import com.lovebot.connect.assistant.voice.VoiceRegistryRepository
 import com.lovebot.connect.assistant.voice.VoiceSamplePlayer
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun VoiceStudioSettingsSection(
@@ -95,7 +104,14 @@ fun VoiceStudioSettingsSection(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val primaryPurple = Color(0xFF6745A5)
+    val accentGreen = Color(0xFF20A45A)
+    val mutedAmberBg = if (isDark) Color(0xFF3E3024) else Color(0xFFFFF5E8)
+    val mutedAmberText = if (isDark) Color(0xFFFFCC80) else Color(0xFF9A5B13)
+    val errorBg = if (isDark) Color(0xFF3E2335) else Color(0xFFFFEFF4)
+    val errorFg = if (isDark) Color(0xFFFFB4CC) else Color(0xFFB3265A)
     val cardBg = if (isDark) Color(0xFF261E33) else Color.White
+    val subCardBg = if (isDark) Color(0xFF211A2C) else Color(0xFFFAF8FF)
+    val selectedCardBg = if (isDark) Color(0xFF382952) else Color(0xFFEDE3FD)
     val borderColor = if (isDark) Color(0xFF483A5D) else Color(0xFFE2D6F5)
     val textColor = if (isDark) Color.White else Color(0xFF302342)
     val subTextColor = textColor.copy(alpha = 0.72f)
@@ -103,6 +119,7 @@ fun VoiceStudioSettingsSection(
     val settingsProvider = remember(preferences) {
         SharedPrefsVoiceSettingsProvider(preferences)
     }
+    val initialSettings = remember(settingsProvider) { settingsProvider.getVoiceSettings() }
     val profileId = remember(settingsProvider) { settingsProvider.getOrCreateProfileId() }
     val deviceSecret = remember(settingsProvider) { settingsProvider.getOrCreateDeviceSecret() }
     val registryRepository = remember(context) {
@@ -111,21 +128,51 @@ fun VoiceStudioSettingsSection(
     val kokoroModelManager = remember(context) {
         KokoroModelManager.getInstance(context.applicationContext)
     }
+    val piperModelManager = remember(context) {
+        PiperModelManager.getInstance(context.applicationContext)
+    }
     val kokoroState by kokoroModelManager.state.collectAsState()
+    val piperStates by piperModelManager.states.collectAsState()
+
     val localKokoroEngine = remember(kokoroModelManager) {
-        SherpaOnnxKokoroEngine(kokoroModelManager)
+        SherpaOnnxKokoroEngine.getInstance(kokoroModelManager)
+    }
+    val localPiperEngine = remember(piperModelManager) {
+        SherpaOnnxPiperEngine.getInstance(piperModelManager)
+    }
+    val compositeLocalEngine = remember(localKokoroEngine, localPiperEngine) {
+        CompositeLocalNeuralTtsEngine(localKokoroEngine, localPiperEngine)
     }
     val samplePlayer = remember(context) {
         VoiceSamplePlayer(context.applicationContext)
     }
-    val dynamicTtsClient = remember(context, profileId, deviceSecret, localKokoroEngine) {
+    val dynamicTtsClient = remember(context, profileId, deviceSecret, compositeLocalEngine, settingsProvider) {
         DynamicVoiceTtsClient(
             audioTransmitter = HttpEsp32AudioTransmitter(),
             profileId = profileId,
             deviceSecret = deviceSecret,
-            localEngine = localKokoroEngine,
-            context = context.applicationContext
+            localEngine = compositeLocalEngine,
+            context = context.applicationContext,
+            releaseLocalEngineOnShutdown = false,
+            warmUpSettingsProvider = { settingsProvider.getVoiceSettings() }
         )
+    }
+
+    var pitch by remember { mutableFloatStateOf(initialSettings.pitch) }
+    var speed by remember { mutableFloatStateOf(initialSettings.speed) }
+    var language by remember { mutableStateOf(initialSettings.languageName) }
+    var selectedVoiceId by remember { mutableStateOf(initialSettings.selectedVoiceId) }
+    var selectedSpeakerId by remember { mutableIntStateOf(initialSettings.selectedSpeakerId) }
+    var voiceEffect by remember { mutableStateOf(initialSettings.voiceEffect) }
+    var ttsServerUrl by remember { mutableStateOf(initialSettings.ttsServerUrl) }
+    var esp32SyncEnabled by remember { mutableStateOf(initialSettings.esp32AudioSyncEnabled) }
+    var esp32Host by remember { mutableStateOf(initialSettings.esp32Host) }
+
+    LaunchedEffect(kokoroState, selectedVoiceId, piperStates) {
+        val currentSettings = settingsProvider.getVoiceSettings()
+        if (compositeLocalEngine.isReadyFor(currentSettings)) {
+            compositeLocalEngine.warmUpFor(currentSettings)
+        }
     }
 
     DisposableEffect(Unit) {
@@ -135,68 +182,17 @@ fun VoiceStudioSettingsSection(
         }
     }
 
-    var pitch by remember {
-        mutableFloatStateOf(preferences.getFloat(SharedPrefsVoiceSettingsProvider.KEY_VOICE_PITCH, 1.0f))
-    }
-    var speed by remember {
-        mutableFloatStateOf(preferences.getFloat(SharedPrefsVoiceSettingsProvider.KEY_VOICE_SPEED, 1.0f))
-    }
-    var language by remember {
-        mutableStateOf(
-            preferences.getString(
-                SharedPrefsVoiceSettingsProvider.KEY_VOICE_LANGUAGE,
-                SharedPrefsVoiceSettingsProvider.DEFAULT_LANGUAGE
-            ) ?: SharedPrefsVoiceSettingsProvider.DEFAULT_LANGUAGE
-        )
-    }
-    var selectedVoiceId by remember {
-        mutableStateOf(
-            preferences.getString(
-                SharedPrefsVoiceSettingsProvider.KEY_SELECTED_VOICE_ID,
-                SharedPrefsVoiceSettingsProvider.DEFAULT_VOICE_ID
-            ) ?: SharedPrefsVoiceSettingsProvider.DEFAULT_VOICE_ID
-        )
-    }
-    var voiceEffect by remember {
-        mutableStateOf(
-            preferences.getString(
-                SharedPrefsVoiceSettingsProvider.KEY_VOICE_EFFECT,
-                SharedPrefsVoiceSettingsProvider.DEFAULT_VOICE_EFFECT
-            ) ?: SharedPrefsVoiceSettingsProvider.DEFAULT_VOICE_EFFECT
-        )
-    }
-    var ttsServerUrl by remember {
-        mutableStateOf(
-            preferences.getString(
-                SharedPrefsVoiceSettingsProvider.KEY_TTS_SERVER_URL,
-                SharedPrefsVoiceSettingsProvider.DEFAULT_TTS_SERVER_URL
-            ) ?: SharedPrefsVoiceSettingsProvider.DEFAULT_TTS_SERVER_URL
-        )
-    }
-    var esp32SyncEnabled by remember {
-        mutableStateOf(
-            preferences.getBoolean(SharedPrefsVoiceSettingsProvider.KEY_ESP32_AUDIO_SYNC, false)
-        )
-    }
-    var esp32Host by remember {
-        mutableStateOf(
-            preferences.getString(
-                SharedPrefsVoiceSettingsProvider.KEY_ESP32_HOST,
-                SharedPrefsVoiceSettingsProvider.DEFAULT_ESP32_HOST
-            ) ?: SharedPrefsVoiceSettingsProvider.DEFAULT_ESP32_HOST
-        )
-    }
-
     var registrySnapshot by remember {
         mutableStateOf(registryRepository.loadBundledSnapshot())
     }
     var serverHealth by remember { mutableStateOf<TtsServerHealth?>(null) }
     var isCheckingServer by remember { mutableStateOf(false) }
-    var voiceFilter by remember { mutableStateOf("Kokoro (Offline)") }
+    var voiceFilter by remember { mutableStateOf("All") }
     var previewingVoiceId by remember { mutableStateOf<String?>(null) }
+    var previewLoadingVoiceId by remember { mutableStateOf<String?>(null) }
     var isSynthesizingTest by remember { mutableStateOf(false) }
+    var isPlayingTest by remember { mutableStateOf(false) }
     var voiceFeedbackError by remember { mutableStateOf<String?>(null) }
-    var showSampleFiles by remember { mutableStateOf(true) }
     var showAdvancedServerSettings by remember { mutableStateOf(esp32SyncEnabled) }
 
     fun syncCloudPreferences() {
@@ -239,18 +235,35 @@ fun VoiceStudioSettingsSection(
             ?: registrySnapshot.synthesizableVoices.firstOrNull()
     }
 
+    val isSelectedVoiceReady = remember(
+        selectedVoiceEntry,
+        kokoroState,
+        piperStates,
+        serverHealth
+    ) {
+        val entry = selectedVoiceEntry ?: return@remember false
+        when {
+            PiperVoiceCatalog.isPiperVoice(entry.id, entry.engine) ->
+                piperStates[entry.id] is PiperVoiceDownloadState.Ready ||
+                    piperModelManager.currentModelPaths(entry.id) != null
+            KokoroVoiceCatalog.isKokoroVoice(entry.id, entry.engine) ->
+                kokoroState is KokoroModelState.Ready || serverHealth?.voiceboxConnected == true
+            else -> serverHealth?.voiceboxConnected == true
+        }
+    }
+
     val languageList = listOf(
         Triple("English (US)", "🇺🇸", Locale.US),
         Triple("English (UK)", "🇬🇧", Locale.UK),
         Triple("Spanish", "🇪🇸", Locale.forLanguageTag("es-ES")),
-        Triple("French", "🇫🇷", Locale.FRENCH),
-        Triple("German", "🇩🇪", Locale.GERMAN),
-        Triple("Japanese", "🇯🇵", Locale.JAPANESE),
-        Triple("Korean", "🇰🇷", Locale.KOREAN),
+        Triple("French", "🇫🇷", Locale.FRANCE),
+        Triple("German", "🇩🇪", Locale.GERMANY),
+        Triple("Japanese", "🇯🇵", Locale.JAPAN),
+        Triple("Korean", "🇰🇷", Locale.KOREA),
         Triple("Hindi", "🇮🇳", Locale.forLanguageTag("hi-IN")),
         Triple("Tamil", "🇮🇳", Locale.forLanguageTag("ta-IN")),
         Triple("Telugu", "🇮🇳", Locale.forLanguageTag("te-IN")),
-        Triple("Italian", "🇮🇹", Locale.ITALIAN),
+        Triple("Italian", "🇮🇹", Locale.ITALY),
         Triple("Portuguese", "🇧🇷", Locale.forLanguageTag("pt-BR")),
         Triple("Polish", "🇵🇱", Locale.forLanguageTag("pl-PL")),
         Triple("Russian", "🇷🇺", Locale.forLanguageTag("ru-RU")),
@@ -259,46 +272,178 @@ fun VoiceStudioSettingsSection(
     )
 
     fun togglePreviewSample(entry: VoiceEntry) {
-        if (previewingVoiceId == entry.id) {
+        if (previewingVoiceId == entry.id || previewLoadingVoiceId == entry.id) {
             samplePlayer.stop()
             previewingVoiceId = null
+            previewLoadingVoiceId = null
             return
         }
         dynamicTtsClient.stop()
         isSynthesizingTest = false
+        isPlayingTest = false
         voiceFeedbackError = null
+        val activeLangTag = SharedPrefsVoiceSettingsProvider.resolveLocale(language).toLanguageTag()
+        val activeSpeakerForEntry = if (entry.id == selectedVoiceId) {
+            selectedSpeakerId
+        } else {
+            PiperVoiceCatalog.findSpec(entry.id)?.defaultSpeakerId
+                ?: KokoroVoiceCatalog.resolveSpeakerId(entry.id)
+        }
         samplePlayer.playPreview(
             entry = entry,
             serverBaseUrl = ttsServerUrl,
             profileId = profileId,
             deviceSecret = deviceSecret,
-            localEngine = localKokoroEngine,
-            onStart = { previewingVoiceId = entry.id },
-            onComplete = { previewingVoiceId = null },
+            localEngine = compositeLocalEngine,
+            selectedLanguageName = language,
+            selectedLanguageTag = activeLangTag,
+            selectedSpeakerId = activeSpeakerForEntry,
+            speed = speed,
+            pitch = pitch,
+            voiceEffect = voiceEffect,
+            onLoading = {
+                previewLoadingVoiceId = entry.id
+                previewingVoiceId = null
+            },
+            onStart = {
+                previewLoadingVoiceId = null
+                previewingVoiceId = entry.id
+            },
+            onComplete = {
+                previewLoadingVoiceId = null
+                previewingVoiceId = null
+            },
             onError = { err ->
+                previewLoadingVoiceId = null
                 previewingVoiceId = null
                 voiceFeedbackError = err
             }
         )
     }
 
+    fun activateVoiceEntry(
+        entry: VoiceEntry,
+        modelPath: String,
+        speakerId: Int
+    ) {
+        selectedVoiceId = entry.id
+        selectedSpeakerId = speakerId
+        pitch = 1.0f
+        voiceEffect = SharedPrefsVoiceSettingsProvider.DEFAULT_VOICE_EFFECT
+        settingsProvider.saveVoiceEffect(voiceEffect)
+        preferences.edit()
+            .putFloat(SharedPrefsVoiceSettingsProvider.KEY_VOICE_PITCH, 1.0f)
+            .apply()
+        settingsProvider.saveSelectedVoice(
+            entry = entry,
+            modelPath = modelPath,
+            speakerId = speakerId
+        )
+        syncCloudPreferences()
+        coroutineScope.launch {
+            val fresh = settingsProvider.getVoiceSettings()
+            if (compositeLocalEngine.isReadyFor(fresh)) {
+                compositeLocalEngine.warmUpFor(fresh)
+            }
+        }
+    }
+
+    fun selectVoiceEntry(entry: VoiceEntry) {
+        voiceFeedbackError = null
+        if (PiperVoiceCatalog.isPiperVoice(entry.id, entry.engine)) {
+            val spec = PiperVoiceCatalog.findSpec(entry.id)
+            if (spec == null) {
+                voiceFeedbackError = "${entry.name} is unavailable."
+                return
+            }
+            val currentState = piperStates[spec.id] ?: piperModelManager.getVoiceState(spec.id)
+            val existingPaths = piperModelManager.currentModelPaths(spec.id)
+            if (existingPaths != null) {
+                val resolvedSpeaker = if (entry.id == selectedVoiceId) {
+                    PiperVoiceCatalog.resolveSpeakerId(spec.id, selectedSpeakerId)
+                } else {
+                    spec.defaultSpeakerId
+                }
+                activateVoiceEntry(
+                    entry = entry,
+                    modelPath = existingPaths.modelFile.absolutePath,
+                    speakerId = resolvedSpeaker
+                )
+                Toast.makeText(context, "Voice set to ${entry.name}", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (currentState is PiperVoiceDownloadState.Downloading ||
+                currentState is PiperVoiceDownloadState.Preparing
+            ) {
+                Toast.makeText(context, "Downloading ${entry.name}...", Toast.LENGTH_SHORT).show()
+                return
+            }
+            // Option 2: Download ONLY this voice on selection
+            Toast.makeText(context, "Downloading ${entry.name} (~${spec.estimatedSizeMb} MB)...", Toast.LENGTH_SHORT).show()
+            piperModelManager.startDownload(
+                voiceId = spec.id,
+                onComplete = { paths ->
+                    coroutineScope.launch {
+                        activateVoiceEntry(
+                            entry = entry,
+                            modelPath = paths.modelFile.absolutePath,
+                            speakerId = spec.defaultSpeakerId
+                        )
+                        Toast.makeText(
+                            context,
+                            "${entry.name} downloaded & selected!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
+                onError = { err ->
+                    coroutineScope.launch {
+                        voiceFeedbackError = "${entry.name} download failed: $err"
+                    }
+                }
+            )
+            return
+        }
+
+        val kokoroModelPath = kokoroModelManager.currentModelPaths()?.modelFile?.absolutePath.orEmpty()
+        val kokoroSpeakerId = KokoroVoiceCatalog.resolveSpeakerId(entry.id)
+        activateVoiceEntry(
+            entry = entry,
+            modelPath = kokoroModelPath,
+            speakerId = kokoroSpeakerId
+        )
+        Toast.makeText(context, "Voice set to ${entry.name}", Toast.LENGTH_SHORT).show()
+    }
+
     fun testDynamicSpeech() {
-        if (isSynthesizingTest) {
+        if (isSynthesizingTest || isPlayingTest) {
             dynamicTtsClient.stop()
             isSynthesizingTest = false
+            isPlayingTest = false
             return
         }
         samplePlayer.stop()
         previewingVoiceId = null
+        previewLoadingVoiceId = null
         voiceFeedbackError = null
 
         val entry = selectedVoiceEntry
-        if (entry == null || !entry.canSynthesize) {
-            voiceFeedbackError = "Select a neural TTS model voice above to test live dynamic speech synthesis."
+        if (entry == null) {
+            voiceFeedbackError = "Select a neural voice below to test live speech."
             return
         }
 
-        settingsProvider.saveSelectedVoice(entry)
+        val resolvedModelPath = if (PiperVoiceCatalog.isPiperVoice(entry.id, entry.engine)) {
+            piperModelManager.currentModelPaths(entry.id)?.modelFile?.absolutePath.orEmpty()
+        } else {
+            kokoroModelManager.currentModelPaths()?.modelFile?.absolutePath.orEmpty()
+        }
+
+        settingsProvider.saveSelectedVoice(
+            entry = entry,
+            modelPath = resolvedModelPath,
+            speakerId = selectedSpeakerId
+        )
         settingsProvider.saveVoiceEffect(voiceEffect)
         settingsProvider.saveTtsServerUrl(ttsServerUrl)
         settingsProvider.saveEsp32SyncSettings(esp32SyncEnabled, esp32Host)
@@ -310,15 +455,26 @@ fun VoiceStudioSettingsSection(
         syncCloudPreferences()
 
         val currentSettings = settingsProvider.getVoiceSettings()
-        val sampleLine = "Hello! I am ${entry.name}, speaking dynamically as your LoveBot companion."
+        val sampleLine = VoiceSamplePlayer.localizedSamplePhrase(
+            languageTag = currentSettings.languageTag,
+            voiceName = entry.name
+        )
         isSynthesizingTest = true
+        isPlayingTest = false
         dynamicTtsClient.speak(
             text = sampleLine,
             settings = currentSettings,
-            onStart = { isSynthesizingTest = true },
-            onDone = { isSynthesizingTest = false },
+            onStart = {
+                isSynthesizingTest = false
+                isPlayingTest = true
+            },
+            onDone = {
+                isSynthesizingTest = false
+                isPlayingTest = false
+            },
             onError = { err ->
                 isSynthesizingTest = false
+                isPlayingTest = false
                 voiceFeedbackError = err
             }
         )
@@ -336,57 +492,14 @@ fun VoiceStudioSettingsSection(
         if (syncCloud) syncCloudPreferences()
     }
 
-    fun selectVoiceEntry(entry: VoiceEntry) {
-        voiceFeedbackError = null
-        // Reset pitch & voiceEffect to natural (1.0x) whenever picking a voice so saved/AIbot speech
-        // matches the clean voice preview without lingering metallic pitch-shift artifacts.
-        fun applyNaturalDefaultsForSelection() {
-            pitch = 1.0f
-            voiceEffect = SharedPrefsVoiceSettingsProvider.DEFAULT_VOICE_EFFECT
-            settingsProvider.saveVoiceEffect(voiceEffect)
-            preferences.edit()
-                .putFloat(SharedPrefsVoiceSettingsProvider.KEY_VOICE_PITCH, 1.0f)
-                .apply()
-        }
-
-        if (!entry.canSynthesize) {
-            val paired = entry.pairedModelVoiceId?.let { registrySnapshot.findById(it) }
-            if (paired != null) {
-                selectedVoiceId = paired.id
-                applyNaturalDefaultsForSelection()
-                settingsProvider.saveSelectedVoice(paired)
-                syncCloudPreferences()
-                Toast.makeText(
-                    context,
-                    "Selected ${paired.name} (paired with ${entry.name})",
-                    Toast.LENGTH_SHORT
-                ).show()
-            } else {
-                voiceFeedbackError =
-                    "${entry.name} is an audio sample only (.wav) without local TTS model weights. Use Preview to listen, or select a Model-Ready voice above for live AI speech."
-            }
-            return
-        }
-        selectedVoiceId = entry.id
-        applyNaturalDefaultsForSelection()
-        settingsProvider.saveSelectedVoice(entry)
-        syncCloudPreferences()
-        val msg = if (entry.engine == "qwen_custom_voice" && serverHealth?.voiceboxConnected != true) {
-            "Selected ${entry.name} (requires Laptop TTS server for live speech)"
-        } else {
-            "Voice set to ${entry.name}"
-        }
-        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-    }
-
     Spacer(Modifier.height(10.dp))
 
     // ------------------------------------------
-    // 1. ACTIVE VOICE STUDIO CARD
+    // 1. ACTIVE VOICE STUDIO HERO CARD
     // ------------------------------------------
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = cardBg),
         border = BorderStroke(1.dp, borderColor)
     ) {
@@ -399,73 +512,106 @@ fun VoiceStudioSettingsSection(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(
-                    imageVector = Icons.Filled.RecordVoiceOver,
-                    contentDescription = null,
-                    tint = primaryPurple,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "LoveBot Voice Studio",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = primaryPurple
-                )
-                Spacer(Modifier.weight(1f))
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = primaryPurple.copy(alpha = 0.14f)
+                    shape = CircleShape,
+                    color = primaryPurple.copy(alpha = 0.14f),
+                    modifier = Modifier.size(36.dp)
                 ) {
-                    val isLocalKokoroActive = kokoroState is KokoroModelState.Ready &&
-                        KokoroVoiceCatalog.isKokoroVoice(
-                            selectedVoiceEntry?.id,
-                            selectedVoiceEntry?.engine
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.RecordVoiceOver,
+                            contentDescription = null,
+                            tint = primaryPurple,
+                            modifier = Modifier.size(19.dp)
                         )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isLocalKokoroActive) {
-                            "Kokoro · On-Device"
-                        } else {
-                            selectedVoiceEntry?.engineDisplayName ?: "Kokoro-82M"
-                        },
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        fontSize = 10.sp,
+                        text = "LoveBot Voice",
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         color = primaryPurple
+                    )
+                    Text(
+                        text = "Active across greetings, chat, reminders & live replies",
+                        fontSize = 11.sp,
+                        color = subTextColor
+                    )
+                }
+
+                val isSelectedPiper = PiperVoiceCatalog.isPiperVoice(
+                    selectedVoiceEntry?.id,
+                    selectedVoiceEntry?.engine
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelectedVoiceReady) {
+                        accentGreen.copy(alpha = 0.14f)
+                    } else {
+                        mutedAmberBg
+                    }
+                ) {
+                    Text(
+                        text = when {
+                            isSelectedVoiceReady -> "On-Device Ready"
+                            isSelectedPiper -> "Download Voice"
+                            serverHealth?.voiceboxConnected == true -> "Cloud Ready"
+                            else -> "Pack Needed"
+                        },
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isSelectedVoiceReady) accentGreen else mutedAmberText
                     )
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(
-                        if (isDark) Color(0xFF352749) else Color(0xFFEDE3FD),
-                        RoundedCornerShape(16.dp)
-                    )
+                    .background(selectedCardBg, RoundedCornerShape(16.dp))
                     .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = selectedVoiceEntry?.name ?: "Select a Voice",
-                        fontSize = 17.sp,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
-                        color = primaryPurple
+                        color = primaryPurple,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(Modifier.height(2.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "${selectedVoiceEntry?.genderDisplay ?: "Voice"} · $language · ${"%.1f".format(pitch)}x Pitch · ${"%.1f".format(speed)}x Speed",
+                        text = "${selectedVoiceEntry?.genderDisplay ?: "Voice"} · ${selectedVoiceEntry?.language ?: language} · ${selectedVoiceEntry?.engineDisplayName ?: "Neural"}",
                         fontSize = 12.sp,
-                        color = textColor.copy(alpha = 0.78f)
+                        fontWeight = FontWeight.Medium,
+                        color = textColor.copy(alpha = 0.86f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    val isModifiedTuning = kotlin.math.abs(pitch - 1.0f) > 0.02f ||
-                        kotlin.math.abs(speed - 1.0f) > 0.02f ||
+                    Spacer(Modifier.height(3.dp))
+                    val speakerLabel = PiperVoiceCatalog.findSpec(selectedVoiceEntry?.id)
+                        ?.takeIf { it.allowSpeakerSelection }
+                        ?.speakers
+                        ?.firstOrNull { it.id == selectedSpeakerId }
+                        ?.let { " · Speaker: ${it.label}" }
+                        .orEmpty()
+                    Text(
+                        text = "Speaking in $language · ${"%.2f".format(speed)}x Speed · ${"%.2f".format(pitch)}x Pitch$speakerLabel",
+                        fontSize = 11.sp,
+                        color = subTextColor
+                    )
+                    val isModifiedTuning = abs(pitch - 1.0f) > 0.02f ||
+                        abs(speed - 1.0f) > 0.02f ||
                         voiceEffect != SharedPrefsVoiceSettingsProvider.DEFAULT_VOICE_EFFECT
                     if (isModifiedTuning) {
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(8.dp))
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = primaryPurple.copy(alpha = 0.16f),
@@ -476,7 +622,7 @@ fun VoiceStudioSettingsSection(
                         ) {
                             Text(
                                 text = "Reset to Natural (1.0x)",
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = primaryPurple
@@ -484,31 +630,38 @@ fun VoiceStudioSettingsSection(
                         }
                     }
                     if (esp32SyncEnabled) {
-                        Spacer(Modifier.height(2.dp))
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "ESP32-S3 Audio Sync: $esp32Host (16kHz WAV)",
+                            text = "Hardware Sync Active ($esp32Host)",
                             fontSize = 11.sp,
                             color = primaryPurple
                         )
                     }
                 }
 
+                Spacer(Modifier.width(10.dp))
+
                 IconButton(
                     onClick = { testDynamicSpeech() },
                     modifier = Modifier
-                        .size(46.dp)
+                        .size(48.dp)
                         .background(primaryPurple, CircleShape)
                 ) {
-                    if (isSynthesizingTest) {
-                        CircularProgressIndicator(
+                    when {
+                        isSynthesizingTest -> CircularProgressIndicator(
                             modifier = Modifier.size(22.dp),
                             color = Color.White,
                             strokeWidth = 2.5.dp
                         )
-                    } else {
-                        Icon(
+                        isPlayingTest -> Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = "Stop voice test",
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        else -> Icon(
                             imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = "Test dynamic AI voice",
+                            contentDescription = "Test active voice",
                             tint = Color.White,
                             modifier = Modifier.size(26.dp)
                         )
@@ -521,17 +674,14 @@ fun VoiceStudioSettingsSection(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(
-                            if (isDark) Color(0xFF3E2335) else Color(0xFFFFEFF4),
-                            RoundedCornerShape(12.dp)
-                        )
+                        .background(errorBg, RoundedCornerShape(12.dp))
                         .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Filled.WarningAmber,
                         contentDescription = null,
-                        tint = if (isDark) Color(0xFFFFB4CC) else Color(0xFFB3265A),
+                        tint = errorFg,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(8.dp))
@@ -545,10 +695,10 @@ fun VoiceStudioSettingsSection(
         }
     }
 
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(14.dp))
 
     // ------------------------------------------
-    // 2. ON-DEVICE KOKORO ENGINE & REMOTE / ESP32 SYNC
+    // 2. OFFLINE NEURAL VOICE ENGINE (KOKORO + SYNC)
     // ------------------------------------------
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -561,7 +711,6 @@ fun VoiceStudioSettingsSection(
                 .fillMaxWidth()
                 .padding(16.dp)
         ) {
-            // 2A. Offline On-Device Kokoro-82M Engine (sherpa-onnx)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -570,40 +719,36 @@ fun VoiceStudioSettingsSection(
                 Icon(
                     imageVector = if (isOfflineReady) Icons.Filled.OfflinePin else Icons.Filled.Download,
                     contentDescription = null,
-                    tint = if (isOfflineReady) Color(0xFF20A45A) else primaryPurple,
+                    tint = if (isOfflineReady) accentGreen else primaryPurple,
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "On-Device Kokoro-82M Engine",
+                        text = "Kokoro-82M Multi-Voice Pack",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = primaryPurple
                     )
                     val offlineSub = when (val st = kokoroState) {
                         is KokoroModelState.Ready ->
-                            "Ready offline (${"%.0f".format(kokoroModelManager.installedSizeMegabytes())} MB) · \$0 free, no laptop needed"
+                            "Installed (${"%.0f".format(kokoroModelManager.installedSizeMegabytes())} MB) · Instant offline speech"
                         is KokoroModelState.Downloading -> {
                             val dlMb = st.downloadedBytes / (1024f * 1024f)
                             val totMb = if (st.totalBytes > 0L) st.totalBytes / (1024f * 1024f) else 132f
-                            "Downloading voice pack... ${(st.progressFraction * 100).toInt()}% (${"%.1f".format(dlMb)} / ${"%.0f".format(totMb)} MB)"
+                            "Downloading Kokoro pack... ${(st.progressFraction * 100).toInt()}% (${"%.1f".format(dlMb)} / ${"%.0f".format(totMb)} MB)"
                         }
                         is KokoroModelState.Extracting ->
-                            "Extracting Kokoro-82M voices (${st.extractedEntries} files)..."
+                            "Preparing voices (${st.extractedEntries} files)..."
                         is KokoroModelState.Error ->
-                            "Download error: ${st.message}"
+                            "Download interrupted: ${st.message}"
                         KokoroModelState.NotDownloaded ->
-                            "Download once (~132 MB) for unlimited offline Kokoro voices on this phone"
+                            "Optional (~132 MB) for 20 Kokoro voices, or download individual Piper voices below"
                     }
                     Text(
                         text = offlineSub,
                         fontSize = 11.sp,
-                        color = if (kokoroState is KokoroModelState.Error) {
-                            if (isDark) Color(0xFFFFB4CC) else Color(0xFFB3265A)
-                        } else {
-                            subTextColor
-                        }
+                        color = if (kokoroState is KokoroModelState.Error) errorFg else subTextColor
                     )
                 }
             }
@@ -647,15 +792,15 @@ fun VoiceStudioSettingsSection(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = Color(0xFF20A45A).copy(alpha = 0.14f),
+                            color = accentGreen.copy(alpha = 0.14f),
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(
-                                text = "All Kokoro-82M voices active on-device",
+                                text = "Kokoro-82M active on this device",
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF20A45A)
+                                color = accentGreen
                             )
                         }
                         OutlinedButton(
@@ -668,7 +813,7 @@ fun VoiceStudioSettingsSection(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.DeleteOutline,
-                                contentDescription = "Delete offline voice pack",
+                                contentDescription = "Remove offline Kokoro pack",
                                 tint = primaryPurple,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -699,9 +844,9 @@ fun VoiceStudioSettingsSection(
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = if (st is KokoroModelState.Error) {
-                                "Retry Kokoro Download (~132 MB)"
+                                "Retry Kokoro Pack Download (~132 MB)"
                             } else {
-                                "Download Offline Kokoro Pack (~132 MB)"
+                                "Download Kokoro-82M Pack (~132 MB)"
                             },
                             color = Color.White,
                             fontSize = 13.sp,
@@ -715,7 +860,6 @@ fun VoiceStudioSettingsSection(
             HorizontalDivider(color = borderColor)
             Spacer(Modifier.height(10.dp))
 
-            // 2B. Advanced Remote Gateway & ESP32-S3 Sync
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -729,25 +873,25 @@ fun VoiceStudioSettingsSection(
                         Icons.Filled.CloudOff
                     },
                     contentDescription = null,
-                    tint = if (serverHealth?.voiceboxConnected == true) Color(0xFF20A45A) else primaryPurple,
+                    tint = if (serverHealth?.voiceboxConnected == true) accentGreen else primaryPurple,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Remote Server & ESP32-S3 Hardware Sync",
+                        text = "Hardware & Optional Cloud Sync",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = textColor
                     )
                     val statusLine = when {
-                        isCheckingServer -> "Checking remote gateway..."
+                        isCheckingServer -> "Checking connection..."
                         serverHealth?.voiceboxConnected == true ->
-                            "Remote server connected (${serverHealth?.synthesizableCount ?: registrySnapshot.synthesizableVoices.size} voices)"
-                        kokoroState is KokoroModelState.Ready ->
-                            "Optional · On-device Kokoro handles voice generation"
+                            "Cloud gateway connected (${serverHealth?.synthesizableCount ?: registrySnapshot.synthesizableVoices.size} voices)"
+                        isSelectedVoiceReady ->
+                            "Optional · Active voice runs offline on this phone"
                         else ->
-                            "Optional for Qwen3-TTS / Laptop server / ESP32-S3"
+                            "Optional ESP32-S3 audio sync & remote server"
                     }
                     Text(
                         text = statusLine,
@@ -756,7 +900,7 @@ fun VoiceStudioSettingsSection(
                     )
                 }
                 Text(
-                    text = if (showAdvancedServerSettings) "Hide" else "Show",
+                    text = if (showAdvancedServerSettings) "Hide" else "Configure",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = primaryPurple
@@ -773,7 +917,7 @@ fun VoiceStudioSettingsSection(
                     OutlinedTextField(
                         value = ttsServerUrl,
                         onValueChange = { ttsServerUrl = it },
-                        label = { Text("TTS Gateway URL") },
+                        label = { Text("Custom Voice Gateway URL") },
                         placeholder = { Text(SharedPrefsVoiceSettingsProvider.DEFAULT_TTS_SERVER_URL) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
@@ -786,33 +930,8 @@ fun VoiceStudioSettingsSection(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Refresh,
-                            contentDescription = "Refresh remote gateway",
+                            contentDescription = "Refresh voice gateway",
                             tint = primaryPurple
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf(
-                        "Cloud Worker" to SharedPrefsVoiceSettingsProvider.DEFAULT_TTS_SERVER_URL,
-                        "USB / Laptop (127.0.0.1)" to "http://127.0.0.1:17860",
-                        "Emulator (10.0.2.2)" to "http://10.0.2.2:17860"
-                    ).forEach { (label, presetUrl) ->
-                        FilterChip(
-                            selected = ttsServerUrl.trim().trimEnd('/') == presetUrl,
-                            onClick = {
-                                ttsServerUrl = presetUrl
-                                settingsProvider.saveTtsServerUrl(presetUrl)
-                                refreshFromServer(rescan = false)
-                            },
-                            label = { Text(label, fontSize = 11.sp) }
                         )
                     }
                 }
@@ -827,13 +946,13 @@ fun VoiceStudioSettingsSection(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "ESP32-S3 Synchronized Audio",
+                            text = "LoveBot Hardware Audio Sync",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = textColor
                         )
                         Text(
-                            text = "Stream generated 16kHz WAV/PCM to LoveBot hardware",
+                            text = "Stream generated voice audio to your LoveBot device",
                             fontSize = 11.sp,
                             color = subTextColor
                         )
@@ -855,7 +974,7 @@ fun VoiceStudioSettingsSection(
                             esp32Host = it
                             settingsProvider.saveEsp32SyncSettings(esp32SyncEnabled, it)
                         },
-                        label = { Text("LoveBot ESP32-S3 IP") },
+                        label = { Text("LoveBot Hardware Address") },
                         placeholder = { Text("192.168.4.1") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -866,19 +985,47 @@ fun VoiceStudioSettingsSection(
         }
     }
 
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(14.dp))
 
     // ------------------------------------------
-    // 3. COMPATIBLE NEURAL TTS VOICES
+    // 3. UNIFIED NEURAL VOICES COLLECTION
     // ------------------------------------------
-    val modelVoices = remember(registrySnapshot, voiceFilter) {
-        val base = registrySnapshot.synthesizableVoices
+    val unifiedVoices = remember(registrySnapshot) {
+        registrySnapshot.voices
+            .filter {
+                !it.isDuplicate &&
+                    !PiperVoiceCatalog.isRemovedVoice(it.id, it.name, it.engine)
+            }
+            .sortedWith(
+                compareByDescending<VoiceEntry> { it.id == SharedPrefsVoiceSettingsProvider.DEFAULT_VOICE_ID }
+                    .thenByDescending { it.engine == SharedPrefsVoiceSettingsProvider.ENGINE_PIPER }
+            )
+    }
+
+    fun isEntryDownloadedOffline(entry: VoiceEntry): Boolean {
+        return when {
+            PiperVoiceCatalog.isPiperVoice(entry.id, entry.engine) ->
+                piperStates[entry.id] is PiperVoiceDownloadState.Ready ||
+                    piperModelManager.currentModelPaths(entry.id) != null
+            KokoroVoiceCatalog.isKokoroVoice(entry.id, entry.engine) ->
+                kokoroState is KokoroModelState.Ready
+            else -> false
+        }
+    }
+
+    val filteredVoices = remember(unifiedVoices, voiceFilter, kokoroState, piperStates, serverHealth) {
         when (voiceFilter) {
-            "Kokoro (Offline)" -> base.filter { it.engine == "kokoro" }
-            "Qwen3-TTS (Laptop)" -> base.filter { it.engine == "qwen_custom_voice" }
-            "Female" -> base.filter { it.gender.equals("female", ignoreCase = true) }
-            "Male" -> base.filter { it.gender.equals("male", ignoreCase = true) }
-            else -> base
+            "Ready Now" -> unifiedVoices.filter {
+                isEntryDownloadedOffline(it) ||
+                    (KokoroVoiceCatalog.isKokoroVoice(it.id, it.engine) && serverHealth?.voiceboxConnected == true)
+            }
+            "Downloaded" -> unifiedVoices.filter { isEntryDownloadedOffline(it) }
+            "US English" -> unifiedVoices.filter { it.languageTag.equals("en-US", ignoreCase = true) }
+            "UK English" -> unifiedVoices.filter { it.languageTag.equals("en-GB", ignoreCase = true) }
+            "AU English" -> unifiedVoices.filter { it.languageTag.equals("en-AU", ignoreCase = true) }
+            "Female" -> unifiedVoices.filter { it.gender.equals("female", ignoreCase = true) }
+            "Male" -> unifiedVoices.filter { it.gender.equals("male", ignoreCase = true) }
+            else -> unifiedVoices
         }
     }
 
@@ -903,13 +1050,13 @@ fun VoiceStudioSettingsSection(
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Dynamic TTS Voices (${registrySnapshot.synthesizableVoices.size})",
+                        text = "Neural Voices (${unifiedVoices.size})",
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         color = primaryPurple
                     )
                     Text(
-                        text = "Compatible models in D:\\VoiceboxModels (Kokoro-82M & Qwen3-TTS)",
+                        text = "Preview, download individual Piper voices, or select a voice for LoveBot",
                         fontSize = 11.sp,
                         color = subTextColor
                     )
@@ -924,22 +1071,55 @@ fun VoiceStudioSettingsSection(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                listOf("Kokoro (Offline)", "All", "Qwen3-TTS (Laptop)", "Female", "Male").forEach { filterName ->
+                listOf("All", "Ready Now", "Downloaded", "US English", "UK English", "AU English", "Female", "Male").forEach { filterName ->
                     val active = voiceFilter == filterName
                     FilterChip(
                         selected = active,
                         onClick = { voiceFilter = filterName },
-                        label = { Text(filterName, fontSize = 11.sp) }
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = selectedCardBg,
+                            selectedLabelColor = primaryPurple
+                        ),
+                        label = {
+                            Text(
+                                text = filterName,
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
                     )
                 }
             }
 
             Spacer(Modifier.height(12.dp))
 
+            if (filteredVoices.isEmpty()) {
+                Text(
+                    text = "No voices match this filter yet. Switch to 'All' to download or select a voice.",
+                    fontSize = 12.sp,
+                    color = subTextColor,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                modelVoices.forEach { entry ->
+                filteredVoices.forEach { entry ->
                     val isSelected = entry.id == selectedVoiceId
                     val isPreviewPlaying = previewingVoiceId == entry.id
+                    val isPreviewLoading = previewLoadingVoiceId == entry.id
+                    val isPiper = PiperVoiceCatalog.isPiperVoice(entry.id, entry.engine)
+                    val piperSpec = if (isPiper) PiperVoiceCatalog.findSpec(entry.id) else null
+                    val piperState = if (piperSpec != null) {
+                        piperStates[piperSpec.id] ?: PiperVoiceDownloadState.NotDownloaded
+                    } else {
+                        null
+                    }
+                    val isPiperReady = piperState is PiperVoiceDownloadState.Ready
+                    val isPiperBusy = piperState is PiperVoiceDownloadState.Downloading ||
+                        piperState is PiperVoiceDownloadState.Preparing
+                    val isPiperError = piperState is PiperVoiceDownloadState.Error
+                    val isKokoroReady = !isPiper &&
+                        (kokoroState is KokoroModelState.Ready || serverHealth?.voiceboxConnected == true)
 
                     Card(
                         modifier = Modifier
@@ -947,227 +1127,379 @@ fun VoiceStudioSettingsSection(
                             .clickable { selectVoiceEntry(entry) },
                         shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 1.dp,
+                            width = if (isSelected) 1.75.dp else 1.dp,
                             color = if (isSelected) primaryPurple else borderColor
                         ),
                         colors = CardDefaults.cardColors(
-                            containerColor = if (isSelected) {
-                                if (isDark) Color(0xFF382952) else Color(0xFFEDE3FD)
-                            } else {
-                                if (isDark) Color(0xFF211A2C) else Color(0xFFFAF8FF)
-                            }
+                            containerColor = if (isSelected) selectedCardBg else subCardBg
                         )
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(13.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = entry.name,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isSelected) primaryPurple else textColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    if (entry.engine == "qwen_custom_voice" && serverHealth?.voiceboxConnected != true) {
-                                        Spacer(Modifier.width(6.dp))
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = if (isDark) Color(0xFF473558) else Color(0xFFE7DAF8)
-                                        ) {
-                                            Text(
-                                                text = "Laptop Server Only",
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = primaryPurple
-                                            )
-                                        }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = entry.name,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSelected) primaryPurple else textColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+
+                                val (statusText, statusBg, statusFg) = when {
+                                    isSelected && (!isPiper || isPiperReady) ->
+                                        Triple("Selected", primaryPurple, Color.White)
+                                    isPiper && piperState is PiperVoiceDownloadState.Downloading -> {
+                                        val pct = (piperState.progressFraction * 100).toInt()
+                                        Triple("Downloading $pct%", primaryPurple.copy(alpha = 0.16f), primaryPurple)
                                     }
-                                    if (isSelected) {
-                                        Spacer(Modifier.width(6.dp))
+                                    isPiper && piperState is PiperVoiceDownloadState.Preparing ->
+                                        Triple("Preparing...", primaryPurple.copy(alpha = 0.16f), primaryPurple)
+                                    isPiper && isPiperError ->
+                                        Triple("Error", errorBg, errorFg)
+                                    isPiper && isPiperReady ->
+                                        Triple("Ready Offline", accentGreen.copy(alpha = 0.14f), accentGreen)
+                                    isPiper && piperSpec != null ->
+                                        Triple("Download ~${piperSpec.estimatedSizeMb} MB", primaryPurple.copy(alpha = 0.12f), primaryPurple)
+                                    isKokoroReady ->
+                                        Triple("Ready", accentGreen.copy(alpha = 0.14f), accentGreen)
+                                    else ->
+                                        Triple("Pack Needed", mutedAmberBg, mutedAmberText)
+                                }
+
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = statusBg
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (isSelected && (!isPiper || isPiperReady)) {
+                                            Icon(
+                                                imageVector = Icons.Filled.CheckCircle,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                        }
+                                        Text(
+                                            text = statusText,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = statusFg
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(6.dp))
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = primaryPurple.copy(alpha = 0.12f)
+                                ) {
+                                    Text(
+                                        text = entry.language,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = primaryPurple
+                                    )
+                                }
+                                val engineInfo = if (isPiper && isPiperReady && piperSpec != null) {
+                                    val sizeMb = piperModelManager.installedSizeMegabytes(piperSpec.id)
+                                    "${entry.genderDisplay} · ${entry.engineDisplayName} (${"%.0f".format(sizeMb)} MB)"
+                                } else {
+                                    "${entry.genderDisplay} · ${entry.engineDisplayName}"
+                                }
+                                Text(
+                                    text = engineInfo,
+                                    fontSize = 11.sp,
+                                    color = subTextColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isPiper && isPiperReady && piperSpec != null) {
+                                    IconButton(
+                                        onClick = {
+                                            if (isSelected) {
+                                                dynamicTtsClient.stop()
+                                            }
+                                            piperModelManager.deleteVoice(piperSpec.id)
+                                            Toast.makeText(
+                                                context,
+                                                "Removed ${entry.name} model files",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
                                         Icon(
-                                            imageVector = Icons.Filled.CheckCircle,
-                                            contentDescription = "Selected voice",
-                                            tint = primaryPurple,
+                                            imageVector = Icons.Filled.DeleteOutline,
+                                            contentDescription = "Remove ${entry.name} model",
+                                            tint = subTextColor,
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
                                 }
-                                Spacer(Modifier.height(2.dp))
+                            }
+
+                            if (entry.description.isNotBlank()) {
+                                Spacer(Modifier.height(5.dp))
                                 Text(
-                                    text = "${entry.genderDisplay} · ${entry.language} · ${entry.engineDisplayName} (${entry.format})",
+                                    text = entry.description,
                                     fontSize = 11.sp,
-                                    color = subTextColor,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    color = subTextColor.copy(alpha = 0.9f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    lineHeight = 15.sp
                                 )
+                            }
+
+                            // Per-voice download progress or error bar for Piper voices
+                            if (isPiper && piperState is PiperVoiceDownloadState.Downloading) {
+                                Spacer(Modifier.height(8.dp))
+                                val dlMb = piperState.downloadedBytes / (1024f * 1024f)
+                                val totMb = if (piperState.totalBytes > 0L) {
+                                    piperState.totalBytes / (1024f * 1024f)
+                                } else {
+                                    (piperSpec?.estimatedSizeMb ?: 64).toFloat()
+                                }
                                 Text(
-                                    text = entry.fileLocation,
-                                    fontSize = 10.sp,
-                                    color = subTextColor.copy(alpha = 0.7f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    text = "Downloading ${entry.name}: ${"%.1f".format(dlMb)} / ${"%.0f".format(totMb)} MB",
+                                    fontSize = 11.sp,
+                                    color = primaryPurple,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                if (piperState.totalBytes > 0L) {
+                                    LinearProgressIndicator(
+                                        progress = { piperState.progressFraction },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = primaryPurple
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = primaryPurple
+                                    )
+                                }
+                            } else if (isPiper && piperState is PiperVoiceDownloadState.Preparing) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = piperState.message,
+                                    fontSize = 11.sp,
+                                    color = primaryPurple,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = primaryPurple
+                                )
+                            } else if (isPiper && piperState is PiperVoiceDownloadState.Error) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = piperState.message,
+                                    fontSize = 11.sp,
+                                    color = errorFg
                                 )
                             }
 
-                            Spacer(Modifier.width(8.dp))
-
-                            FilledTonalIconButton(
-                                onClick = { togglePreviewSample(entry) },
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (isPreviewPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                                    contentDescription = "Preview ${entry.name}",
-                                    tint = primaryPurple,
-                                    modifier = Modifier.size(20.dp)
+                            // Speaker selector for multi-speaker Piper voices (e.g. LibriVox AU)
+                            if (piperSpec != null && piperSpec.allowSpeakerSelection && (isPiperReady || isSelected)) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = "Narrator Speaker",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = primaryPurple
                                 )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Spacer(Modifier.height(16.dp))
-
-    // ------------------------------------------
-    // 4. SCANNED VOICEBOX SAMPLES (D:\VoiceboxModels\voice_box)
-    // ------------------------------------------
-    val sampleEntries = remember(registrySnapshot) {
-        registrySnapshot.audioSamplesOnly
-    }
-    if (sampleEntries.isNotEmpty()) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = cardBg),
-            border = BorderStroke(1.dp, borderColor)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showSampleFiles = !showSampleFiles },
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.FolderOpen,
-                        contentDescription = null,
-                        tint = primaryPurple,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Voice Samples in voice_box (${sampleEntries.size})",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = primaryPurple
-                        )
-                        Text(
-                            text = "WAV audio samples from D:\\VoiceboxModels\\voice_box — click Play to preview",
-                            fontSize = 11.sp,
-                            color = subTextColor
-                        )
-                    }
-                    Text(
-                        text = if (showSampleFiles) "Hide" else "Show",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = primaryPurple
-                    )
-                }
-
-                if (showSampleFiles) {
-                    Spacer(Modifier.height(12.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        sampleEntries.forEach { sample ->
-                            val isPreviewPlaying = previewingVoiceId == sample.id
-                            val isPaired = !sample.pairedModelVoiceId.isNullOrBlank()
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { selectVoiceEntry(sample) },
-                                shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(1.dp, borderColor),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (isDark) Color(0xFF211A2C) else Color(0xFFFAF8FF)
-                                )
-                            ) {
+                                Spacer(Modifier.height(4.dp))
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = sample.name,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = textColor,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Surface(
-                                                shape = RoundedCornerShape(8.dp),
-                                                color = if (isPaired) {
-                                                    Color(0xFF20A45A).copy(alpha = 0.16f)
-                                                } else {
-                                                    primaryPurple.copy(alpha = 0.12f)
+                                    piperSpec.speakers.forEach { spk ->
+                                        val spkSelected = (isSelected && selectedSpeakerId == spk.id) ||
+                                            (!isSelected && spk.id == piperSpec.defaultSpeakerId)
+                                        FilterChip(
+                                            selected = spkSelected,
+                                            onClick = {
+                                                selectedSpeakerId = spk.id
+                                                if (isSelected) {
+                                                    settingsProvider.saveSelectedSpeakerId(piperSpec.id, spk.id)
+                                                } else if (isPiperReady) {
+                                                    val path = piperModelManager.currentModelPaths(piperSpec.id)
+                                                        ?.modelFile?.absolutePath.orEmpty()
+                                                    activateVoiceEntry(entry, path, spk.id)
                                                 }
-                                            ) {
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = primaryPurple,
+                                                selectedLabelColor = Color.White
+                                            ),
+                                            label = {
                                                 Text(
-                                                    text = if (isPaired) "Model Paired" else "Sample Only",
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = if (isPaired) Color(0xFF20A45A) else primaryPurple
+                                                    text = "${spk.id + 1}. ${spk.label}",
+                                                    fontSize = 10.sp
                                                 )
                                             }
-                                        }
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            text = "${sample.genderDisplay} · ${sample.language} · ${sample.format} · ${sample.durationSeconds}s",
-                                            fontSize = 11.sp,
-                                            color = subTextColor
-                                        )
-                                        Text(
-                                            text = sample.fileLocation,
-                                            fontSize = 10.sp,
-                                            color = subTextColor.copy(alpha = 0.7f),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                }
+                            }
 
-                                    Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.height(10.dp))
 
-                                    OutlinedIconButton(
-                                        onClick = { togglePreviewSample(sample) },
-                                        modifier = Modifier.size(38.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { togglePreviewSample(entry) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp),
+                                    shape = RoundedCornerShape(11.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isPreviewPlaying) primaryPurple else borderColor
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                ) {
+                                    when {
+                                        isPreviewLoading -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                color = primaryPurple,
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = "Loading...",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = primaryPurple
+                                            )
+                                        }
+                                        isPreviewPlaying -> {
+                                            Icon(
+                                                imageVector = Icons.Filled.Stop,
+                                                contentDescription = "Stop ${entry.name}",
+                                                tint = primaryPurple,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                text = "Stop Preview",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = primaryPurple
+                                            )
+                                        }
+                                        else -> {
+                                            Icon(
+                                                imageVector = Icons.Filled.PlayArrow,
+                                                contentDescription = "Preview ${entry.name}",
+                                                tint = primaryPurple,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                text = "Play Preview",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = primaryPurple
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (isPiper && isPiperBusy && piperSpec != null) {
+                                    OutlinedButton(
+                                        onClick = { piperModelManager.cancelDownload(piperSpec.id) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(38.dp),
+                                        shape = RoundedCornerShape(11.dp),
+                                        border = BorderStroke(1.dp, primaryPurple),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = if (isPreviewPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                                            contentDescription = "Preview ${sample.name}",
-                                            tint = primaryPurple,
-                                            modifier = Modifier.size(18.dp)
+                                        Text(
+                                            text = "Cancel",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = primaryPurple
+                                        )
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = { selectVoiceEntry(entry) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(38.dp),
+                                        shape = RoundedCornerShape(11.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (isSelected && (!isPiper || isPiperReady)) {
+                                                primaryPurple
+                                            } else {
+                                                primaryPurple.copy(alpha = 0.14f)
+                                            }
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                    ) {
+                                        if (isSelected && (!isPiper || isPiperReady)) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Check,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                        } else if (isPiper && !isPiperReady) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Download,
+                                                contentDescription = null,
+                                                tint = primaryPurple,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                        }
+                                        val actionLabel = when {
+                                            isSelected && (!isPiper || isPiperReady) -> "Selected"
+                                            isPiper && isPiperError -> "Retry Download"
+                                            isPiper && !isPiperReady -> "Select & Download"
+                                            else -> "Select Voice"
+                                        }
+                                        Text(
+                                            text = actionLabel,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isSelected && (!isPiper || isPiperReady)) {
+                                                Color.White
+                                            } else {
+                                                primaryPurple
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
@@ -1177,12 +1509,12 @@ fun VoiceStudioSettingsSection(
                 }
             }
         }
-
-        Spacer(Modifier.height(16.dp))
     }
 
+    Spacer(Modifier.height(14.dp))
+
     // ------------------------------------------
-    // 5. VOICE SPEAKING LANGUAGE
+    // 4. VOICE SPEAKING LANGUAGE
     // ------------------------------------------
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1203,12 +1535,19 @@ fun VoiceStudioSettingsSection(
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Voice Speaking Language",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = primaryPurple
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Speaking Language",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = primaryPurple
+                    )
+                    Text(
+                        text = "LoveBot replies and speaks in $language",
+                        fontSize = 11.sp,
+                        color = subTextColor
+                    )
+                }
             }
 
             Spacer(Modifier.height(12.dp))
@@ -1227,6 +1566,7 @@ fun VoiceStudioSettingsSection(
                             preferences.edit()
                                 .putString(SharedPrefsVoiceSettingsProvider.KEY_VOICE_LANGUAGE, langName)
                                 .apply()
+                            syncCloudPreferences()
                         },
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(
@@ -1234,11 +1574,7 @@ fun VoiceStudioSettingsSection(
                             color = if (isSelected) primaryPurple else borderColor
                         ),
                         colors = CardDefaults.cardColors(
-                            containerColor = if (isSelected) {
-                                if (isDark) Color(0xFF382952) else Color(0xFFEDE3FD)
-                            } else {
-                                if (isDark) Color(0xFF231B2D) else Color.White
-                            }
+                            containerColor = if (isSelected) selectedCardBg else if (isDark) Color(0xFF231B2D) else Color.White
                         )
                     ) {
                         Row(
@@ -1260,10 +1596,10 @@ fun VoiceStudioSettingsSection(
         }
     }
 
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(14.dp))
 
     // ------------------------------------------
-    // 6. PITCH & SPEAKING SPEED CONTROLS
+    // 5. PITCH, SPEED & VOICE STYLE
     // ------------------------------------------
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1288,7 +1624,7 @@ fun VoiceStudioSettingsSection(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "Pitch & Speed Adjustments",
+                    text = "Pitch & Speed Tuning",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = primaryPurple
@@ -1296,14 +1632,7 @@ fun VoiceStudioSettingsSection(
                 Spacer(Modifier.weight(1f))
 
                 IconButton(
-                    onClick = {
-                        pitch = 1.0f
-                        speed = 1.0f
-                        preferences.edit()
-                            .putFloat(SharedPrefsVoiceSettingsProvider.KEY_VOICE_PITCH, 1.0f)
-                            .putFloat(SharedPrefsVoiceSettingsProvider.KEY_VOICE_SPEED, 1.0f)
-                            .apply()
-                    },
+                    onClick = { resetVoiceToNatural(syncCloud = true) },
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
@@ -1344,12 +1673,21 @@ fun VoiceStudioSettingsSection(
 
             Spacer(Modifier.height(14.dp))
 
-            Text(
-                text = "Voice Changer Effect",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = textColor
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Filled.GraphicEq,
+                    contentDescription = null,
+                    tint = primaryPurple,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Voice Style",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = textColor
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier
@@ -1372,6 +1710,10 @@ fun VoiceStudioSettingsSection(
                             settingsProvider.saveVoiceEffect(effectKey)
                             syncCloudPreferences()
                         },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = selectedCardBg,
+                            selectedLabelColor = primaryPurple
+                        ),
                         label = { Text(effectLabel, fontSize = 11.sp) }
                     )
                 }
@@ -1379,10 +1721,10 @@ fun VoiceStudioSettingsSection(
         }
     }
 
-    Spacer(Modifier.height(20.dp))
+    Spacer(Modifier.height(18.dp))
 
     // ------------------------------------------
-    // 7. TEST & SAVE ACTIONS
+    // 6. TEST & SAVE ACTIONS
     // ------------------------------------------
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1397,14 +1739,22 @@ fun VoiceStudioSettingsSection(
             border = BorderStroke(1.5.dp, primaryPurple)
         ) {
             Icon(
-                imageVector = if (isSynthesizingTest) Icons.Filled.Stop else Icons.Filled.RecordVoiceOver,
+                imageVector = if (isSynthesizingTest || isPlayingTest) {
+                    Icons.Filled.Stop
+                } else {
+                    Icons.Filled.RecordVoiceOver
+                },
                 contentDescription = null,
                 tint = primaryPurple,
                 modifier = Modifier.size(18.dp)
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = if (isSynthesizingTest) "Stop" else "Test Voice",
+                text = when {
+                    isSynthesizingTest -> "Loading..."
+                    isPlayingTest -> "Stop"
+                    else -> "Test Voice"
+                },
                 color = primaryPurple,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold
@@ -1413,7 +1763,18 @@ fun VoiceStudioSettingsSection(
 
         Button(
             onClick = {
-                selectedVoiceEntry?.let { settingsProvider.saveSelectedVoice(it) }
+                selectedVoiceEntry?.let { entry ->
+                    val path = if (PiperVoiceCatalog.isPiperVoice(entry.id, entry.engine)) {
+                        piperModelManager.currentModelPaths(entry.id)?.modelFile?.absolutePath.orEmpty()
+                    } else {
+                        kokoroModelManager.currentModelPaths()?.modelFile?.absolutePath.orEmpty()
+                    }
+                    settingsProvider.saveSelectedVoice(
+                        entry = entry,
+                        modelPath = path,
+                        speakerId = selectedSpeakerId
+                    )
+                }
                 settingsProvider.saveVoiceEffect(voiceEffect)
                 settingsProvider.saveTtsServerUrl(ttsServerUrl)
                 settingsProvider.saveEsp32SyncSettings(esp32SyncEnabled, esp32Host)
@@ -1423,7 +1784,7 @@ fun VoiceStudioSettingsSection(
                     .putString(SharedPrefsVoiceSettingsProvider.KEY_VOICE_LANGUAGE, language)
                     .apply()
                 syncCloudPreferences()
-                Toast.makeText(context, "Voice Studio settings saved! 🎙️", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Voice settings saved!", Toast.LENGTH_SHORT).show()
             },
             modifier = Modifier
                 .weight(1f)

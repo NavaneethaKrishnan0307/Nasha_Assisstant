@@ -1,5 +1,6 @@
 package com.lovebot.connect.assistant.voice
 
+import com.k2fsa.sherpa.onnx.GenerationConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
@@ -9,19 +10,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Abstraction for an on-device neural TTS engine so DynamicVoiceTtsClient remains testable on JVM.
  */
 interface LocalNeuralTtsEngine {
     fun isReady(): Boolean
+    suspend fun warmUp(): Result<Unit> = Result.success(Unit)
     suspend fun synthesize(text: String, settings: VoiceSettings): Result<DecodedWavAudio>
     fun release()
 }
 
 /**
  * Runs Kokoro-82M locally on Android using sherpa-onnx (zero server, zero daily quota, offline).
- * Thread-safe via Mutex because espeak-ng phonemization is not thread-safe.
+ *
+ * Key optimizations & fixes:
+ * 1. Shared singleton via [getInstance] so Voice Settings and Voice Assistant reuse one warm
+ *    ONNX session without repeated ~114 MB model reloads across screens.
+ * 2. Initializes `OfflineTts` once per model directory and passes the per-utterance phonemizer
+ *    language via `GenerationConfig.extra["lang"]` (mapping `"en-gb"` -> `"en"`, `"fr-fr"` -> `"fr"`,
+ *    `"zh"` -> `"cmn"` to match `espeak-ng-data/lang/` voice identifiers). This eliminates both the
+ *    British UK empty-audio failure and costly model reloads when switching US/UK/other voices.
  */
 class SherpaOnnxKokoroEngine(
     private val modelManager: KokoroModelManager
@@ -37,11 +47,34 @@ class SherpaOnnxKokoroEngine(
 
     override fun isReady(): Boolean = modelManager.currentModelPaths() != null
 
+    override suspend fun warmUp(): Result<Unit> = withContext(Dispatchers.IO) {
+        val paths = modelManager.currentModelPaths()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Offline Kokoro-82M pack is not downloaded yet.")
+            )
+        mutex.withLock {
+            try {
+                ensureInitializedLocked(paths)
+                Result.success(Unit)
+            } catch (e: UnsatisfiedLinkError) {
+                Result.failure(
+                    IllegalStateException(
+                        "On-device Kokoro native runtime is unavailable on this ABI (${e.message ?: "UnsatisfiedLinkError"})."
+                    )
+                )
+            } catch (e: Exception) {
+                Result.failure(
+                    IllegalStateException("On-device Kokoro warmup failed: ${e.message ?: "unknown error"}")
+                )
+            }
+        }
+    }
+
     override suspend fun synthesize(
         text: String,
         settings: VoiceSettings
     ): Result<DecodedWavAudio> = withContext(Dispatchers.IO) {
-        val cleanText = text.trim()
+        val cleanText = sanitizeForKokoro(text)
         if (cleanText.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Text is empty."))
         }
@@ -55,14 +88,28 @@ class SherpaOnnxKokoroEngine(
 
         mutex.withLock {
             try {
+                val kokoroLang = KokoroVoiceCatalog.resolveKokoroLangCode(
+                    voiceIdOrPreset = settings.selectedVoiceId,
+                    fallbackLanguageTag = settings.languageTag
+                )
+                val espeakVoice = KokoroVoiceCatalog.resolveEspeakVoiceId(kokoroLang)
+                val speakerId = KokoroVoiceCatalog.resolveSpeakerForLanguage(
+                    voiceIdOrPreset = settings.selectedVoiceId,
+                    isMalePersona = settings.isMalePersona,
+                    languageTag = settings.languageTag
+                )
+
                 val tts = ensureInitializedLocked(paths)
-                val speakerId = KokoroVoiceCatalog.resolveSpeakerId(settings.selectedVoiceId)
                 val speed = settings.speed.coerceIn(0.5f, 2.0f)
 
-                val generated = tts.generate(
-                    text = cleanText,
+                val genConfig = GenerationConfig(
                     sid = speakerId,
-                    speed = speed
+                    speed = speed,
+                    extra = mapOf("lang" to espeakVoice)
+                )
+                val generated = tts.generateWithConfig(
+                    text = cleanText,
+                    config = genConfig
                 )
 
                 val decoded = KokoroVoiceCatalog.floatSamplesToDecodedWav(
@@ -72,7 +119,9 @@ class SherpaOnnxKokoroEngine(
                 )
                 if (decoded.pcmBytes.isEmpty()) {
                     return@withContext Result.failure(
-                        IllegalStateException("On-device Kokoro returned empty audio.")
+                        IllegalStateException(
+                            "On-device Kokoro returned empty audio for speaker $speakerId ($espeakVoice)."
+                        )
                     )
                 }
                 Result.success(decoded)
@@ -91,9 +140,9 @@ class SherpaOnnxKokoroEngine(
     }
 
     private fun ensureInitializedLocked(paths: KokoroModelPaths): OfflineTts {
-        val currentPath = paths.rootDir.absolutePath
+        val desiredRoot = paths.rootDir.absolutePath
         val existing = offlineTts
-        if (existing != null && loadedRootPath == currentPath) {
+        if (existing != null && loadedRootPath == desiredRoot) {
             return existing
         }
 
@@ -102,17 +151,20 @@ class SherpaOnnxKokoroEngine(
         } catch (_: Exception) {
         }
         offlineTts = null
+        loadedRootPath = ""
 
         val cpuThreads = Runtime.getRuntime().availableProcessors()
             .coerceIn(2, 4)
+
+        val initLexicon = resolveInitLexicon(paths)
 
         val kokoroConfig = OfflineTtsKokoroModelConfig(
             model = paths.modelFile.absolutePath,
             voices = paths.voicesFile.absolutePath,
             tokens = paths.tokensFile.absolutePath,
             dataDir = paths.dataDir.absolutePath,
-            lexicon = paths.lexiconArg,
-            lang = "",
+            lexicon = initLexicon,
+            lang = "en-us",
             lengthScale = 1.0f
         )
 
@@ -128,8 +180,29 @@ class SherpaOnnxKokoroEngine(
 
         val created = OfflineTts(assetManager = null, config = ttsConfig)
         offlineTts = created
-        loadedRootPath = currentPath
+        loadedRootPath = desiredRoot
         return created
+    }
+
+    private fun resolveInitLexicon(paths: KokoroModelPaths): String {
+        val zhLexicon = File(paths.rootDir, "lexicon-zh.txt")
+        return if (zhLexicon.isFile && zhLexicon.length() > 0L) {
+            zhLexicon.absolutePath
+        } else {
+            ""
+        }
+    }
+
+    private fun sanitizeForKokoro(raw: String): String {
+        return raw
+            .replace("—", ", ")
+            .replace("–", ", ")
+            .replace("…", "...")
+            .replace("“", "")
+            .replace("”", "")
+            .replace("\"", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     override fun release() {
@@ -139,5 +212,16 @@ class SherpaOnnxKokoroEngine(
         }
         offlineTts = null
         loadedRootPath = ""
+    }
+
+    companion object {
+        @Volatile
+        private var instance: SherpaOnnxKokoroEngine? = null
+
+        fun getInstance(modelManager: KokoroModelManager): SherpaOnnxKokoroEngine {
+            return instance ?: synchronized(this) {
+                instance ?: SherpaOnnxKokoroEngine(modelManager).also { instance = it }
+            }
+        }
     }
 }

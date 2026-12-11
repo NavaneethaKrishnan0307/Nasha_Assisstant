@@ -4,7 +4,6 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.os.Handler
 import android.os.Looper
@@ -16,12 +15,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
@@ -29,19 +27,156 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
 
 /**
- * Dynamic neural TTS client backed by on-device Kokoro-82M (sherpa-onnx) or a remote TTS gateway.
- * Generates live WAV/PCM speech in the selected custom voice, pipelines multi-sentence replies so
- * playback begins rapidly in sync with the LoveBot avatar, and plays via MediaPlayer (USAGE_MEDIA)
- * so saved/AIbot speech matches Preview quality without metallic AudioTrack resampling artifacts.
- *
- * Strictly never falls back silently to Android's default TextToSpeech when a custom voice fails.
+ * Abstraction for continuous PCM streaming playback so DynamicVoiceTtsClient can be tested
+ * deterministically on JVM without Android AudioTrack.
+ */
+interface StreamingAudioSink {
+    fun open(sampleRateHz: Int, channels: Int, pitch: Float, speed: Float)
+    fun write(pcmBytes: ByteArray, offset: Int, length: Int, isCancelled: () -> Boolean): Int
+    fun drainAndClose(
+        totalWrittenFrames: Long,
+        sampleRateHz: Int,
+        speed: Float,
+        isCancelled: () -> Boolean
+    )
+    fun stopAndRelease()
+}
+
+private class AndroidAudioTrackStreamingSink : StreamingAudioSink {
+    @Volatile
+    private var track: AudioTrack? = null
+
+    override fun open(sampleRateHz: Int, channels: Int, pitch: Float, speed: Float) {
+        stopAndRelease()
+        val channelConfig = if (channels <= 1) {
+            AudioFormat.CHANNEL_OUT_MONO
+        } else {
+            AudioFormat.CHANNEL_OUT_STEREO
+        }
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
+        val minBuf = AudioTrack.getMinBufferSize(sampleRateHz, channelConfig, encoding)
+            .coerceAtLeast(4096)
+        val bufferSize = (minBuf * 4).coerceAtLeast(16384)
+
+        val created = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(encoding)
+                    .setSampleRate(sampleRateHz)
+                    .setChannelMask(channelConfig)
+                    .build()
+            )
+            .setBufferSizeInBytes(bufferSize)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        // Never invoke PlaybackParams unless user actually shifted pitch/speed away from 1.0x,
+        // eliminating metallic WSOLA resampling artifacts on neural voices.
+        if (abs(pitch - 1.0f) > 0.02f || abs(speed - 1.0f) > 0.02f) {
+            try {
+                created.playbackParams = PlaybackParams().apply {
+                    setPitch(pitch.coerceIn(0.5f, 2.0f))
+                    setSpeed(speed.coerceIn(0.5f, 2.0f))
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        created.play()
+        track = created
+    }
+
+    override fun write(
+        pcmBytes: ByteArray,
+        offset: Int,
+        length: Int,
+        isCancelled: () -> Boolean
+    ): Int {
+        val t = track ?: return -1
+        var writtenTotal = 0
+        var pos = offset
+        val end = offset + length
+        while (pos < end && !isCancelled()) {
+            val slice = minOf(4096, end - pos)
+            val written = t.write(pcmBytes, pos, slice, AudioTrack.WRITE_BLOCKING)
+            if (written <= 0) break
+            writtenTotal += written
+            pos += written
+        }
+        return writtenTotal
+    }
+
+    override fun drainAndClose(
+        totalWrittenFrames: Long,
+        sampleRateHz: Int,
+        speed: Float,
+        isCancelled: () -> Boolean
+    ) {
+        val t = track ?: return
+        try {
+            if (!isCancelled() && totalWrittenFrames > 0L && sampleRateHz > 0) {
+                val effectiveSpeed = speed.coerceIn(0.5f, 2.0f)
+                val maxWaitMs = ((totalWrittenFrames * 1000L) / sampleRateHz / effectiveSpeed)
+                    .toLong()
+                    .coerceIn(200L, 6000L)
+                val deadline = System.currentTimeMillis() + maxWaitMs
+                while (!isCancelled() && System.currentTimeMillis() < deadline) {
+                    val head = try {
+                        t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    } catch (_: Exception) {
+                        totalWrittenFrames
+                    }
+                    if (head >= totalWrittenFrames) break
+                    try {
+                        Thread.sleep(25L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        } finally {
+            stopAndRelease()
+        }
+    }
+
+    override fun stopAndRelease() {
+        val t = track
+        track = null
+        if (t != null) {
+            try {
+                t.pause()
+                t.flush()
+            } catch (_: Exception) {
+            }
+            try {
+                t.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
+
+/**
+ * Dynamic neural + multilingual TTS client:
+ * - Supports real-time streaming synthesis (`startStreamingSession`): plays chunk 0 immediately
+ *   over a single continuous `AudioTrack` (MODE_STREAM) while synthesizing upcoming chunks concurrently.
+ * - Routes the 9 Kokoro languages (en-US, en-GB, es, fr, hi, it, ja, pt-BR, zh) through on-device
+ *   Kokoro-82M (or configured TTS server) with DC-offset removal + cosine edge ramps and zero WSOLA
+ *   artifacts at default speed/pitch.
+ * - Routes non-Kokoro languages (Tamil, Telugu, Korean, German, Polish, Russian, Arabic) explicitly
+ *   through Android System TTS using their exact Locale without ever silently falling back to English.
  */
 class DynamicVoiceTtsClient(
     private val httpClient: OkHttpClient = defaultTtsHttpClient(),
@@ -49,7 +184,11 @@ class DynamicVoiceTtsClient(
     private val profileId: String = "",
     private val deviceSecret: String = "",
     private val localEngine: LocalNeuralTtsEngine? = null,
-    context: Context? = null
+    context: Context? = null,
+    private val fallbackTtsClient: TtsClient? = null,
+    private val audioSinkFactory: () -> StreamingAudioSink = { AndroidAudioTrackStreamingSink() },
+    private val releaseLocalEngineOnShutdown: Boolean = false,
+    private val warmUpSettingsProvider: (() -> VoiceSettings)? = null
 ) : TtsClient {
 
     private data class WavSynthesisResult(
@@ -57,13 +196,21 @@ class DynamicVoiceTtsClient(
         val synthesizedLocally: Boolean
     )
 
-    private val playbackCacheDir: File? = context?.applicationContext?.let {
-        File(it.cacheDir, "tts_playback")
+    private class SynthesisFailureException(message: String) : IllegalStateException(message)
+
+    private val appContext: Context? = context?.applicationContext
+    private val ownedFallbackTts: TtsClient? by lazy {
+        fallbackTtsClient ?: appContext?.let { AndroidTextToSpeechManager(it) }
     }
 
-    private val mainHandler: Handler by lazy(LazyThreadSafetyMode.NONE) {
-        Handler(Looper.getMainLooper())
+    private val mainHandler: Handler? by lazy {
+        try {
+            Looper.getMainLooper()?.let { Handler(it) }
+        } catch (_: Throwable) {
+            null
+        }
     }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requestCounter = AtomicLong(0L)
 
@@ -71,19 +218,31 @@ class DynamicVoiceTtsClient(
     private var activeCall: Call? = null
 
     @Volatile
-    private var activeTrack: AudioTrack? = null
-
-    @Volatile
-    private var activeMediaPlayer: MediaPlayer? = null
+    private var activeSink: StreamingAudioSink? = null
 
     @Volatile
     private var activeJob: Job? = null
 
     @Volatile
+    private var activeFallbackSession: StreamingTtsSession? = null
+
+    @Volatile
     private var lastEsp32Host: String = ""
 
     override fun initialize(onReady: (Boolean) -> Unit) {
-        mainHandler.post { onReady(true) }
+        if (localEngine != null) {
+            scope.launch {
+                val activeSettings = warmUpSettingsProvider?.invoke()
+                if (localEngine is CompositeLocalNeuralTtsEngine && activeSettings != null) {
+                    if (localEngine.isReadyFor(activeSettings)) {
+                        localEngine.warmUpFor(activeSettings)
+                    }
+                } else if (localEngine.isReady()) {
+                    localEngine.warmUp()
+                }
+            }
+        }
+        postToMain { onReady(true) }
     }
 
     override fun speak(
@@ -95,109 +254,334 @@ class DynamicVoiceTtsClient(
     ) {
         val cleaned = cleanBotSpeechText(text)
         if (cleaned.isEmpty()) {
-            mainHandler.post { onDone() }
+            postToMain { onDone() }
             return
         }
+
+        val session = startStreamingSession(settings, onStart, onDone, onError)
+        SpeechChunker.chunkAll(cleaned).forEach { chunk ->
+            session.enqueueChunk(chunk)
+        }
+        session.finishInput()
+    }
+
+    override fun startStreamingSession(
+        settings: VoiceSettings,
+        onStart: () -> Unit,
+        onDone: () -> Unit,
+        onError: (String) -> Unit
+    ): StreamingTtsSession {
+        stop()
 
         if (settings.selectedVoiceId.isBlank()) {
-            mainHandler.post {
-                onError("No custom voice selected. Choose a voice in LoveBot Voice Settings.")
+            val cancelled = AtomicBoolean(false)
+            return object : StreamingTtsSession {
+                override fun enqueueChunk(chunkText: String) = Unit
+                override fun finishInput() {
+                    if (!cancelled.get()) {
+                        postToMain {
+                            onError("No custom voice selected. Choose a voice in LoveBot Voice Settings.")
+                        }
+                    }
+                }
+                override fun cancel() {
+                    cancelled.set(true)
+                }
             }
-            return
         }
 
-        stop()
+        val isPiperVoice = PiperVoiceCatalog.isPiperVoice(
+            voiceId = settings.selectedVoiceId,
+            engine = settings.selectedVoiceEngine
+        )
+        val isKokoroVoice = !isPiperVoice && KokoroVoiceCatalog.isKokoroVoice(
+            voiceId = settings.selectedVoiceId,
+            engine = settings.selectedVoiceEngine
+        )
+        val supportsEngineLang = if (isPiperVoice) {
+            PiperVoiceCatalog.supportsLanguageTag(settings.languageTag)
+        } else {
+            KokoroVoiceCatalog.supportsLanguageTag(settings.languageTag)
+        }
+        val baseUrl = VoiceRegistryRepository.normalizeBaseUrl(settings.ttsServerUrl)
+        val isDefaultUnconfiguredCloud = baseUrl.isEmpty() ||
+            baseUrl == SharedPrefsVoiceSettingsProvider.DEFAULT_TTS_SERVER_URL
+
+        // Languages unsupported by the active local neural model route cleanly through
+        // Android System TTS with their exact Locale rather than falling back to English.
+        if (!supportsEngineLang && (isPiperVoice || isKokoroVoice || isDefaultUnconfiguredCloud)) {
+            val fallback = ownedFallbackTts
+            if (fallback != null) {
+                val delegated = fallback.startStreamingSession(settings, onStart, onDone, onError)
+                activeFallbackSession = delegated
+                return object : StreamingTtsSession {
+                    override fun enqueueChunk(chunkText: String) {
+                        delegated.enqueueChunk(chunkText)
+                    }
+
+                    override fun finishInput() {
+                        delegated.finishInput()
+                    }
+
+                    override fun cancel() {
+                        if (activeFallbackSession === delegated) {
+                            activeFallbackSession = null
+                        }
+                        delegated.cancel()
+                    }
+                }
+            } else {
+                val cancelled = AtomicBoolean(false)
+                return object : StreamingTtsSession {
+                    override fun enqueueChunk(chunkText: String) = Unit
+                    override fun finishInput() {
+                        if (!cancelled.get()) {
+                            val engineLabel = if (isPiperVoice) "this Piper voice" else "on-device Kokoro"
+                            postToMain {
+                                onError(
+                                    "$engineLabel speaks English; ${settings.languageName} requires Android system TTS, which is unavailable."
+                                )
+                            }
+                        }
+                    }
+                    override fun cancel() {
+                        cancelled.set(true)
+                    }
+                }
+            }
+        }
 
         val generationToken = requestCounter.incrementAndGet()
         lastEsp32Host = if (settings.esp32AudioSyncEnabled) settings.esp32Host else ""
 
-        val usePipelinedLocal = KokoroVoiceCatalog.isKokoroVoice(
-            voiceId = settings.selectedVoiceId,
-            engine = settings.selectedVoiceEngine
-        ) && localEngine?.isReady() == true
-        val sentences = if (usePipelinedLocal) {
-            splitIntoSpeechSentences(cleaned)
+        val sessionStartMs = System.currentTimeMillis()
+        val firstChunkEnqueuedMs = AtomicLong(-1L)
+        val firstSynthDoneMs = AtomicLong(-1L)
+
+        val textChannel = Channel<String>(Channel.UNLIMITED)
+        val audioChannel = Channel<WavSynthesisResult>(capacity = 10)
+        val esp32Channel = if (settings.esp32AudioSyncEnabled && settings.esp32Host.isNotBlank()) {
+            Channel<DecodedWavAudio>(Channel.UNLIMITED)
         } else {
-            listOf(cleaned)
+            null
         }
+        val sessionCancelled = AtomicBoolean(false)
+
+        fun isSessionStillActive(): Boolean =
+            !sessionCancelled.get() && generationToken == requestCounter.get()
 
         activeJob = scope.launch {
-            try {
-                var currentDeferred = async { synthesizeWithSource(sentences[0], settings) }
-                var startedNotified = false
-
-                for (idx in sentences.indices) {
-                    val synthResult = currentDeferred.await()
-                    if (generationToken != requestCounter.get() || !isActive) return@launch
-
-                    val resultPayload = synthResult.getOrElse { err ->
-                        mainHandler.post {
-                            if (generationToken == requestCounter.get()) {
-                                onError(err.message ?: "Dynamic voice synthesis failed.")
-                            }
+            val esp32Job = esp32Channel?.let { ch ->
+                launch {
+                    try {
+                        for (wav in ch) {
+                            if (!isSessionStillActive()) break
+                            audioTransmitter.sendSpeechAudio(
+                                wavAudio = wav,
+                                host = settings.esp32Host
+                            )
                         }
-                        return@launch
+                    } catch (_: Exception) {
                     }
+                }
+            }
 
-                    // Pre-synthesize the next sentence on IO while the current sentence plays
-                    val nextDeferred = if (idx + 1 < sentences.size) {
-                        async { synthesizeWithSource(sentences[idx + 1], settings) }
-                    } else {
-                        null
-                    }
+            val synthJob = launch {
+                try {
+                    var chunkIndex = 0
+                    for (rawChunk in textChannel) {
+                        if (!isSessionStillActive()) break
+                        val cleaned = cleanBotSpeechText(rawChunk)
+                        if (cleaned.isEmpty()) continue
 
-                    val wavAudio = resultPayload.audio
-                    if (settings.esp32AudioSyncEnabled && settings.esp32Host.isNotBlank()) {
-                        audioTransmitter.sendSpeechAudio(
-                            wavAudio = wavAudio,
-                            host = settings.esp32Host
-                        )
-                    }
+                        val synthStart = System.currentTimeMillis()
+                        val result = synthesizeWithSource(cleaned, settings)
+                        if (!isSessionStillActive()) break
 
-                    if (generationToken != requestCounter.get() || !isActive) {
-                        nextDeferred?.cancel()
-                        return@launch
-                    }
-
-                    // Local Kokoro already bakes speaking speed directly into neural synthesis.
-                    val playbackSpeed = if (resultPayload.synthesizedLocally) {
-                        1.0f
-                    } else {
-                        settings.speed.coerceIn(0.5f, 2.0f)
-                    }
-
-                    playDecodedWavOnAndroid(
-                        wavAudio = wavAudio,
-                        pitch = settings.pitch.coerceIn(0.5f, 2.0f),
-                        speed = playbackSpeed,
-                        generationToken = generationToken,
-                        sentenceIndex = idx,
-                        onStart = {
-                            if (!startedNotified) {
-                                startedNotified = true
-                                mainHandler.post {
-                                    if (generationToken == requestCounter.get()) onStart()
-                                }
-                            }
+                        val payload = result.getOrElse { err ->
+                            throw SynthesisFailureException(
+                                err.message ?: "Dynamic voice synthesis failed."
+                            )
                         }
+                        if (chunkIndex == 0) {
+                            val now = System.currentTimeMillis()
+                            firstSynthDoneMs.compareAndSet(-1L, now)
+                            safeTimingLog(
+                                "chunk0_synth_done synthMs=${now - synthStart} " +
+                                    "sinceSessionMs=${now - sessionStartMs} chars=${cleaned.length} voice=${settings.selectedVoiceId}"
+                            )
+                        }
+                        chunkIndex++
+                        audioChannel.send(payload)
+                    }
+                    audioChannel.close()
+                } catch (e: SynthesisFailureException) {
+                    audioChannel.close(e)
+                } catch (e: CancellationException) {
+                    audioChannel.close(e)
+                    throw e
+                } catch (e: Exception) {
+                    audioChannel.close(
+                        SynthesisFailureException(e.message ?: "Dynamic voice synthesis failed.")
                     )
+                }
+            }
 
-                    if (nextDeferred == null) break
-                    currentDeferred = nextDeferred
+            var sink: StreamingAudioSink? = null
+            var sinkSampleRate = 0
+            var sinkChannels = 0
+            var totalFramesWritten = 0L
+            var activeSpeed = 1.0f
+            var startedNotified = false
+
+            try {
+                while (isActive && isSessionStillActive()) {
+                    val item = try {
+                        audioChannel.receive()
+                    } catch (_: ClosedReceiveChannelException) {
+                        break
+                    }
+                    if (!isSessionStillActive()) break
+
+                    val wavAudio = item.audio
+                    if (wavAudio.pcmBytes.isEmpty()) continue
+
+                    esp32Channel?.trySend(wavAudio)
+
+                    // Both local Kokoro and remote /tts already bake speaking speed into synthesis;
+                    // keeping playback speed at 1.0f prevents double-speed and WSOLA distortion.
+                    val playbackSpeed = 1.0f
+                    val playbackPitch = settings.pitch.coerceIn(0.5f, 2.0f)
+                    activeSpeed = playbackSpeed
+
+                    if (sink == null ||
+                        sinkSampleRate != wavAudio.sampleRateHz ||
+                        sinkChannels != wavAudio.channels
+                    ) {
+                        sink?.drainAndClose(
+                            totalWrittenFrames = totalFramesWritten,
+                            sampleRateHz = sinkSampleRate,
+                            speed = activeSpeed,
+                            isCancelled = { !isSessionStillActive() }
+                        )
+                        val newSink = audioSinkFactory()
+                        activeSink = newSink
+                        newSink.open(
+                            sampleRateHz = wavAudio.sampleRateHz,
+                            channels = wavAudio.channels,
+                            pitch = playbackPitch,
+                            speed = playbackSpeed
+                        )
+                        sink = newSink
+                        sinkSampleRate = wavAudio.sampleRateHz
+                        sinkChannels = wavAudio.channels
+                        totalFramesWritten = 0L
+                    }
+
+                    if (!startedNotified) {
+                        startedNotified = true
+                        val playMs = System.currentTimeMillis()
+                        val enqMs = firstChunkEnqueuedMs.get()
+                        val enqueueToAudio = if (enqMs > 0L) playMs - enqMs else -1L
+                        safeTimingLog(
+                            "first_audio_play enqueueToAudioMs=$enqueueToAudio " +
+                                "sinceSessionMs=${playMs - sessionStartMs} pcmBytes=${wavAudio.pcmBytes.size}"
+                        )
+                        postToMain {
+                            if (isSessionStillActive()) onStart()
+                        }
+                    }
+
+                    val written = sink.write(
+                        pcmBytes = wavAudio.pcmBytes,
+                        offset = 0,
+                        length = wavAudio.pcmBytes.size,
+                        isCancelled = { !isSessionStillActive() }
+                    )
+                    val bytesPerFrame = wavAudio.channels.coerceAtLeast(1) * 2
+                    if (written > 0 && bytesPerFrame > 0) {
+                        totalFramesWritten += (written / bytesPerFrame).toLong()
+                    }
                 }
 
-                if (generationToken == requestCounter.get() && isActive) {
-                    mainHandler.post {
-                        if (generationToken == requestCounter.get()) onDone()
+                if (isSessionStillActive()) {
+                    sink?.drainAndClose(
+                        totalWrittenFrames = totalFramesWritten,
+                        sampleRateHz = sinkSampleRate,
+                        speed = activeSpeed,
+                        isCancelled = { !isSessionStillActive() }
+                    )
+                    if (activeSink === sink) activeSink = null
+                    sink = null
+                    esp32Channel?.close()
+                    if (isSessionStillActive()) {
+                        postToMain {
+                            if (isSessionStillActive()) onDone()
+                        }
                     }
+                } else {
+                    sink?.stopAndRelease()
+                    if (activeSink === sink) activeSink = null
                 }
             } catch (_: CancellationException) {
-                // Stopped intentionally by user or new utterance
-            } catch (e: Exception) {
-                mainHandler.post {
-                    if (generationToken == requestCounter.get()) {
-                        onError("Audio playback failed: ${e.message ?: "unknown error"}")
+                sink?.stopAndRelease()
+                if (activeSink === sink) activeSink = null
+            } catch (e: SynthesisFailureException) {
+                sink?.stopAndRelease()
+                if (activeSink === sink) activeSink = null
+                synthJob.cancel()
+                esp32Channel?.close()
+                if (isSessionStillActive()) {
+                    postToMain {
+                        if (isSessionStillActive()) {
+                            onError(e.message ?: "Dynamic voice synthesis failed.")
+                        }
                     }
+                }
+            } catch (e: Exception) {
+                sink?.stopAndRelease()
+                if (activeSink === sink) activeSink = null
+                synthJob.cancel()
+                esp32Channel?.close()
+                if (isSessionStillActive()) {
+                    postToMain {
+                        if (isSessionStillActive()) {
+                            onError("Audio playback failed: ${e.message ?: "unknown error"}")
+                        }
+                    }
+                }
+            } finally {
+                esp32Channel?.close()
+                if (!isSessionStillActive()) {
+                    synthJob.cancel()
+                    esp32Job?.cancel()
+                    sink?.stopAndRelease()
+                    if (activeSink === sink) activeSink = null
+                }
+            }
+        }
+
+        return object : StreamingTtsSession {
+            override fun enqueueChunk(chunkText: String) {
+                if (!isSessionStillActive()) return
+                val trimmed = chunkText.trim()
+                if (trimmed.isNotEmpty()) {
+                    firstChunkEnqueuedMs.compareAndSet(-1L, System.currentTimeMillis())
+                    textChannel.trySend(trimmed)
+                }
+            }
+
+            override fun finishInput() {
+                textChannel.close()
+            }
+
+            override fun cancel() {
+                sessionCancelled.set(true)
+                textChannel.close()
+                audioChannel.close()
+                esp32Channel?.close()
+                if (generationToken == requestCounter.get()) {
+                    stop()
                 }
             }
         }
@@ -216,12 +600,40 @@ class DynamicVoiceTtsClient(
         cleanedText: String,
         settings: VoiceSettings
     ): Result<WavSynthesisResult> = withContext(Dispatchers.IO) {
-        val isKokoro = KokoroVoiceCatalog.isKokoroVoice(
+        val isPiper = PiperVoiceCatalog.isPiperVoice(
+            voiceId = settings.selectedVoiceId,
+            engine = settings.selectedVoiceEngine
+        )
+        val isKokoro = !isPiper && KokoroVoiceCatalog.isKokoroVoice(
             voiceId = settings.selectedVoiceId,
             engine = settings.selectedVoiceEngine
         )
 
-        if (isKokoro && localEngine?.isReady() == true) {
+        if (isPiper && PiperVoiceCatalog.supportsLanguageTag(settings.languageTag)) {
+            val engine = localEngine
+            val piperReady = when (engine) {
+                is CompositeLocalNeuralTtsEngine -> engine.isReadyFor(settings)
+                is SherpaOnnxPiperEngine -> engine.isReadyFor(settings.selectedVoiceId)
+                else -> engine?.isReady() == true
+            }
+            if (engine != null && piperReady) {
+                return@withContext engine.synthesize(cleanedText, settings)
+                    .map { audio -> WavSynthesisResult(audio = audio, synthesizedLocally = true) }
+            }
+            if (engine != null) {
+                val displayName = PiperVoiceCatalog.findSpec(settings.selectedVoiceId)?.displayName
+                    ?: settings.selectedVoiceName
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "$displayName voice model is not downloaded yet. Open Voice Settings and tap $displayName to download it once (~60-120 MB) for offline speech."
+                    )
+                )
+            }
+        }
+
+        val supportsKokoroLang = KokoroVoiceCatalog.supportsLanguageTag(settings.languageTag)
+
+        if (isKokoro && supportsKokoroLang && localEngine?.isReady() == true) {
             return@withContext localEngine.synthesize(cleanedText, settings)
                 .map { audio -> WavSynthesisResult(audio = audio, synthesizedLocally = true) }
         }
@@ -240,7 +652,7 @@ class DynamicVoiceTtsClient(
 
         if (baseUrl.isEmpty()) {
             return@withContext Result.failure(
-                IllegalStateException("TTS server URL is empty. Set it in Voice Settings or download the Offline Kokoro Pack.")
+                IllegalStateException("TTS server URL is empty. Set it in Voice Settings or download an offline voice.")
             )
         }
 
@@ -296,235 +708,6 @@ class DynamicVoiceTtsClient(
         }
     }
 
-    private suspend fun playDecodedWavOnAndroid(
-        wavAudio: DecodedWavAudio,
-        pitch: Float,
-        speed: Float,
-        generationToken: Long,
-        sentenceIndex: Int,
-        onStart: () -> Unit
-    ) {
-        val dir = playbackCacheDir
-        if (dir != null) {
-            playWithMediaPlayer(
-                dir = dir,
-                wavAudio = wavAudio,
-                pitch = pitch,
-                speed = speed,
-                generationToken = generationToken,
-                sentenceIndex = sentenceIndex,
-                onStart = onStart
-            )
-            return
-        }
-
-        playWithAudioTrackFallback(
-            wavAudio = wavAudio,
-            pitch = pitch,
-            speed = speed,
-            generationToken = generationToken,
-            onStart = onStart
-        )
-    }
-
-    private suspend fun playWithMediaPlayer(
-        dir: File,
-        wavAudio: DecodedWavAudio,
-        pitch: Float,
-        speed: Float,
-        generationToken: Long,
-        sentenceIndex: Int,
-        onStart: () -> Unit
-    ) {
-        dir.mkdirs()
-        val tempWav = File(dir, "tts_${generationToken}_${sentenceIndex}.wav")
-        tempWav.writeBytes(WavAudioDecoder.wrapPcmAsWav(wavAudio))
-
-        try {
-            suspendCancellableCoroutine<Unit> { cont ->
-                if (generationToken != requestCounter.get()) {
-                    cont.cancel()
-                    return@suspendCancellableCoroutine
-                }
-
-                val mp = MediaPlayer()
-                activeMediaPlayer = mp
-                var finished = false
-
-                fun cleanupPlayer() {
-                    if (activeMediaPlayer === mp) {
-                        activeMediaPlayer = null
-                    }
-                    try {
-                        mp.stop()
-                    } catch (_: Exception) {
-                    }
-                    try {
-                        mp.release()
-                    } catch (_: Exception) {
-                    }
-                }
-
-                cont.invokeOnCancellation {
-                    cleanupPlayer()
-                }
-
-                try {
-                    mp.setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    mp.setDataSource(tempWav.absolutePath)
-                    mp.setOnCompletionListener {
-                        if (!finished) {
-                            finished = true
-                            cleanupPlayer()
-                            if (cont.isActive) cont.resume(Unit)
-                        }
-                    }
-                    mp.setOnErrorListener { _, what, extra ->
-                        if (!finished) {
-                            finished = true
-                            cleanupPlayer()
-                            if (cont.isActive) {
-                                cont.resumeWithException(
-                                    IllegalStateException("MediaPlayer error ($what/$extra)")
-                                )
-                            }
-                        }
-                        true
-                    }
-                    mp.prepare()
-
-                    // Never invoke PlaybackParams unless user explicitly changed pitch or remote speed,
-                    // keeping natural voice playback 100% identical to VoiceSamplePlayer preview audio.
-                    if (kotlin.math.abs(pitch - 1.0f) > 0.02f || kotlin.math.abs(speed - 1.0f) > 0.02f) {
-                        try {
-                            mp.playbackParams = PlaybackParams().apply {
-                                setPitch(pitch.coerceIn(0.5f, 2.0f))
-                                setSpeed(speed.coerceIn(0.5f, 2.0f))
-                            }
-                        } catch (_: Exception) {
-                        }
-                    }
-
-                    if (generationToken != requestCounter.get()) {
-                        cleanupPlayer()
-                        cont.cancel()
-                        return@suspendCancellableCoroutine
-                    }
-
-                    mp.start()
-                    onStart()
-                } catch (e: Exception) {
-                    if (!finished) {
-                        finished = true
-                        cleanupPlayer()
-                        if (cont.isActive) cont.resumeWithException(e)
-                    }
-                }
-            }
-        } finally {
-            tempWav.delete()
-        }
-    }
-
-    private suspend fun playWithAudioTrackFallback(
-        wavAudio: DecodedWavAudio,
-        pitch: Float,
-        speed: Float,
-        generationToken: Long,
-        onStart: () -> Unit
-    ) {
-        val channelConfig = if (wavAudio.channels <= 1) {
-            AudioFormat.CHANNEL_OUT_MONO
-        } else {
-            AudioFormat.CHANNEL_OUT_STEREO
-        }
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val minBuf = AudioTrack.getMinBufferSize(wavAudio.sampleRateHz, channelConfig, encoding)
-            .coerceAtLeast(4096)
-        val bufferSize = (minBuf * 2).coerceAtLeast(8192)
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(encoding)
-                    .setSampleRate(wavAudio.sampleRateHz)
-                    .setChannelMask(channelConfig)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufferSize)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        activeTrack = track
-        try {
-            if (kotlin.math.abs(pitch - 1.0f) > 0.02f || kotlin.math.abs(speed - 1.0f) > 0.02f) {
-                try {
-                    track.playbackParams = PlaybackParams().apply {
-                        setPitch(pitch.coerceIn(0.5f, 2.0f))
-                        setSpeed(speed.coerceIn(0.5f, 2.0f))
-                    }
-                } catch (_: Exception) {
-                }
-            }
-
-            track.play()
-            onStart()
-
-            val pcm = wavAudio.pcmBytes
-            var offset = 0
-            val chunkSize = 4096
-            while (offset < pcm.size && generationToken == requestCounter.get()) {
-                val toWrite = minOf(chunkSize, pcm.size - offset)
-                val written = track.write(pcm, offset, toWrite, AudioTrack.WRITE_BLOCKING)
-                if (written <= 0) break
-                offset += written
-            }
-
-            if (generationToken == requestCounter.get()) {
-                val bytesPerFrame = wavAudio.channels.coerceAtLeast(1) * 2
-                val totalFrames = pcm.size / bytesPerFrame
-                val effectiveSpeed = speed.coerceIn(0.5f, 2.0f)
-                val expectedMs = ((totalFrames * 1000L) / wavAudio.sampleRateHz / effectiveSpeed).toLong()
-                var waited = 0L
-                val maxDrainWait = (expectedMs + 500L).coerceAtMost(2500L)
-                while (generationToken == requestCounter.get() && waited < maxDrainWait) {
-                    val head = try {
-                        track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                    } catch (_: Exception) {
-                        totalFrames.toLong()
-                    }
-                    if (head >= totalFrames) break
-                    delay(40L)
-                    waited += 40L
-                }
-            }
-        } finally {
-            if (activeTrack === track) {
-                activeTrack = null
-            }
-            try {
-                track.pause()
-                track.flush()
-            } catch (_: Exception) {
-            }
-            try {
-                track.release()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
     private fun parseErrorDetail(rawBytes: ByteArray, code: Int): String {
         val text = rawBytes.toString(Charsets.UTF_8).trim()
         if (text.isNotEmpty()) {
@@ -545,6 +728,16 @@ class DynamicVoiceTtsClient(
 
     override fun stop() {
         requestCounter.incrementAndGet()
+        activeFallbackSession?.cancel()
+        activeFallbackSession = null
+        fallbackTtsClient?.stop()
+        if (appContext != null) {
+            try {
+                ownedFallbackTts?.stop()
+            } catch (_: Exception) {
+            }
+        }
+
         try {
             activeCall?.cancel()
         } catch (_: Exception) {
@@ -554,29 +747,8 @@ class DynamicVoiceTtsClient(
         activeJob?.cancel()
         activeJob = null
 
-        val mp = activeMediaPlayer
-        activeMediaPlayer = null
-        if (mp != null) {
-            try {
-                mp.stop()
-            } catch (_: Exception) {
-            }
-            try {
-                mp.release()
-            } catch (_: Exception) {
-            }
-        }
-
-        val track = activeTrack
-        activeTrack = null
-        if (track != null) {
-            try {
-                track.pause()
-                track.flush()
-                track.release()
-            } catch (_: Exception) {
-            }
-        }
+        activeSink?.stopAndRelease()
+        activeSink = null
 
         val host = lastEsp32Host
         if (host.isNotBlank()) {
@@ -589,8 +761,33 @@ class DynamicVoiceTtsClient(
 
     override fun shutdown() {
         stop()
-        localEngine?.release()
+        if (releaseLocalEngineOnShutdown) {
+            localEngine?.release()
+        }
+        fallbackTtsClient?.shutdown()
+        if (appContext != null) {
+            try {
+                ownedFallbackTts?.shutdown()
+            } catch (_: Exception) {
+            }
+        }
         scope.cancel()
+    }
+
+    private fun postToMain(block: () -> Unit) {
+        val handler = mainHandler
+        if (handler != null) {
+            handler.post(block)
+        } else {
+            block()
+        }
+    }
+
+    private fun safeTimingLog(message: String) {
+        try {
+            android.util.Log.d("LoveBotTtsTiming", message)
+        } catch (_: Throwable) {
+        }
     }
 
     companion object {
@@ -609,7 +806,7 @@ class DynamicVoiceTtsClient(
             if (trimmed.isEmpty()) return emptyList()
 
             val rawParts = trimmed
-                .split(Regex("(?<=[.!?])\\s+|\\n+"))
+                .split(Regex("(?<=[.!?。！？।؟])\\s+|\\n+"))
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
 
@@ -617,8 +814,6 @@ class DynamicVoiceTtsClient(
                 return splitOversizedClause(trimmed)
             }
 
-            // Merge tiny fragments (e.g. "1." or "Hi!") with adjacent sentences for natural flow,
-            // while keeping the first sentence short enough to synthesize in < 1 second.
             val merged = mutableListOf<String>()
             for (part in rawParts) {
                 for (piece in splitOversizedClause(part)) {

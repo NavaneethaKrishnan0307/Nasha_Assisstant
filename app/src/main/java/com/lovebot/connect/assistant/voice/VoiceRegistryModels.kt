@@ -47,8 +47,8 @@ data class VoiceEntry(
     val engineDisplayName: String
         get() = when (engine) {
             "kokoro" -> "Kokoro-82M"
-            "qwen_custom_voice" -> "Qwen3-TTS 0.6B"
-            "sample_only" -> "WAV Sample"
+            "piper" -> "Piper Neural"
+            "sample_only" -> "Reference Sample"
             else -> engine.uppercase()
         }
 
@@ -57,7 +57,7 @@ data class VoiceEntry(
             "female" -> "Female"
             "male" -> "Male"
             "multi" -> "Multi-Speaker"
-            else -> "Unspecified"
+            else -> "Neutral"
         }
 }
 
@@ -116,11 +116,13 @@ object VoiceRegistryParser {
         val modelsArr = root.optJSONArray("detectedModels") ?: JSONArray()
         for (i in 0 until modelsArr.length()) {
             val m = modelsArr.optJSONObject(i) ?: continue
+            val engine = m.optString("engine", "")
+            if (engine.equals("qwen_custom_voice", ignoreCase = true)) continue
             models.add(
                 DetectedTtsModel(
                     id = m.optString("id", ""),
                     name = m.optString("name", ""),
-                    engine = m.optString("engine", ""),
+                    engine = engine,
                     format = m.optString("format", ""),
                     location = m.optString("location", ""),
                     ready = m.optBoolean("ready", false)
@@ -132,21 +134,35 @@ object VoiceRegistryParser {
         val voicesArr = root.optJSONArray("voices") ?: JSONArray()
         for (i in 0 until voicesArr.length()) {
             val v = voicesArr.optJSONObject(i) ?: continue
+            val rawId = v.optString("id", "")
+            val rawName = v.optString("name", "")
+            val rawEngine = v.optString("engine", "sample_only")
+            val isDuplicate = v.optBoolean("isDuplicate", false)
+            if (isDuplicate || PiperVoiceCatalog.isRemovedVoice(rawId, rawName, rawEngine)) continue
+
+            val piperSpec = PiperVoiceCatalog.findSpec(rawId)
+            val normalizedId = piperSpec?.id ?: rawId
+            val normalizedName = piperSpec?.displayName ?: rawName
+            val normalizedEngine = if (piperSpec != null) "piper" else rawEngine
+            val normalizedKind = if (piperSpec != null) VoiceEntryKind.TTS_MODEL_VOICE else VoiceEntryKind.fromWire(v.optString("kind"))
+            val normalizedCanSynth = if (piperSpec != null) true else v.optBoolean("canSynthesize", false)
+            val normalizedFormat = if (piperSpec != null) "Piper VITS Neural" else v.optString("format", "")
+
             voices.add(
                 VoiceEntry(
-                    id = v.optString("id", ""),
-                    name = v.optString("name", ""),
-                    gender = v.optString("gender", "unknown"),
-                    language = v.optString("language", "English (US)"),
-                    languageTag = v.optString("languageTag", "en-US"),
-                    format = v.optString("format", ""),
-                    kind = VoiceEntryKind.fromWire(v.optString("kind")),
-                    engine = v.optString("engine", "sample_only"),
-                    canSynthesize = v.optBoolean("canSynthesize", false),
+                    id = normalizedId,
+                    name = normalizedName,
+                    gender = piperSpec?.gender ?: v.optString("gender", "unknown"),
+                    language = piperSpec?.language ?: v.optString("language", "English (US)"),
+                    languageTag = piperSpec?.languageTag ?: v.optString("languageTag", "en-US"),
+                    format = normalizedFormat,
+                    kind = normalizedKind,
+                    engine = normalizedEngine,
+                    canSynthesize = normalizedCanSynth,
                     fileLocation = v.optString("fileLocation", ""),
                     sampleFileLocation = v.optNullableString("sampleFileLocation"),
                     previewAssetPath = v.optNullableString("previewAssetPath"),
-                    sampleRateHz = v.optInt("sampleRateHz", 24000),
+                    sampleRateHz = piperSpec?.defaultSampleRateHz ?: v.optInt("sampleRateHz", 24000),
                     channels = v.optInt("channels", 1),
                     bitsPerSample = v.optInt("bitsPerSample", 16),
                     durationSeconds = v.optDouble("durationSeconds", 0.0),
@@ -156,7 +172,7 @@ object VoiceRegistryParser {
                     modelSize = v.optNullableString("modelSize"),
                     description = v.optString("description", ""),
                     notes = v.optString("notes", ""),
-                    isDuplicate = v.optBoolean("isDuplicate", false),
+                    isDuplicate = false,
                     pairedModelVoiceId = v.optNullableString("pairedModelVoiceId")
                 )
             )
