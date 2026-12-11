@@ -529,6 +529,68 @@ object PixelMatrixFaceData {
     }
 
     /**
+     * Eye Look Left animation: Center -> Half-Left -> Full Left -> Center
+     */
+    fun generateLookLeftAnimation(
+        width: Int = DEFAULT_CANVAS_WIDTH,
+        height: Int = DEFAULT_CANVAS_HEIGHT,
+        theme: FaceTheme = FaceTheme.CYAN_ON_BLACK
+    ): List<AnimationFrame> {
+        return listOf(
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 0, theme = theme), durationMs = 250),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = -5, pupilOffsetY = 0, theme = theme), durationMs = 200),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = -8, pupilOffsetY = 0, theme = theme), durationMs = 350),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 0, theme = theme), durationMs = 250)
+        )
+    }
+
+    /**
+     * Eye Look Right animation: Center -> Half-Right -> Full Right -> Center
+     */
+    fun generateLookRightAnimation(
+        width: Int = DEFAULT_CANVAS_WIDTH,
+        height: Int = DEFAULT_CANVAS_HEIGHT,
+        theme: FaceTheme = FaceTheme.CYAN_ON_BLACK
+    ): List<AnimationFrame> {
+        return listOf(
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 0, theme = theme), durationMs = 250),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 5, pupilOffsetY = 0, theme = theme), durationMs = 200),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 8, pupilOffsetY = 0, theme = theme), durationMs = 350),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 0, theme = theme), durationMs = 250)
+        )
+    }
+
+    /**
+     * Eye Look Up animation: Center -> Up -> Center
+     */
+    fun generateLookUpAnimation(
+        width: Int = DEFAULT_CANVAS_WIDTH,
+        height: Int = DEFAULT_CANVAS_HEIGHT,
+        theme: FaceTheme = FaceTheme.CYAN_ON_BLACK
+    ): List<AnimationFrame> {
+        return listOf(
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 0, eyebrowOffsetY = 0, theme = theme), durationMs = 250),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = -5, eyebrowOffsetY = -2, theme = theme), durationMs = 350),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 0, eyebrowOffsetY = 0, theme = theme), durationMs = 250)
+        )
+    }
+
+    /**
+     * Eye Look Down animation: Center -> Down -> Center
+     */
+    fun generateLookDownAnimation(
+        width: Int = DEFAULT_CANVAS_WIDTH,
+        height: Int = DEFAULT_CANVAS_HEIGHT,
+        theme: FaceTheme = FaceTheme.CYAN_ON_BLACK
+    ): List<AnimationFrame> {
+        return listOf(
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 0, eyebrowOffsetY = 0, theme = theme), durationMs = 250),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 5, eyebrowOffsetY = 1, theme = theme), durationMs = 350),
+            AnimationFrame(pixels = renderReferenceFace(width, height, pupilOffsetX = 0, pupilOffsetY = 0, eyebrowOffsetY = 0, theme = theme), durationMs = 250)
+        )
+    }
+
+    /**
      * Eye Look Up & Down animation
      */
     fun generateUpDownAnimation(
@@ -651,6 +713,43 @@ object PixelMatrixFaceData {
         }
 
         return tftPixels
+    }
+
+    /**
+     * Renders a face frame (e.g. 120x60) onto any target width x height while preserving aspect ratio
+     * and crisp pixel art scaling.
+     */
+    fun renderFaceToTarget(
+        facePixels: IntArray,
+        faceWidth: Int,
+        faceHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        backgroundColor: Int = COLOR_ROBOT_BLACK
+    ): IntArray {
+        if (faceWidth == targetWidth && faceHeight == targetHeight) {
+            return facePixels.clone()
+        }
+        val out = IntArray(targetWidth * targetHeight) { backgroundColor }
+        val scale = min(targetWidth.toFloat() / faceWidth.toFloat(), targetHeight.toFloat() / faceHeight.toFloat())
+        val renderW = (faceWidth * scale).roundToInt().coerceAtLeast(1)
+        val renderH = (faceHeight * scale).roundToInt().coerceAtLeast(1)
+        val offsetX = (targetWidth - renderW) / 2
+        val offsetY = (targetHeight - renderH) / 2
+
+        for (ty in 0 until renderH) {
+            val sy = (ty * faceHeight) / renderH
+            val py = offsetY + ty
+            if (py !in 0 until targetHeight) continue
+            for (tx in 0 until renderW) {
+                val sx = (tx * faceWidth) / renderW
+                val px = offsetX + tx
+                if (px in 0 until targetWidth) {
+                    out[py * targetWidth + px] = facePixels[sy * faceWidth + sx]
+                }
+            }
+        }
+        return out
     }
 
     // -----------------------------------------------------------------

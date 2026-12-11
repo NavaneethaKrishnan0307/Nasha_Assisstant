@@ -46,7 +46,8 @@ fun ImportMediaView(
     config: DisplayConfig,
     onImportComplete: (List<AnimationFrame>) -> Unit,
     modifier: Modifier = Modifier,
-    isDarkMode: Boolean = true
+    isDarkMode: Boolean = true,
+    onImportNamed: ((String, List<AnimationFrame>) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -681,7 +682,8 @@ fun ImportMediaView(
                                 isProcessing = false
                                 progressVal = 1.0f
                                 if (framesList.isNotEmpty()) {
-                                    onImportComplete(framesList)
+                                    val cleanTitle = selectedName.substringBeforeLast('.').ifBlank { "Imported Animation" }
+                                    onImportNamed?.invoke(cleanTitle, framesList) ?: onImportComplete(framesList)
                                     Toast.makeText(context, "Successfully imported ${framesList.size} frames into Studio! 🎉", Toast.LENGTH_SHORT).show()
                                 } else {
                                     Toast.makeText(context, "No frames could be extracted from this media", Toast.LENGTH_LONG).show()

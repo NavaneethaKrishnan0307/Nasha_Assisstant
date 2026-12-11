@@ -195,10 +195,10 @@ fun TemplateGalleryView(
                             targetWidth = config.width,
                             targetHeight = config.height,
                             onOpen = {
-                                val proj = if (template.isOled) {
-                                    template.toProject(128, 64)
-                                } else {
-                                    template.toProject(config.width, config.height)
+                                val proj = when {
+                                    template.isOled -> template.toProject(128, 64, config)
+                                    template.useNativeDimensions -> template.toProject(template.nativeWidth, template.nativeHeight, config)
+                                    else -> template.toProject(config.width, config.height, config)
                                 }
                                 onSelectProject(proj)
                             },
@@ -231,8 +231,16 @@ fun TemplateCard(
     primaryPurple: Color,
     isDarkMode: Boolean
 ) {
-    val thumbW = if (template.isOled) 128 else targetWidth
-    val thumbH = if (template.isOled) 64 else targetHeight
+    val thumbW = when {
+        template.isOled -> 128
+        template.useNativeDimensions -> template.nativeWidth
+        else -> targetWidth
+    }
+    val thumbH = when {
+        template.isOled -> 64
+        template.useNativeDimensions -> template.nativeHeight
+        else -> targetHeight
+    }
     val thumbBitmap = remember(template.id, thumbW, thumbH) {
         val pixels = template.frameGenerator(0, thumbW, thumbH)
         Rgb565Engine.pixelsToBitmap(pixels, thumbW, thumbH)

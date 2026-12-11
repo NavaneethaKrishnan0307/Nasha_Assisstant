@@ -10,6 +10,11 @@ enum class PlaybackDirection(val label: String) {
     PING_PONG("Ping-Pong ⮀")
 }
 
+enum class StudioPixelFormat(val id: Int, val label: String, val bitsPerPixel: Int) {
+    MONOCHROME(0, "Monochrome", 1),
+    RGB565(3, "RGB565", 16)
+}
+
 data class DisplayConfig(
     val driver: String = "ST7789",
     val displayType: String = "TFT IPS",
@@ -20,13 +25,26 @@ data class DisplayConfig(
     val colorMode: String = "RGB565",
     val playbackDirection: PlaybackDirection = PlaybackDirection.FORWARD,
     val tech: DisplayTech = DisplayTech.TFT_COLOR,
-    val phosphorColor: OledPhosphorColor = OledPhosphorColor.CYAN_BLUE
+    val phosphorColor: OledPhosphorColor = OledPhosphorColor.CYAN_BLUE,
+    val pixelFormat: StudioPixelFormat = StudioPixelFormat.RGB565,
+    val monoFgColor: Int = 0xFF00E5FF.toInt(),
+    val monoBgColor: Int = 0xFF000000.toInt()
 ) {
+    val effectivePixelFormat: StudioPixelFormat
+        get() = if (tech == DisplayTech.OLED_MONO) StudioPixelFormat.MONOCHROME else pixelFormat
+
+    val displayLabel: String
+        get() = if (tech == DisplayTech.OLED_MONO) "OLED" else "TFT"
+
     val totalFrameTimeMs: Int
         get() = if (fps > 0) 1000 / fps else 100
 
     val frameSizeBytes: Int
-        get() = if (tech == DisplayTech.OLED_MONO) ((width * height + 7) / 8) else (width * height * 2)
+        get() = if (effectivePixelFormat == StudioPixelFormat.MONOCHROME) {
+            ((width + 7) / 8) * height
+        } else {
+            width * height * 2
+        }
 }
 
 data class AnimationFrame(
@@ -73,6 +91,11 @@ data class AnimationProject(
 
     val frameCount: Int
         get() = frames.size
+
+    fun withSelectedFrames(selectedFrameIds: Set<String>): AnimationProject {
+        val selected = frames.filter { it.id in selectedFrameIds }
+        return copy(frames = selected)
+    }
 }
 
 data class ResolutionPreset(

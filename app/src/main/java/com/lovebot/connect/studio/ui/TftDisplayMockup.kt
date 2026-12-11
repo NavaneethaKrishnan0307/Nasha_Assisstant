@@ -1,12 +1,13 @@
 package com.lovebot.connect.studio.ui
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -23,11 +24,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lovebot.connect.DisplayTech
+import com.lovebot.connect.LbaEngine
 import com.lovebot.connect.OledPhosphorColor
 import com.lovebot.connect.OledPixelSimulator
 import com.lovebot.connect.studio.engine.Rgb565Engine
 import com.lovebot.connect.studio.model.AnimationFrame
 import com.lovebot.connect.studio.model.DisplayConfig
+import com.lovebot.connect.studio.model.StudioPixelFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -45,13 +48,12 @@ fun TftDisplayMockup(
     var speedMultiplier by remember { mutableFloatStateOf(1.0f) }
     val currentFrameIdx by rememberUpdatedState(activeFrameIndex)
 
-    // Playback loop
+    // Playback loop preserving per-frame timings
     LaunchedEffect(isPlaying, frames.size, config.fps, speedMultiplier, config.loop) {
         if (isPlaying && frames.size > 1) {
             var curr = currentFrameIdx.coerceIn(0, frames.size - 1)
             var lastEmitted = curr
             while (isActive) {
-                // If user scrubbed or tapped a different frame, synchronize
                 if (currentFrameIdx != lastEmitted) {
                     curr = currentFrameIdx.coerceIn(0, frames.size - 1)
                 }
@@ -84,44 +86,54 @@ fun TftDisplayMockup(
         if (frames.isNotEmpty()) frames[activeFrameIndex.coerceIn(0, frames.size - 1)] else null
     }
 
-    // Convert pixels to RGB565 preview bitmap for TFT mode
-    val previewBitmap = remember(currentFrame, config.width, config.height) {
+    // Non-destructive preview bitmap for TFT (supports both RGB565 and 1-bit Monochrome with configurable FG/BG)
+    val previewBitmap = remember(
+        currentFrame,
+        config.width,
+        config.height,
+        config.effectivePixelFormat,
+        config.monoFgColor,
+        config.monoBgColor
+    ) {
         if (currentFrame != null && config.width > 0 && config.height > 0) {
-            val qPixels = Rgb565Engine.quantizePixelsToRgb565(
-                currentFrame.pixels,
-                dither = false,
-                width = config.width,
-                height = config.height
-            )
-            Rgb565Engine.pixelsToBitmap(qPixels, config.width, config.height)
+            if (config.effectivePixelFormat == StudioPixelFormat.MONOCHROME) {
+                val bools = LbaEngine.argbPixelsToBoolArray(currentFrame.pixels, config.width, config.height)
+                val monoPixels = IntArray(bools.size) { idx ->
+                    if (bools[idx]) config.monoFgColor else config.monoBgColor
+                }
+                Rgb565Engine.pixelsToBitmap(monoPixels, config.width, config.height)
+            } else {
+                val qPixels = Rgb565Engine.quantizePixelsToRgb565(
+                    currentFrame.pixels,
+                    dither = false,
+                    width = config.width,
+                    height = config.height
+                )
+                Rgb565Engine.pixelsToBitmap(qPixels, config.width, config.height)
+            }
         } else null
     }
 
-    // Convert pixels to BooleanArray for authentic OLED Phosphor Glow simulation
+    // Non-destructive BooleanArray conversion for OLED Phosphor Glow simulator
     val currentOledPixels = remember(currentFrame, config.width, config.height) {
         if (currentFrame != null && config.width > 0 && config.height > 0) {
-            val total = config.width * config.height
-            val px = currentFrame.pixels
-            BooleanArray(total) { idx ->
-                if (idx < px.size) {
-                    val p = px[idx]
-                    val r = (p shr 16) and 0xFF
-                    val g = (p shr 8) and 0xFF
-                    val b = p and 0xFF
-                    (0.299f * r + 0.587f * g + 0.114f * b) >= 64f
-                } else false
-            }
+            LbaEngine.argbPixelsToBoolArray(currentFrame.pixels, config.width, config.height)
         } else BooleanArray(0)
     }
 
     val primaryPurple = Color(0xFF6745A5)
+    val isOled = config.tech == DisplayTech.OLED_MONO
+    val accentGlow = if (isOled) config.phosphorColor.onColor else Color(0xFF4EFA9D)
     val cardBg = if (isDarkMode) Color(0xFF1B1526) else Color(0xFF282038)
 
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = cardBg),
-        border = BorderStroke(1.5.dp, primaryPurple.copy(alpha = 0.8f))
+        border = BorderStroke(
+            width = 1.5.dp,
+            color = if (isOled) config.phosphorColor.onColor.copy(alpha = 0.75f) else primaryPurple.copy(alpha = 0.8f)
+        )
     ) {
         Column(
             modifier = Modifier
@@ -137,25 +149,22 @@ fun TftDisplayMockup(
                 Box(
                     modifier = Modifier
                         .size(10.dp)
-                        .shadow(4.dp, CircleShape)
-                        .background(
-                            if (config.tech == DisplayTech.OLED_MONO) config.phosphorColor.onColor else Color(0xFF4EFA9D),
-                            CircleShape
-                        )
+                        .shadow(if (isOled) 8.dp else 4.dp, CircleShape, ambientColor = accentGlow, spotColor = accentGlow)
+                        .background(accentGlow, CircleShape)
                 )
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (config.tech == DisplayTech.OLED_MONO)
-                            "SSD1306 OLED (${config.phosphorColor.title} Glow)"
+                        text = if (isOled)
+                            "SSD1306 OLED (${config.phosphorColor.title})"
                         else
-                            "ST7789 TFT Hardware Preview (RGB565)",
-                        color = Color.White,
+                            "ST7789 TFT Hardware Preview (${config.effectivePixelFormat.label})",
+                        color = if (isOled) config.phosphorColor.onColor else Color.White,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${config.width} × ${config.height} · ${config.fps} FPS",
+                        text = "${config.width} × ${config.height} · ${config.fps} FPS · ${config.effectivePixelFormat.label}",
                         color = Color(0xFFD4BBFF),
                         fontSize = 10.sp
                     )
@@ -168,10 +177,17 @@ fun TftDisplayMockup(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = if (config.tech == DisplayTech.TFT_COLOR) primaryPurple else Color(0xFF2C223D),
-                        border = BorderStroke(1.dp, if (config.tech == DisplayTech.TFT_COLOR) primaryPurple else Color(0xFF483A5D)),
+                        color = if (!isOled) primaryPurple else Color(0xFF2C223D),
+                        border = BorderStroke(1.dp, if (!isOled) primaryPurple else Color(0xFF483A5D)),
                         modifier = Modifier.clickable {
-                            onConfigChange?.invoke(config.copy(tech = DisplayTech.TFT_COLOR, driver = "ST7789"))
+                            onConfigChange?.invoke(
+                                config.copy(
+                                    tech = DisplayTech.TFT_COLOR,
+                                    driver = "ST7789",
+                                    displayType = "TFT IPS",
+                                    colorMode = config.pixelFormat.label
+                                )
+                            )
                         }
                     ) {
                         Text(
@@ -185,16 +201,24 @@ fun TftDisplayMockup(
 
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = if (config.tech == DisplayTech.OLED_MONO) primaryPurple else Color(0xFF2C223D),
-                        border = BorderStroke(1.dp, if (config.tech == DisplayTech.OLED_MONO) config.phosphorColor.onColor else Color(0xFF483A5D)),
+                        color = if (isOled) primaryPurple else Color(0xFF2C223D),
+                        border = BorderStroke(1.dp, if (isOled) config.phosphorColor.onColor else Color(0xFF483A5D)),
                         modifier = Modifier.clickable {
-                            onConfigChange?.invoke(config.copy(tech = DisplayTech.OLED_MONO, driver = "SSD1306"))
+                            onConfigChange?.invoke(
+                                config.copy(
+                                    tech = DisplayTech.OLED_MONO,
+                                    driver = "SSD1306",
+                                    displayType = "OLED SSD1306",
+                                    pixelFormat = StudioPixelFormat.MONOCHROME,
+                                    colorMode = "Monochrome"
+                                )
+                            )
                         }
                     ) {
                         Text(
                             "📟 OLED",
                             fontSize = 10.sp,
-                            color = if (config.tech == DisplayTech.OLED_MONO) config.phosphorColor.onColor else Color.White,
+                            color = if (isOled) config.phosphorColor.onColor else Color.White,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
                         )
@@ -204,31 +228,43 @@ fun TftDisplayMockup(
 
             Spacer(Modifier.height(12.dp))
 
-            // Realistic Hardware Mockup Screen Bezel
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(230.dp)
-                    .background(Color(0xFF0C0914), RoundedCornerShape(20.dp))
-                    .border(2.dp, Color(0xFF2E2442), RoundedCornerShape(20.dp))
-                    .padding(8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                if (config.tech == DisplayTech.OLED_MONO) {
-                    // Authentic OLED Phosphor Glow Simulator
-                    OledPixelSimulator(
-                        pixels = currentOledPixels,
-                        width = config.width,
-                        height = config.height,
-                        phosphorColor = config.phosphorColor,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    // Screen Glass area with exact aspect ratio
+            // Realistic Hardware Mockup Screen Bezel (resizes cleanly between TFT and OLED Glow proportions)
+            if (isOled) {
+                OledPixelSimulator(
+                    pixels = currentOledPixels,
+                    width = config.width,
+                    height = config.height,
+                    phosphorColor = config.phosphorColor,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(230.dp)
+                        .background(Color(0xFF0C0914), RoundedCornerShape(20.dp))
+                        .border(
+                            width = 2.dp,
+                            color = Color(0xFF2E2442),
+                            shape = RoundedCornerShape(20.dp)
+                        )
+                        .padding(8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val safeW = config.width.coerceAtLeast(1).toFloat()
+                    val safeH = config.height.coerceAtLeast(1).toFloat()
+                    val aspect = safeW / safeH
+                    val availW = maxWidth * 0.96f
+                    val availH = maxHeight * 0.95f
+                    val (targetW, targetH) = if (availW / availH > aspect) {
+                        (availH * aspect) to availH
+                    } else {
+                        availW to (availW / aspect)
+                    }
+
                     Box(
                         modifier = Modifier
-                            .fillMaxHeight(0.95f)
-                            .aspectRatio(config.width.toFloat() / config.height.toFloat().coerceAtLeast(1f))
+                            .size(targetW, targetH)
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color(0xFF000000))
                             .border(1.dp, Color(0xFF483A5D), RoundedCornerShape(8.dp)),
@@ -253,11 +289,137 @@ fun TftDisplayMockup(
 
             Spacer(Modifier.height(10.dp))
 
-            // OLED Phosphor Glow Theme Selector Chips
+            // Pixel Format Selector (RGB565 vs Monochrome) for TFT, or locked 1-bit indicator for OLED
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xFF140F1E), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Pixel Format:",
+                        color = Color(0xFFD4BBFF),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (isOled) {
+                        Text(
+                            text = "1-Bit Monochrome (SSD1306)",
+                            color = config.phosphorColor.onColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            StudioPixelFormat.entries.forEach { fmt ->
+                                val isSel = config.effectivePixelFormat == fmt
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (isSel) primaryPurple else Color(0xFF261E33),
+                                    border = BorderStroke(1.dp, if (isSel) Color(0xFF4EFA9D) else Color(0xFF483A5D)),
+                                    modifier = Modifier.clickable {
+                                        onConfigChange?.invoke(
+                                            config.copy(
+                                                pixelFormat = fmt,
+                                                colorMode = fmt.label
+                                            )
+                                        )
+                                    }
+                                ) {
+                                    Text(
+                                        text = fmt.label,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Configurable FG / BG colors for TFT Monochrome
+                if (!isOled && config.effectivePixelFormat == StudioPixelFormat.MONOCHROME) {
+                    Spacer(Modifier.height(8.dp))
+                    val fgOptions = listOf(
+                        0xFF00E5FF.toInt(),
+                        0xFF00E5D0.toInt(),
+                        0xFFFFFFFF.toInt(),
+                        0xFF00FF66.toInt(),
+                        0xFFFFCC00.toInt(),
+                        0xFFFF4D94.toInt()
+                    )
+                    val bgOptions = listOf(
+                        0xFF000000.toInt(),
+                        0xFF001513.toInt(),
+                        0xFF0B1026.toInt(),
+                        0xFF1A092B.toInt()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text("FG:", color = Color(0xFFD4BBFF), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            fgOptions.forEach { c ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(c))
+                                        .border(
+                                            width = if (config.monoFgColor == c) 2.dp else 1.dp,
+                                            color = if (config.monoFgColor == c) Color.White else Color.Gray,
+                                            shape = CircleShape
+                                        )
+                                        .clickable {
+                                            onConfigChange?.invoke(config.copy(monoFgColor = c))
+                                        }
+                                )
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text("BG:", color = Color(0xFFD4BBFF), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            bgOptions.forEach { c ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(c))
+                                        .border(
+                                            width = if (config.monoBgColor == c) 2.dp else 1.dp,
+                                            color = if (config.monoBgColor == c) Color.White else Color.Gray,
+                                            shape = CircleShape
+                                        )
+                                        .clickable {
+                                            onConfigChange?.invoke(config.copy(monoBgColor = c))
+                                        }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // OLED Phosphor Glow Theme Selector Chips (horizontally scrollable for all 6 themes incl. Turquoise Glow)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF140F1E), RoundedCornerShape(12.dp))
+                    .border(
+                        width = if (isOled) 1.dp else 0.dp,
+                        color = if (isOled) config.phosphorColor.onColor.copy(alpha = 0.35f) else Color.Transparent,
+                        shape = RoundedCornerShape(12.dp)
+                    )
                     .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 Row(
@@ -282,7 +444,9 @@ fun TftDisplayMockup(
                 Spacer(Modifier.height(6.dp))
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     OledPhosphorColor.entries.forEach { phosphor ->
@@ -295,25 +459,28 @@ fun TftDisplayMockup(
                                 color = if (isSelected) phosphor.onColor else Color(0xFF483A5D)
                             ),
                             modifier = Modifier
-                                .weight(1f)
+                                .widthIn(min = 56.dp)
                                 .clickable {
                                     onConfigChange?.invoke(
                                         config.copy(
                                             tech = DisplayTech.OLED_MONO,
                                             phosphorColor = phosphor,
-                                            driver = "SSD1306"
+                                            driver = "SSD1306",
+                                            displayType = "OLED SSD1306",
+                                            pixelFormat = StudioPixelFormat.MONOCHROME,
+                                            colorMode = "Monochrome"
                                         )
                                     )
                                 }
                         ) {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.padding(vertical = 5.dp, horizontal = 2.dp)
+                                modifier = Modifier.padding(vertical = 5.dp, horizontal = 8.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
                                         .size(10.dp)
-                                        .shadow(if (isSelected) 4.dp else 0.dp, CircleShape)
+                                        .shadow(if (isSelected) 6.dp else 0.dp, CircleShape, ambientColor = phosphor.onColor, spotColor = phosphor.onColor)
                                         .background(phosphor.onColor, CircleShape)
                                 )
                                 Spacer(Modifier.height(3.dp))
@@ -337,7 +504,6 @@ fun TftDisplayMockup(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Play / Pause
                 IconButton(
                     onClick = {
                         if (!isPlaying && frames.isNotEmpty()) {
@@ -361,7 +527,6 @@ fun TftDisplayMockup(
 
                 Spacer(Modifier.width(8.dp))
 
-                // Restart
                 IconButton(
                     onClick = {
                         onFrameChange(0)
@@ -381,7 +546,6 @@ fun TftDisplayMockup(
 
                 Spacer(Modifier.width(10.dp))
 
-                // Frame Scrubber
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -394,7 +558,7 @@ fun TftDisplayMockup(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "${(activeFrameIndex * config.totalFrameTimeMs)}ms",
+                            text = "${currentFrame?.durationMs ?: config.totalFrameTimeMs}ms",
                             color = Color(0xFFA78BFA),
                             fontSize = 11.sp
                         )
@@ -403,12 +567,12 @@ fun TftDisplayMockup(
                         value = activeFrameIndex.toFloat(),
                         onValueChange = {
                             isPlaying = false
-                            onFrameChange(it.toInt().coerceIn(0, frames.size - 1))
+                            onFrameChange(it.toInt().coerceIn(0, (frames.size - 1).coerceAtLeast(0)))
                         },
                         valueRange = 0f..(frames.size - 1).toFloat().coerceAtLeast(1f),
                         colors = SliderDefaults.colors(
-                            thumbColor = if (config.tech == DisplayTech.OLED_MONO) config.phosphorColor.onColor else Color(0xFF4EFA9D),
-                            activeTrackColor = if (config.tech == DisplayTech.OLED_MONO) config.phosphorColor.onColor else Color(0xFF4EFA9D),
+                            thumbColor = accentGlow,
+                            activeTrackColor = accentGlow,
                             inactiveTrackColor = Color.White.copy(alpha = 0.2f)
                         )
                     )
@@ -416,7 +580,6 @@ fun TftDisplayMockup(
 
                 Spacer(Modifier.width(10.dp))
 
-                // Speed Multiplier (0.5x, 1x, 2x)
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = primaryPurple.copy(alpha = 0.3f),
@@ -444,4 +607,3 @@ fun TftDisplayMockup(
         }
     }
 }
-

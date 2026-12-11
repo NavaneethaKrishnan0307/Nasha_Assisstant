@@ -1,6 +1,6 @@
 package com.lovebot.connect.studio.ui
 
-import android.content.Intent
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -13,113 +13,309 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
+import com.lovebot.connect.DisplayTech
+import com.lovebot.connect.LbaEngine
+import com.lovebot.connect.OledPixelSimulator
 import com.lovebot.connect.studio.engine.ArduinoCodeGenerator
-import com.lovebot.connect.studio.engine.GifEncoder
-import com.lovebot.connect.studio.engine.ProjectRepository
+import com.lovebot.connect.studio.engine.Rgb565Engine
 import com.lovebot.connect.studio.engine.TransferProtocol
 import com.lovebot.connect.studio.model.AnimationProject
+import com.lovebot.connect.studio.model.StudioPixelFormat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.File
 
 enum class CodeTab(val title: String, val badge: String) {
-    OLED_SSD1306("Adafruit_SSD1306.ino", "OLED 1-bit"),
-    OLED_U8G2("U8g2.ino", "OLED XBM"),
-    INO_SKETCH("LoveBot_Animation.ino", "TFT Main"),
-    FRAMES_HEADER("frames.h", "RGB565"),
+    OLED_SSD1306("LoveBot_OLED.ino", "SSD1306"),
+    INO_SKETCH("LoveBot_Animation.ino", "ST7789"),
+    FRAMES_HEADER("frames.h", "Arrays"),
     CONFIG_HEADER("configuration.h", "Pins & Res"),
-    RECEIVER_INO("LoveBot_Receiver.ino", "Wi-Fi & BLE")
+    RECEIVER_INO("LoveBot_Receiver.ino", "Wi-Fi & BLE");
+
+    companion object {
+        fun availableFor(tech: DisplayTech): List<CodeTab> {
+            return if (tech == DisplayTech.OLED_MONO) {
+                listOf(OLED_SSD1306, FRAMES_HEADER, CONFIG_HEADER, RECEIVER_INO)
+            } else {
+                listOf(INO_SKETCH, FRAMES_HEADER, CONFIG_HEADER, RECEIVER_INO)
+            }
+        }
+    }
 }
 
 @Composable
 fun ExportTransferView(
     project: AnimationProject,
     modifier: Modifier = Modifier,
-    isDarkMode: Boolean = true
+    isDarkMode: Boolean = true,
+    availableAnimations: List<AnimationProject> = listOf(project),
+    onSelectAnimation: ((AnimationProject) -> Unit)? = null,
+    onBackToAnimate: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
+    val prefs = remember { context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE) }
 
     val primaryPurple = Color(0xFF6745A5)
     val cardBg = if (isDarkMode) Color(0xFF261E33) else Color.White
     val borderColor = if (isDarkMode) Color(0xFF483A5D) else Color(0xFFE2D6F5)
     val textColor = if (isDarkMode) Color.White else Color(0xFF302342)
 
+    val isOled = project.config.tech == DisplayTech.OLED_MONO
+    val effectiveFormat = project.config.effectivePixelFormat
+    val hasFrames = project.frames.isNotEmpty()
+    val availableTabs = remember(project.config.tech) { CodeTab.availableFor(project.config.tech) }
+
     var selectedCodeTab by remember(project.config.tech) {
+        mutableStateOf(availableTabs.first())
+    }
+    LaunchedEffect(project.config.tech) {
+        if (selectedCodeTab !in availableTabs) {
+            selectedCodeTab = availableTabs.first()
+        }
+    }
+
+    var espIpAddress by remember {
+        mutableStateOf(prefs.getString("esp_ip_address", "192.168.4.1") ?: "192.168.4.1")
+    }
+
+    // Transfer state (shared for Wi-Fi and BLE with immediate cancellation / retry)
+    val transferController = remember { TransferProtocol.TransferController() }
+    var transferToken by remember { mutableLongStateOf(0L) }
+    var activeTransferJob by remember { mutableStateOf<Job?>(null) }
+    var isTransferring by remember { mutableStateOf(false) }
+    var transferProgress by remember { mutableFloatStateOf(0f) }
+    var transferStatusText by remember { mutableStateOf("") }
+    var lastTransferResult by remember { mutableStateOf<TransferProtocol.TransferResult?>(null) }
+    var lastTransferMode by remember { mutableStateOf("Wi-Fi") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            transferController.cancel()
+            activeTransferJob?.cancel(CancellationException("Left export screen"))
+        }
+    }
+
+    // Selector dropdown & export status
+    var showAnimDropdown by remember { mutableStateOf(false) }
+    var exportStatusLabel by remember(project.id, project.updatedAt, project.config.tech, effectiveFormat, project.frames.size) {
         mutableStateOf(
-            if (project.config.tech == com.lovebot.connect.DisplayTech.OLED_MONO)
-                CodeTab.OLED_SSD1306
-            else
-                CodeTab.INO_SKETCH
+            if (!hasFrames) "⚠ Select ≥1 Frame"
+            else if (isOled) "✓ LoveBot_OLED.ino Ready"
+            else "✓ ST7789 C++ Ready"
         )
     }
-    var espIpAddress by remember { mutableStateOf("192.168.4.1") }
 
-    // Wi-Fi Transfer state
-    var isWifiTransferring by remember { mutableStateOf(false) }
-    var wifiProgress by remember { mutableFloatStateOf(0f) }
-    var wifiStatusText by remember { mutableStateOf("") }
-
-    // Generated Arduino multi-file project for TFT
-    val generated = remember(project.id, project.updatedAt, project.config.width, project.config.height, project.config.fps, project.frames.size) {
-        ArduinoCodeGenerator.generateProject(project)
-    }
-
-    // Generated OLED Monochrome firmware code (Adafruit SSD1306 & U8g2)
-    val oledFrames = remember(project.frames, project.config.width, project.config.height) {
-        project.frames.map { f ->
-            val total = project.config.width * project.config.height
-            val px = f.pixels
-            BooleanArray(total) { idx ->
-                if (idx < px.size) {
-                    val p = px[idx]
-                    val r = (p shr 16) and 0xFF
-                    val g = (p shr 8) and 0xFF
-                    val b = p and 0xFF
-                    (0.299f * r + 0.587f * g + 0.114f * b) >= 64f
-                } else false
+    // Live thumbnail preview frame ticker (cycles ONLY selected frames)
+    var previewFrameIdx by remember(project.id, project.frames.size) { mutableIntStateOf(0) }
+    LaunchedEffect(project.id, project.frames.size, project.config.fps) {
+        if (project.frames.size > 1) {
+            var idx = 0
+            while (isActive) {
+                val dur = project.frames.getOrNull(idx)?.durationMs?.toLong()?.coerceIn(40L, 2000L)
+                    ?: (1000L / project.config.fps.coerceAtLeast(1))
+                delay(dur)
+                idx = (idx + 1) % project.frames.size
+                previewFrameIdx = idx
             }
         }
     }
 
-    val oledAdafruitCode = remember(oledFrames, project.config.width, project.config.height, project.config.fps, project.name) {
-        com.lovebot.connect.generateOledFirmwareCode(
-            library = com.lovebot.connect.OledExportLibrary.ADAFRUIT_SSD1306,
-            width = project.config.width,
-            height = project.config.height,
-            fps = project.config.fps,
-            frames = oledFrames,
-            animationName = project.name
-        )
+    val previewFrame = project.frames.getOrNull(previewFrameIdx.coerceIn(0, (project.frames.size - 1).coerceAtLeast(0)))
+    val tftThumbBitmap = remember(
+        previewFrame,
+        project.config.width,
+        project.config.height,
+        isOled,
+        effectiveFormat,
+        project.config.monoFgColor,
+        project.config.monoBgColor
+    ) {
+        if (!isOled && previewFrame != null && project.config.width > 0 && project.config.height > 0) {
+            if (effectiveFormat == StudioPixelFormat.MONOCHROME) {
+                val bools = LbaEngine.argbPixelsToBoolArray(previewFrame.pixels, project.config.width, project.config.height)
+                val monoPixels = IntArray(bools.size) { i ->
+                    if (bools[i]) project.config.monoFgColor else project.config.monoBgColor
+                }
+                Rgb565Engine.pixelsToBitmap(monoPixels, project.config.width, project.config.height)
+            } else {
+                val q = Rgb565Engine.quantizePixelsToRgb565(previewFrame.pixels, false, project.config.width, project.config.height)
+                Rgb565Engine.pixelsToBitmap(q, project.config.width, project.config.height)
+            }
+        } else null
     }
 
-    val oledU8g2Code = remember(oledFrames, project.config.width, project.config.height, project.config.fps, project.name) {
-        com.lovebot.connect.generateOledFirmwareCode(
-            library = com.lovebot.connect.OledExportLibrary.U8G2,
-            width = project.config.width,
-            height = project.config.height,
-            fps = project.config.fps,
-            frames = oledFrames,
-            animationName = project.name
-        )
+    val oledThumbBools = remember(previewFrame, project.config.width, project.config.height, isOled) {
+        if (isOled && previewFrame != null && project.config.width > 0 && project.config.height > 0) {
+            LbaEngine.argbPixelsToBoolArray(previewFrame.pixels, project.config.width, project.config.height)
+        } else BooleanArray(0)
     }
 
-    val currentCodeText = when (selectedCodeTab) {
-        CodeTab.OLED_SSD1306 -> oledAdafruitCode
-        CodeTab.OLED_U8G2 -> oledU8g2Code
-        CodeTab.INO_SKETCH -> generated.inoSource
-        CodeTab.FRAMES_HEADER -> generated.framesHeader
-        CodeTab.CONFIG_HEADER -> generated.configHeader
-        CodeTab.RECEIVER_INO -> generated.receiverFirmware
+    // Regenerate display-specific Arduino C++ firmware ONLY for selected frames
+    val generated = remember(
+        project.id,
+        project.name,
+        project.updatedAt,
+        project.config.tech,
+        project.config.effectivePixelFormat,
+        project.config.monoFgColor,
+        project.config.monoBgColor,
+        project.config.width,
+        project.config.height,
+        project.config.fps,
+        project.config.loop,
+        project.frames
+    ) {
+        if (hasFrames) ArduinoCodeGenerator.generateProject(project) else null
+    }
+
+    val currentCodeText = if (generated == null) {
+        "// No frames selected. Please select at least one frame in Animate."
+    } else {
+        when (selectedCodeTab) {
+            CodeTab.OLED_SSD1306 -> generated.inoSource
+            CodeTab.INO_SKETCH -> generated.inoSource
+            CodeTab.FRAMES_HEADER -> generated.framesHeader
+            CodeTab.CONFIG_HEADER -> generated.configHeader
+            CodeTab.RECEIVER_INO -> generated.receiverFirmware
+        }
+    }
+
+    fun cancelActiveTransfer() {
+        val cancelledMode = lastTransferMode
+        transferToken++
+        transferController.cancel()
+        activeTransferJob?.cancel(CancellationException("Transfer cancelled by user"))
+        activeTransferJob = null
+        isTransferring = false
+        transferProgress = 0f
+        transferStatusText = "$cancelledMode Transfer cancelled."
+        lastTransferResult = TransferProtocol.TransferResult(
+            success = false,
+            wasInterrupted = true,
+            message = "$cancelledMode Transfer cancelled by user"
+        )
+        exportStatusLabel = "⚠ $cancelledMode Cancelled"
+        Toast.makeText(context, "$cancelledMode transfer cancelled", Toast.LENGTH_SHORT).show()
+    }
+
+    fun startWifiTransfer() {
+        if (!hasFrames) {
+            Toast.makeText(context, "Select at least one frame before transferring!", Toast.LENGTH_SHORT).show()
+            return
+        }
+        transferController.cancel()
+        activeTransferJob?.cancel()
+        transferController.reset()
+        val myToken = ++transferToken
+        lastTransferMode = "Wi-Fi"
+        isTransferring = true
+        transferProgress = 0.05f
+        transferStatusText = "Connecting to $espIpAddress..."
+        lastTransferResult = null
+        activeTransferJob = coroutineScope.launch {
+            try {
+                val res = TransferProtocol.transferOverWifiDetailed(
+                    espIp = espIpAddress,
+                    project = project,
+                    controller = transferController,
+                    onProgress = { p, status ->
+                        if (transferToken == myToken) {
+                            transferProgress = p
+                            transferStatusText = status
+                        }
+                    }
+                )
+                if (transferToken == myToken) {
+                    lastTransferResult = res
+                    transferStatusText = res.message
+                    if (res.success) {
+                        exportStatusLabel = "✓ Verified on ${project.config.displayLabel}"
+                        Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                    } else {
+                        exportStatusLabel = if (res.wasInterrupted) "⚠ Wi-Fi Cancelled" else "⚠ Wi-Fi Failed"
+                    }
+                }
+            } catch (_: CancellationException) {
+                if (transferToken == myToken) {
+                    transferStatusText = "Wi-Fi Transfer cancelled."
+                    exportStatusLabel = "⚠ Wi-Fi Cancelled"
+                }
+            } finally {
+                if (transferToken == myToken) {
+                    isTransferring = false
+                    activeTransferJob = null
+                }
+            }
+        }
+    }
+
+    fun startBleTransfer() {
+        if (!hasFrames) {
+            Toast.makeText(context, "Select at least one frame before transferring!", Toast.LENGTH_SHORT).show()
+            return
+        }
+        transferController.cancel()
+        activeTransferJob?.cancel()
+        transferController.reset()
+        val myToken = ++transferToken
+        lastTransferMode = "BLE"
+        isTransferring = true
+        transferProgress = 0.04f
+        val pairedName = prefs.getString("connected_bluetooth_device", null)
+        transferStatusText = "Preparing BLE GATT transfer..."
+        lastTransferResult = null
+        activeTransferJob = coroutineScope.launch {
+            try {
+                val res = TransferProtocol.connectAndTransferOverBle(
+                    context = context,
+                    project = project,
+                    preferredDeviceName = pairedName,
+                    controller = transferController,
+                    onProgress = { p, status ->
+                        if (transferToken == myToken) {
+                            transferProgress = p
+                            transferStatusText = status
+                        }
+                    }
+                )
+                if (transferToken == myToken) {
+                    lastTransferResult = res
+                    transferStatusText = res.message
+                    if (res.success) {
+                        exportStatusLabel = "✓ BLE Verified (${project.config.displayLabel})"
+                        Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                    } else {
+                        exportStatusLabel = if (res.wasInterrupted) "⚠ BLE Cancelled" else "⚠ BLE Not Sent"
+                    }
+                }
+            } catch (_: CancellationException) {
+                if (transferToken == myToken) {
+                    transferStatusText = "BLE Transfer cancelled."
+                    exportStatusLabel = "⚠ BLE Cancelled"
+                }
+            } finally {
+                if (transferToken == myToken) {
+                    isTransferring = false
+                    activeTransferJob = null
+                }
+            }
+        }
     }
 
     Card(
@@ -133,35 +329,224 @@ fun ExportTransferView(
                 .fillMaxWidth()
                 .padding(16.dp)
         ) {
-            // Header
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .background(primaryPurple.copy(alpha = 0.15f), CircleShape),
-                    contentAlignment = Alignment.Center
+            // ------------------------------------------------------------------
+            // TOP HEADER: Thunder symbol + Branding (left) + Animation Selection & Preview Area (right)
+            // ------------------------------------------------------------------
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Existing Thunder Symbol & Export & Transfer Studio Branding (left)
+                Row(
+                    modifier = Modifier.weight(0.95f),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("⚡", fontSize = 16.sp)
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(primaryPurple.copy(alpha = 0.18f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("⚡", fontSize = 17.sp)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = "Export & Transfer Studio",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = primaryPurple,
+                            lineHeight = 17.sp
+                        )
+                        Text(
+                            text = if (isOled) "SSD1306 OLED · Arduino C++" else "ST7789 TFT · Arduino C++",
+                            fontSize = 10.sp,
+                            color = textColor.copy(alpha = 0.7f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Export & Transfer Studio",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = primaryPurple
-                    )
-                    Text(
-                        text = "Arduino IDE C++ Project (TFT_eSPI) · Wi-Fi & BLE Beam",
-                        fontSize = 11.sp,
-                        color = textColor.copy(alpha = 0.7f)
-                    )
+
+                Spacer(Modifier.width(8.dp))
+
+                // Animation Selection & Preview Area (positioned to the RIGHT of the thunder symbol)
+                Box(modifier = Modifier.weight(1.25f)) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isDarkMode) Color(0xFF161022) else Color(0xFFF6F1FF),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (isOled) project.config.phosphorColor.onColor.copy(alpha = 0.7f) else primaryPurple.copy(alpha = 0.6f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showAnimDropdown = true }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            // Live Animation Thumbnail
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.Black)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isOled) project.config.phosphorColor.onColor else Color(0xFF483A5D),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (isOled && oledThumbBools.isNotEmpty()) {
+                                    OledPixelSimulator(
+                                        pixels = oledThumbBools,
+                                        width = project.config.width,
+                                        height = project.config.height,
+                                        phosphorColor = project.config.phosphorColor,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else if (tftThumbBitmap != null) {
+                                    Image(
+                                        bitmap = tftThumbBitmap.asImageBitmap(),
+                                        contentDescription = "Selected animation preview",
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Text("🎬", fontSize = 18.sp)
+                                }
+                            }
+
+                            Spacer(Modifier.width(8.dp))
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                // Selected template / animation name + selector arrow
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = project.name,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = textColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Filled.ArrowDropDown,
+                                        contentDescription = "Select animation",
+                                        tint = primaryPurple,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                // Display type & Pixel format
+                                Text(
+                                    text = "${project.config.displayLabel} · ${effectiveFormat.label}",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isOled) project.config.phosphorColor.onColor else Color(0xFF4EFA9D),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                // Frame count & FPS
+                                Text(
+                                    text = "${project.frames.size} frames · ${project.config.fps} FPS (${project.config.width}×${project.config.height})",
+                                    fontSize = 9.sp,
+                                    color = textColor.copy(alpha = 0.75f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                // Generated code / export status
+                                Text(
+                                    text = exportStatusLabel,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (hasFrames) primaryPurple else Color(0xFFFF8A80),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = showAnimDropdown,
+                        onDismissRequest = { showAnimDropdown = false }
+                    ) {
+                        val candidates = availableAnimations.ifEmpty { listOf(project) }
+                        candidates.forEach { item ->
+                            val isCurrent = item.id == project.id
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = if (isCurrent) "✓ ${item.name}" else item.name,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                            fontSize = 13.sp
+                                        )
+                                        Text(
+                                            text = "${item.config.displayLabel} · ${item.config.effectivePixelFormat.label} · ${item.frames.size}f @ ${item.config.fps} FPS",
+                                            fontSize = 10.sp,
+                                            color = Color.Gray
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showAnimDropdown = false
+                                    onSelectAnimation?.invoke(item)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!hasFrames) {
+                Spacer(Modifier.height(14.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF3A1D24),
+                    border = BorderStroke(1.dp, Color(0xFFFF8A80)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = "No frames selected for code generation",
+                            color = Color(0xFFFF8A80),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Select at least one frame in the Animate timeline before generating Arduino C++ firmware or beaming to LoveBot.",
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 11.sp
+                        )
+                        if (onBackToAnimate != null) {
+                            Spacer(Modifier.height(10.dp))
+                            Button(
+                                onClick = onBackToAnimate,
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryPurple),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Return to Animate & Select Frames", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
                 }
             }
 
             Spacer(Modifier.height(14.dp))
 
-            // Wi-Fi & BLE Transfer Section
+            // ------------------------------------------------------------------
+            // 1. BEAM ANIMATION TO LOVEBOT (Wi-Fi / BLE)
+            // ------------------------------------------------------------------
             Text(
                 text = "1. Beam Animation to LoveBot (Wi-Fi / BLE)",
                 fontSize = 13.sp,
@@ -172,7 +557,10 @@ fun ExportTransferView(
 
             OutlinedTextField(
                 value = espIpAddress,
-                onValueChange = { espIpAddress = it },
+                onValueChange = {
+                    espIpAddress = it
+                    prefs.edit().putString("esp_ip_address", it).apply()
+                },
                 label = { Text("LoveBot ESP32-S3 IP Address") },
                 placeholder = { Text("192.168.4.1 (SoftAP default)") },
                 leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null, tint = primaryPurple) },
@@ -183,44 +571,72 @@ fun ExportTransferView(
 
             Spacer(Modifier.height(10.dp))
 
-            if (isWifiTransferring) {
-                LinearProgressIndicator(
-                    progress = { wifiProgress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(8.dp),
-                    color = primaryPurple
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(wifiStatusText, fontSize = 11.sp, color = primaryPurple, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(10.dp))
+            if (isTransferring || transferStatusText.isNotBlank()) {
+                if (isTransferring) {
+                    LinearProgressIndicator(
+                        progress = { transferProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp),
+                        color = primaryPurple
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = transferStatusText,
+                        fontSize = 11.sp,
+                        color = if (lastTransferResult?.success == false) Color(0xFFFF8A80) else primaryPurple,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (isTransferring) {
+                        OutlinedButton(
+                            onClick = { cancelActiveTransfer() },
+                            border = BorderStroke(1.dp, Color(0xFFFF6B6B)),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "Cancel Transfer",
+                                tint = Color(0xFFFF6B6B),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "Cancel",
+                                fontSize = 11.sp,
+                                color = Color(0xFFFF6B6B),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    } else if (lastTransferResult?.success == false) {
+                        TextButton(
+                            onClick = {
+                                if (lastTransferMode == "BLE") startBleTransfer() else startWifiTransfer()
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Retry", fontSize = 11.sp, color = primaryPurple, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Wi-Fi Beam
                 Button(
-                    onClick = {
-                        isWifiTransferring = true
-                        wifiProgress = 0.05f
-                        wifiStatusText = "Connecting..."
-                        coroutineScope.launch {
-                            val success = TransferProtocol.transferOverWifi(
-                                espIp = espIpAddress,
-                                project = project,
-                                onProgress = { p, status ->
-                                    wifiProgress = p
-                                    wifiStatusText = status
-                                }
-                            )
-                            isWifiTransferring = false
-                            if (success) {
-                                Toast.makeText(context, "Animation streamed to LoveBot TFT! 🚀", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    },
+                    onClick = { startWifiTransfer() },
+                    enabled = !isTransferring && hasFrames,
                     modifier = Modifier
                         .weight(1.2f)
                         .height(44.dp),
@@ -232,11 +648,9 @@ fun ExportTransferView(
                     Text("Beam Wi-Fi", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
 
-                // BLE Beam
                 OutlinedButton(
-                    onClick = {
-                        Toast.makeText(context, "Connecting to LoveBot-TFT-Display via BLE...", Toast.LENGTH_SHORT).show()
-                    },
+                    onClick = { startBleTransfer() },
+                    enabled = !isTransferring && hasFrames,
                     modifier = Modifier
                         .weight(1f)
                         .height(44.dp),
@@ -251,128 +665,29 @@ fun ExportTransferView(
 
             Spacer(Modifier.height(18.dp))
 
-            // File Export Section (ZIP and Raw RGB565)
+            // ------------------------------------------------------------------
+            // 2. ARDUINO C++ FIRMWARE CODE (ONLY ST7789 TFT or LoveBot_OLED.ino SSD1306)
+            // ------------------------------------------------------------------
             Text(
-                text = "2. Project Files Export",
+                text = if (isOled)
+                    "2. LoveBot_OLED.ino (SSD1306 · Arduino C++)"
+                else
+                    "2. Arduino C++ Firmware Code (ST7789 TFT)",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 color = primaryPurple
             )
             Spacer(Modifier.height(8.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                // Export Arduino ZIP
-                OutlinedButton(
-                    onClick = {
-                        try {
-                            val zipFile = ProjectRepository.exportArduinoZip(context, project)
-                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", zipFile)
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/zip"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(sendIntent, "Share Arduino IDE Project ZIP"))
-                        } catch (e: Exception) {
-                            Toast.makeText(context, "Export ZIP error: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, borderColor)
-                ) {
-                    Icon(Icons.Filled.Archive, contentDescription = null, tint = primaryPurple, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Export ZIP", fontSize = 11.sp, color = textColor, fontWeight = FontWeight.Bold)
-                }
-
-                // Export Raw RGB565 BIN
-                OutlinedButton(
-                    onClick = {
-                        try {
-                            val binFile = ProjectRepository.exportRawRgb565Binary(context, project)
-                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", binFile)
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/octet-stream"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(sendIntent, "Share RGB565 Binary File"))
-                        } catch (e: Exception) {
-                            Toast.makeText(context, "Export BIN error: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, borderColor)
-                ) {
-                    Icon(Icons.Filled.DataArray, contentDescription = null, tint = primaryPurple, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Raw BIN", fontSize = 11.sp, color = textColor, fontWeight = FontWeight.Bold)
-                }
-
-                // Export Animated GIF (.gif)
-                OutlinedButton(
-                    onClick = {
-                        try {
-                            val gifBytes = GifEncoder.encodeAnimationFrames(
-                                frames = project.frames,
-                                width = project.config.width,
-                                height = project.config.height,
-                                loop = project.config.loop
-                            )
-                            val cacheFile = File(context.cacheDir, "${project.name.ifBlank { "lovebot_animation" }}.gif")
-                            cacheFile.writeBytes(gifBytes)
-                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", cacheFile)
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "image/gif"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(sendIntent, "Share Animated GIF"))
-                        } catch (e: Exception) {
-                            Toast.makeText(context, "Export GIF error: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, Color(0xFF00E5FF))
-                ) {
-                    Icon(Icons.Filled.Gif, contentDescription = null, tint = primaryPurple, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Export GIF", fontSize = 11.sp, color = textColor, fontWeight = FontWeight.Bold)
-                }
-            }
-
-            Spacer(Modifier.height(18.dp))
-
-            // Code Preview Section with Tabs
-            Text(
-                text = "3. Arduino C++ Firmware Code",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = primaryPurple
-            )
-            Spacer(Modifier.height(8.dp))
-
-            // Tabs
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                CodeTab.entries.forEach { tab ->
+                availableTabs.forEach { tab ->
                     val isSel = selectedCodeTab == tab
+                    val dynamicBadge = if (tab == CodeTab.FRAMES_HEADER) effectiveFormat.label else tab.badge
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = if (isSel) primaryPurple else (if (isDarkMode) Color(0xFF332746) else Color(0xFFEDE3FD)),
@@ -395,7 +710,7 @@ fun ExportTransferView(
                                 color = if (isSel) Color.White.copy(alpha = 0.25f) else primaryPurple.copy(alpha = 0.2f)
                             ) {
                                 Text(
-                                    text = tab.badge,
+                                    text = dynamicBadge,
                                     fontSize = 9.sp,
                                     color = if (isSel) Color.White else primaryPurple,
                                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
@@ -408,11 +723,10 @@ fun ExportTransferView(
 
             Spacer(Modifier.height(10.dp))
 
-            // Code Box
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(240.dp)
+                    .height(260.dp)
                     .background(Color(0xFF140F20), RoundedCornerShape(14.dp))
                     .border(1.dp, Color(0xFF3B2D54), RoundedCornerShape(14.dp))
                     .padding(12.dp)
@@ -427,7 +741,7 @@ fun ExportTransferView(
                         text = currentCodeText,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
-                        color = Color(0xFF80FFEA),
+                        color = if (isOled) project.config.phosphorColor.onColor else Color(0xFF80FFEA),
                         lineHeight = 16.sp
                     )
                 }
@@ -435,19 +749,24 @@ fun ExportTransferView(
 
             Spacer(Modifier.height(12.dp))
 
-            // 1-Click Copy Code
             Button(
                 onClick = {
+                    if (!hasFrames) {
+                        Toast.makeText(context, "Select at least one frame first!", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
                     clipboardManager.setText(AnnotatedString(currentCodeText))
+                    exportStatusLabel = "✓ Copied ${selectedCodeTab.title}"
                     Toast.makeText(context, "${selectedCodeTab.title} copied to clipboard! 📋", Toast.LENGTH_SHORT).show()
                 },
+                enabled = hasFrames,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = primaryPurple)
             ) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Copy Active Tab Code (1-Click)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Copy ${selectedCodeTab.title} (Arduino C++)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
     }

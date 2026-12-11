@@ -12,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -21,7 +22,6 @@ import androidx.compose.ui.unit.sp
 import com.lovebot.connect.studio.engine.Rgb565Engine
 import com.lovebot.connect.studio.model.AnimationFrame
 import com.lovebot.connect.studio.model.DisplayConfig
-import java.util.UUID
 
 @Composable
 fun TimelineEditorView(
@@ -35,9 +35,14 @@ fun TimelineEditorView(
     onMoveFrame: (fromIndex: Int, toIndex: Int) -> Unit,
     onUpdateDuration: (frameIndex: Int, durationMs: Int) -> Unit,
     modifier: Modifier = Modifier,
-    isDarkMode: Boolean = true
+    isDarkMode: Boolean = true,
+    selectedFrameIds: Set<String> = frames.map { it.id }.toSet(),
+    onToggleFrameSelection: ((String) -> Unit)? = null,
+    onSelectAllFrames: (() -> Unit)? = null,
+    onDeselectAllFrames: (() -> Unit)? = null
 ) {
     val primaryPurple = Color(0xFF6745A5)
+    val selectedGlow = Color(0xFF00E5D0)
     val cardBg = if (isDarkMode) Color(0xFF261E33) else Color.White
     val borderColor = if (isDarkMode) Color(0xFF483A5D) else Color(0xFFE2D6F5)
     val textColor = if (isDarkMode) Color.White else Color(0xFF302342)
@@ -53,6 +58,8 @@ fun TimelineEditorView(
 
     var showDurationDialog by remember { mutableStateOf(false) }
     var selectedFrameDurationInput by remember { mutableStateOf("100") }
+
+    val selectedCount = frames.count { it.id in selectedFrameIds }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -166,7 +173,64 @@ fun TimelineEditorView(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            // Selection Toolbar: Selected count + Select All / Deselect All
+            if (onToggleFrameSelection != null || onSelectAllFrames != null || onDeselectAllFrames != null) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            if (isDarkMode) Color(0xFF191324) else Color(0xFFF3ECFE),
+                            RoundedCornerShape(10.dp)
+                        )
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (selectedCount == 0)
+                            "⚠ 0 / ${frames.size} selected (pick ≥1)"
+                        else
+                            "✓ $selectedCount / ${frames.size} frames selected for code",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (selectedCount == 0) Color(0xFFFF8A80) else selectedGlow
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = primaryPurple.copy(alpha = 0.25f),
+                            border = BorderStroke(1.dp, primaryPurple),
+                            modifier = Modifier.clickable { onSelectAllFrames?.invoke() }
+                        ) {
+                            Text(
+                                text = "Select All",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isDarkMode) Color.White else primaryPurple,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.Transparent,
+                            border = BorderStroke(1.dp, borderColor),
+                            modifier = Modifier.clickable { onDeselectAllFrames?.invoke() }
+                        ) {
+                            Text(
+                                text = "Deselect All",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = textColor.copy(alpha = 0.85f),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
 
             // Horizontal Scrollable Thumbnail Strip
             LazyRow(
@@ -175,74 +239,139 @@ fun TimelineEditorView(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(horizontal = 4.dp)
             ) {
-                itemsIndexed(frames) { idx, frame ->
-                    val isSelected = idx == activeFrameIndex
+                itemsIndexed(frames, key = { idx, f -> "${f.id}_$idx" }) { idx, frame ->
+                    val isActive = idx == activeFrameIndex
+                    val isChecked = frame.id in selectedFrameIds
                     val frameBitmap = remember(frame.pixels, config.width, config.height) {
                         Rgb565Engine.pixelsToBitmap(frame.pixels, config.width, config.height)
                     }
 
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isChecked) {
+                            if (isDarkMode) Color(0xFF2D2140) else Color(0xFFF3EBFF)
+                        } else Color.Transparent,
+                        border = BorderStroke(
+                            width = if (isChecked) 1.5.dp else 1.dp,
+                            color = when {
+                                isChecked && isActive -> selectedGlow
+                                isChecked -> primaryPurple
+                                else -> borderColor.copy(alpha = 0.45f)
+                            }
+                        ),
                         modifier = Modifier
-                            .width(64.dp)
-                            .clickable { onFrameSelect(idx) }
+                            .width(74.dp)
+                            .alpha(if (isChecked) 1f else 0.55f)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black)
-                                .border(
-                                    width = if (isSelected) 2.5.dp else 1.dp,
-                                    color = if (isSelected) primaryPurple else borderColor,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                                .padding(4.dp),
-                            contentAlignment = Alignment.Center
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(4.dp)
                         ) {
-                            Image(
-                                bitmap = frameBitmap.asImageBitmap(),
-                                contentDescription = "Frame $idx",
-                                modifier = Modifier.fillMaxSize()
-                            )
-
-                            // Frame Index Badge
-                            Surface(
-                                color = if (isSelected) primaryPurple else Color.Black.copy(alpha = 0.7f),
-                                shape = CircleShape,
+                            // Top Checkbox / Selection Control Row above every frame thumbnail
+                            Row(
                                 modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .size(18.dp)
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        onToggleFrameSelection?.invoke(frame.id)
+                                    }
+                                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "${idx + 1}",
-                                        color = Color.White,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isChecked) selectedGlow else Color.Transparent)
+                                        .border(
+                                            width = 1.5.dp,
+                                            color = if (isChecked) selectedGlow else Color.Gray,
+                                            shape = RoundedCornerShape(4.dp)
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isChecked) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = "Selected Frame ${idx + 1}",
+                                            tint = Color(0xFF0A1214),
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                }
+
+                                Text(
+                                    text = "#${idx + 1}",
+                                    color = if (isChecked) textColor else Color.Gray,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            Spacer(Modifier.height(4.dp))
+
+                            // Frame Thumbnail (tap to preview/edit frame)
+                            Box(
+                                modifier = Modifier
+                                    .size(62.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.Black)
+                                    .border(
+                                        width = if (isActive) 2.dp else 1.dp,
+                                        color = if (isActive) selectedGlow else borderColor,
+                                        shape = RoundedCornerShape(10.dp)
                                     )
+                                    .clickable { onFrameSelect(idx) }
+                                    .padding(3.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    bitmap = frameBitmap.asImageBitmap(),
+                                    contentDescription = "Frame ${idx + 1}",
+                                    modifier = Modifier.fillMaxSize()
+                                )
+
+                                if (isActive) {
+                                    Surface(
+                                        color = primaryPurple,
+                                        shape = CircleShape,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .size(14.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.PlayArrow,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(10.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
 
-                        Spacer(Modifier.height(4.dp))
+                            Spacer(Modifier.height(4.dp))
 
-                        // Duration Badge
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = if (isSelected) primaryPurple.copy(alpha = 0.2f) else Color.Transparent,
-                            modifier = Modifier.clickable {
-                                selectedFrameDurationInput = frame.durationMs.toString()
-                                showDurationDialog = true
+                            // Duration Badge
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (isActive) primaryPurple.copy(alpha = 0.25f) else Color.Transparent,
+                                modifier = Modifier.clickable {
+                                    onFrameSelect(idx)
+                                    selectedFrameDurationInput = frame.durationMs.toString()
+                                    showDurationDialog = true
+                                }
+                            ) {
+                                Text(
+                                    text = "${frame.durationMs}ms",
+                                    fontSize = 10.sp,
+                                    color = if (isActive) primaryPurple else textColor.copy(alpha = 0.75f),
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                )
                             }
-                        ) {
-                            Text(
-                                text = "${frame.durationMs}ms",
-                                fontSize = 10.sp,
-                                color = if (isSelected) primaryPurple else textColor.copy(alpha = 0.7f),
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                            )
                         }
                     }
                 }

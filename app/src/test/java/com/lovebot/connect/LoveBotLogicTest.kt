@@ -13,11 +13,26 @@ import com.lovebot.connect.studio.engine.TransferProtocol
 import com.lovebot.connect.studio.model.AnimationFrame
 import com.lovebot.connect.studio.model.AnimationProject
 import com.lovebot.connect.studio.model.DisplayConfig
+import com.lovebot.connect.studio.model.StudioPixelFormat
 import com.lovebot.connect.studio.templates.TemplateGalleryData
+import com.lovebot.connect.studio.ui.CodeTab
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 class LoveBotLogicTest {
 
@@ -578,6 +593,521 @@ class LoveBotLogicTest {
         assertTrue(code.contains("#define FRAME_COUNT     5"))
         assertTrue(code.contains("tft.pushImageDMA("))
         assertTrue(code.contains("lovebot_face_frame_0[] PROGMEM"))
+    }
+
+    // ============================================================
+    // MIGRATED FACE EXPRESSIONS, TURQUOISE GLOW, DISPLAY-SPECIFIC CODE & LBA TESTS
+    // ============================================================
+
+    @Test
+    fun testMigratedFaceExpressionTemplates_allNinePreserveArtworkAndTiming() {
+        val expectedNames = listOf(
+            "Blink", "Look Left", "Look Right", "Look Up", "Look Down",
+            "Happy", "Sad", "Angry", "Sleeping"
+        )
+        val exprTemplates = TemplateGalleryData.FACE_EXPRESSION_TEMPLATES
+        assertEquals(9, exprTemplates.size)
+        expectedNames.forEach { name ->
+            val tmpl = exprTemplates.firstOrNull { it.name == name }
+            assertNotNull("Missing migrated expression template: $name", tmpl)
+            assertTrue("All templates must contain $name", TemplateGalleryData.TEMPLATES.any { it.name == name })
+            val proj = tmpl!!.toProject(tmpl.nativeWidth, tmpl.nativeHeight)
+            assertEquals(120, proj.config.width)
+            assertEquals(60, proj.config.height)
+            assertTrue(proj.frames.isNotEmpty())
+        }
+
+        // Verify Blink timing & frame order match PixelMatrixFaceData exactly
+        val rawBlink = PixelMatrixFaceData.generateBlinkAnimation(120, 60)
+        val tmplBlink = exprTemplates.first { it.name == "Blink" }.toProject(120, 60)
+        assertEquals(rawBlink.size, tmplBlink.frames.size)
+        for (i in rawBlink.indices) {
+            assertEquals(rawBlink[i].durationMs, tmplBlink.frames[i].durationMs)
+            assertArrayEquals(rawBlink[i].pixels, tmplBlink.frames[i].pixels)
+        }
+    }
+
+    @Test
+    fun testOledPhosphorColor_includesTurquoiseAndPreservesExisting() {
+        val titles = OledPhosphorColor.entries.map { it.name }
+        assertTrue(titles.contains("TURQUOISE"))
+        assertTrue(titles.contains("CYAN_BLUE"))
+        assertTrue(titles.contains("PURE_WHITE"))
+        assertTrue(titles.contains("AMBER_ORANGE"))
+        assertTrue(titles.contains("EMERALD_GREEN"))
+        assertTrue(titles.contains("YELLOW_BLUE"))
+        assertEquals(Color(0xFF00E5D0), OledPhosphorColor.TURQUOISE.onColor)
+    }
+
+    @Test
+    fun testArduinoCodeGenerator_strictDisplayIsolation_tftVsOled() {
+        val w = 128
+        val h = 64
+        val frame0 = AnimationFrame(durationMs = 120, pixels = IntArray(w * h) { 0xFF00E5FF.toInt() })
+        val frame1 = AnimationFrame(durationMs = 250, pixels = IntArray(w * h) { 0xFF000000.toInt() })
+
+        // 1. TFT RGB565: ST7789 only, NO SSD1306/U8g2
+        val tftRgbProj = AnimationProject(
+            name = "Bot_TFT_RGB",
+            config = DisplayConfig(
+                tech = DisplayTech.TFT_COLOR,
+                pixelFormat = StudioPixelFormat.RGB565,
+                width = w,
+                height = h,
+                fps = 12
+            ),
+            frames = listOf(frame0, frame1)
+        )
+        val genTftRgb = ArduinoCodeGenerator.generateProject(tftRgbProj)
+        assertTrue(genTftRgb.inoSource.contains("#include <TFT_eSPI.h>"))
+        assertTrue(genTftRgb.inoSource.contains("tft.pushImage("))
+        assertTrue(genTftRgb.configHeader.contains("#define DISPLAY_TYPE    \"ST7789\""))
+        assertTrue(genTftRgb.configHeader.contains("#define PIXEL_FORMAT    \"RGB565\""))
+        assertTrue(genTftRgb.framesHeader.contains("frame_delays_ms[2]"))
+        assertTrue(genTftRgb.framesHeader.contains("120, 250"))
+        assertFalse(genTftRgb.inoSource.contains("SSD1306"))
+        assertFalse(genTftRgb.configHeader.contains("SSD1306"))
+        assertFalse(genTftRgb.receiverFirmware.contains("Adafruit_SSD1306"))
+
+        // 2. TFT Monochrome: ST7789 drawBitmap + configurable FG/BG, NO SSD1306
+        val tftMonoProj = tftRgbProj.copy(
+            name = "Bot_TFT_Mono",
+            config = tftRgbProj.config.copy(
+                pixelFormat = StudioPixelFormat.MONOCHROME,
+                monoFgColor = 0xFF00E5D0.toInt(),
+                monoBgColor = 0xFF000000.toInt()
+            )
+        )
+        val genTftMono = ArduinoCodeGenerator.generateProject(tftMonoProj)
+        assertTrue(genTftMono.inoSource.contains("tft.drawBitmap("))
+        assertTrue(genTftMono.configHeader.contains("#define PIXEL_FORMAT    \"MONOCHROME_1BIT\""))
+        assertTrue(genTftMono.configHeader.contains("#define MONO_FG_COLOR"))
+        assertTrue(genTftMono.framesHeader.contains("const uint8_t Bot_TFT_Mono_frame_0[] PROGMEM"))
+        assertFalse(genTftMono.inoSource.contains("SSD1306"))
+        assertFalse(genTftMono.receiverFirmware.contains("Adafruit_SSD1306"))
+
+        // 3. OLED Monochrome: SSD1306 + U8g2 only, NO ST7789 / TFT_eSPI
+        val oledProj = AnimationProject(
+            name = "Bot_OLED",
+            config = DisplayConfig(
+                tech = DisplayTech.OLED_MONO,
+                driver = "SSD1306",
+                phosphorColor = OledPhosphorColor.TURQUOISE,
+                pixelFormat = StudioPixelFormat.MONOCHROME,
+                width = w,
+                height = h,
+                fps = 15
+            ),
+            frames = listOf(frame0, frame1)
+        )
+        val genOled = ArduinoCodeGenerator.generateProject(oledProj)
+        assertTrue(genOled.inoSource.contains("#include <Adafruit_SSD1306.h>"))
+        assertTrue(genOled.inoSource.contains("display.drawBitmap("))
+        assertTrue(genOled.u8g2Source.contains("#include <U8g2lib.h>"))
+        assertTrue(genOled.configHeader.contains("#define DISPLAY_TYPE    \"SSD1306\""))
+        assertTrue(genOled.framesHeader.contains("120, 250"))
+        assertTrue(genOled.receiverFirmware.contains("LoveBot-OLED-Display"))
+        assertFalse(genOled.inoSource.contains("TFT_eSPI"))
+        assertFalse(genOled.inoSource.contains("ST7789"))
+        assertFalse(genOled.configHeader.contains("ST7789"))
+        assertFalse(genOled.receiverFirmware.contains("TFT_eSPI"))
+    }
+
+    @Test
+    fun testLbaEngine_buildStudioLbaBinary_roundTripsMetadata() {
+        val w = 32
+        val h = 16
+        val oledProj = AnimationProject(
+            name = "OledMeta",
+            config = DisplayConfig(
+                tech = DisplayTech.OLED_MONO,
+                pixelFormat = StudioPixelFormat.MONOCHROME,
+                width = w,
+                height = h,
+                fps = 24,
+                loop = true,
+                monoFgColor = 0xFF00E5D0.toInt(),
+                monoBgColor = 0xFF000000.toInt()
+            ),
+            frames = listOf(
+                AnimationFrame(durationMs = 80, pixels = IntArray(w * h) { 0xFFFFFFFF.toInt() }),
+                AnimationFrame(durationMs = 160, pixels = IntArray(w * h) { 0xFF000000.toInt() })
+            )
+        )
+        val bytes = LbaEngine.buildStudioLbaBinary(oledProj)
+        val parsed = LbaEngine.parseStudioLbaHeader(bytes)
+        assertNotNull(parsed)
+        assertEquals(3, parsed!!.version)
+        assertEquals(w, parsed.width)
+        assertEquals(h, parsed.height)
+        assertEquals(24, parsed.fps)
+        assertTrue(parsed.isOled)
+        assertTrue(parsed.loop)
+        assertEquals(StudioPixelFormat.MONOCHROME, parsed.pixelFormat)
+        assertEquals(1, parsed.bitsPerPixel)
+        assertEquals(2, parsed.frameCount)
+        assertEquals(((w + 7) / 8) * h, parsed.frameSizeBytes)
+        assertEquals(listOf(80, 160), parsed.frameDelaysMs)
+    }
+
+    @Test
+    fun testTransferProtocol_oledMonochromePacketStream_setsDisplayAndFormatFlags() {
+        val w = 16
+        val h = 8
+        val oledProj = AnimationProject(
+            name = "OledStream",
+            config = DisplayConfig(
+                tech = DisplayTech.OLED_MONO,
+                pixelFormat = StudioPixelFormat.MONOCHROME,
+                width = w,
+                height = h,
+                fps = 10,
+                loop = true
+            ),
+            frames = listOf(
+                AnimationFrame(pixels = IntArray(w * h) { 0xFFFFFFFF.toInt() }),
+                AnimationFrame(pixels = IntArray(w * h) { 0xFF000000.toInt() })
+            )
+        )
+        val packets = TransferProtocol.buildPacketStream(oledProj)
+        assertTrue(packets.size >= 3)
+        val start = ByteBuffer.wrap(packets.first()).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals('L'.code.toByte(), start.get())
+        assertEquals('B'.code.toByte(), start.get())
+        assertEquals('S'.code.toByte(), start.get())
+        assertEquals('T'.code.toByte(), start.get())
+        assertEquals(16.toShort(), start.short) // width
+        assertEquals(8.toShort(), start.short)  // height
+        assertEquals(10.toByte(), start.get())   // fps
+        assertEquals(2.toShort(), start.short)  // frameCount
+        assertEquals(32, start.int)             // totalBytes = 2 frames * (16/8)*8 = 32
+        start.int                               // crc
+        start.short                             // totalChunks
+        assertEquals(1.toByte(), start.get())   // displayTech = 1 (OLED)
+        assertEquals(0.toByte(), start.get())   // pixelFormat = 0 (Monochrome)
+        assertEquals(1.toByte(), start.get())   // loop flag = 1
+
+        // Also check CodeTab filtering (only Arduino C++ TFT or Arduino C++ SSD1306 OLED)
+        val oledTabs = CodeTab.availableFor(DisplayTech.OLED_MONO)
+        assertEquals(
+            listOf(CodeTab.OLED_SSD1306, CodeTab.FRAMES_HEADER, CodeTab.CONFIG_HEADER, CodeTab.RECEIVER_INO),
+            oledTabs
+        )
+
+        val tftTabs = CodeTab.availableFor(DisplayTech.TFT_COLOR)
+        assertEquals(
+            listOf(CodeTab.INO_SKETCH, CodeTab.FRAMES_HEADER, CodeTab.CONFIG_HEADER, CodeTab.RECEIVER_INO),
+            tftTabs
+        )
+    }
+
+    @Test
+    fun testAllAnimationSources_templatesExpressionsUserFramesAndGif_generateTftAndOledCode() {
+        // 1. Every predefined template generates valid TFT (ST7789) and OLED (SSD1306) C++ firmware
+        assertTrue("Template gallery must not be empty", TemplateGalleryData.TEMPLATES.isNotEmpty())
+        for (tmpl in TemplateGalleryData.TEMPLATES) {
+            val w = 32
+            val h = 16
+            val base = tmpl.toProject(targetWidth = w, targetHeight = h)
+            assertTrue("Template ${tmpl.name} must produce frames", base.frames.isNotEmpty())
+
+            val tftProj = base.copy(
+                config = base.config.copy(
+                    tech = DisplayTech.TFT_COLOR,
+                    pixelFormat = StudioPixelFormat.RGB565
+                )
+            )
+            val tftGen = ArduinoCodeGenerator.generateProject(tftProj)
+            assertTrue("${tmpl.name} TFT must include ST7789", tftGen.configHeader.contains("#define DISPLAY_TYPE    \"ST7789\""))
+            assertFalse("${tmpl.name} TFT must not include SSD1306", tftGen.inoSource.contains("SSD1306"))
+
+            val oledProj = base.copy(
+                config = base.config.copy(
+                    tech = DisplayTech.OLED_MONO,
+                    pixelFormat = StudioPixelFormat.MONOCHROME,
+                    phosphorColor = OledPhosphorColor.TURQUOISE
+                )
+            )
+            val oledGen = ArduinoCodeGenerator.generateProject(oledProj)
+            assertTrue("${tmpl.name} OLED must include SSD1306", oledGen.inoSource.contains("Adafruit_SSD1306.h"))
+            assertFalse("${tmpl.name} OLED must not include TFT_eSPI", oledGen.inoSource.contains("TFT_eSPI"))
+        }
+
+        // 2. Customized expression (e.g. Happy + custom timing/pixels)
+        val happyTmpl = TemplateGalleryData.TEMPLATES.first { it.name == "Happy" }
+        val customExpr = happyTmpl.toProject(targetWidth = 64, targetHeight = 32).let { proj ->
+            val modifiedFrames = proj.frames.mapIndexed { idx, f ->
+                f.copy(durationMs = 95 + idx * 15)
+            }
+            proj.copy(name = "CustomHappy", frames = modifiedFrames)
+        }
+        val exprOled = ArduinoCodeGenerator.generateProject(
+            customExpr.copy(config = customExpr.config.copy(tech = DisplayTech.OLED_MONO, pixelFormat = StudioPixelFormat.MONOCHROME))
+        )
+        assertTrue(exprOled.framesHeader.contains("#define FRAME_COUNT     ${customExpr.frames.size}") || exprOled.configHeader.contains("#define FRAME_COUNT     ${customExpr.frames.size}"))
+        assertTrue(exprOled.framesHeader.contains("95"))
+
+        // 3. User-created frames (hand-drawn pixel arrays)
+        val w = 16
+        val h = 16
+        val userFrames = listOf(
+            AnimationFrame(id = "u1", durationMs = 110, pixels = IntArray(w * h) { 0xFFFF0000.toInt() }),
+            AnimationFrame(id = "u2", durationMs = 220, pixels = IntArray(w * h) { 0xFF00FF00.toInt() })
+        )
+        val userProj = AnimationProject(
+            name = "UserArt",
+            config = DisplayConfig(tech = DisplayTech.TFT_COLOR, pixelFormat = StudioPixelFormat.RGB565, width = w, height = h),
+            frames = userFrames
+        )
+        val userGen = ArduinoCodeGenerator.generateProject(userProj)
+        assertTrue(userGen.framesHeader.contains("UserArt_frame_0"))
+        assertTrue(userGen.framesHeader.contains("UserArt_frame_1"))
+        assertTrue(userGen.framesHeader.contains("110, 220"))
+
+        // 4. Imported GIF animation (GIF89a encode -> decode -> TFT/OLED code generation)
+        val gifBytes = GifEncoder.encodeAnimationFrames(userFrames, w, h, loop = true)
+        assertTrue(gifBytes.isNotEmpty())
+        val decoded = GifDecoder.decodeToFrames(gifBytes)
+        assertEquals(2, decoded.size)
+        val gifProj = AnimationProject(
+            name = "ImportedGif",
+            config = DisplayConfig(tech = DisplayTech.OLED_MONO, pixelFormat = StudioPixelFormat.MONOCHROME, width = w, height = h),
+            frames = decoded.map { AnimationFrame(durationMs = it.durationMs, pixels = it.pixels) }
+        )
+        val gifGen = ArduinoCodeGenerator.generateProject(gifProj)
+        assertTrue(gifGen.inoSource.contains("Adafruit_SSD1306"))
+        assertTrue(gifGen.configHeader.contains("#define FRAME_COUNT     2"))
+    }
+
+    @Test
+    fun testIndividualFrameSelection_preservesOrderAndTimingAndExcludesUnselected() {
+        val w = 8
+        val h = 8
+        val f0 = AnimationFrame(id = "f0", durationMs = 111, pixels = IntArray(w * h) { 0xFFFF0000.toInt() }) // Red -> 0xF800
+        val f1 = AnimationFrame(id = "f1", durationMs = 222, pixels = IntArray(w * h) { 0xFF00FF00.toInt() }) // Green -> 0x07E0 (unselected)
+        val f2 = AnimationFrame(id = "f2", durationMs = 333, pixels = IntArray(w * h) { 0xFF0000FF.toInt() }) // Blue -> 0x001F
+        val f3 = AnimationFrame(id = "f3", durationMs = 444, pixels = IntArray(w * h) { 0xFFFFFFFF.toInt() }) // White -> 0xFFFF (unselected)
+
+        val fullProject = AnimationProject(
+            name = "SelectTest",
+            config = DisplayConfig(tech = DisplayTech.TFT_COLOR, pixelFormat = StudioPixelFormat.RGB565, width = w, height = h),
+            frames = listOf(f0, f1, f2, f3)
+        )
+
+        // Single selected frame
+        val singleProj = fullProject.withSelectedFrames(setOf("f2"))
+        assertEquals(1, singleProj.frames.size)
+        assertEquals("f2", singleProj.frames.first().id)
+        val singleGen = ArduinoCodeGenerator.generateProject(singleProj)
+        assertTrue(singleGen.configHeader.contains("#define FRAME_COUNT     1"))
+        assertTrue(singleGen.framesHeader.contains("333"))
+        assertFalse(singleGen.framesHeader.contains("111"))
+        assertFalse(singleGen.framesHeader.contains("222"))
+        assertFalse(singleGen.framesHeader.contains("0xF800"))
+
+        // Multiple non-contiguous selected frames (f0 & f2, order reversed in Set still preserves timeline order!)
+        val multiProj = fullProject.withSelectedFrames(linkedSetOf("f2", "f0"))
+        assertEquals(listOf("f0", "f2"), multiProj.frames.map { it.id })
+        val multiGen = ArduinoCodeGenerator.generateProject(multiProj)
+        assertTrue(multiGen.configHeader.contains("#define FRAME_COUNT     2"))
+        assertTrue(multiGen.framesHeader.contains("frame_delays_ms[2] PROGMEM"))
+        assertTrue(multiGen.framesHeader.contains("111, 333"))
+        assertFalse(multiGen.framesHeader.contains("222"))
+        assertFalse(multiGen.framesHeader.contains("444"))
+        assertFalse(multiGen.framesHeader.contains("0x07E0"))
+        assertFalse(multiGen.framesHeader.contains("SelectTest_frame_2"))
+
+        // Select All
+        val allProj = fullProject.withSelectedFrames(fullProject.frames.map { it.id }.toSet())
+        assertEquals(4, allProj.frames.size)
+        val allGen = ArduinoCodeGenerator.generateProject(allProj)
+        assertTrue(allGen.configHeader.contains("#define FRAME_COUNT     4"))
+        assertTrue(allGen.framesHeader.contains("111, 222, 333, 444"))
+
+        // Deselect All
+        val noneProj = fullProject.withSelectedFrames(emptySet())
+        assertTrue(noneProj.frames.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testTransferProtocol_cancelWifiAndBle_abortsCleanlyAndNotifies() = runBlocking {
+        val mainDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val w = 16
+            val h = 8
+            val proj = AnimationProject(
+                name = "CancelTest",
+                config = DisplayConfig(
+                    tech = DisplayTech.TFT_COLOR,
+                    pixelFormat = StudioPixelFormat.RGB565,
+                    width = w,
+                    height = h,
+                    fps = 12
+                ),
+                frames = List(6) { idx ->
+                    AnimationFrame(durationMs = 80, pixels = IntArray(w * h) { if (idx % 2 == 0) 0xFFFFFFFF.toInt() else 0xFF000000.toInt() })
+                }
+            )
+
+            // 1. Test TransferController unit behavior
+            val ctrl = TransferProtocol.TransferController()
+            val abortCalled = AtomicBoolean(false)
+            ctrl.registerAbort { abortCalled.set(true) }
+            assertFalse(ctrl.isCancelled)
+            ctrl.cancel()
+            assertTrue(ctrl.isCancelled)
+            // Wait briefly for IO coroutine abort callback
+            val deadline = System.currentTimeMillis() + 1500L
+            while (!abortCalled.get() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            assertTrue("Abort action should fire when cancelled", abortCalled.get())
+            ctrl.reset()
+            assertFalse(ctrl.isCancelled)
+
+            // 2. Test Wi-Fi transfer cancellation mid-connection against local ServerSocket
+            val uploadConnected = CountDownLatch(1)
+            val abortEndpointHit = CountDownLatch(1)
+            val server = ServerSocket(0)
+            val serverPort = server.localPort
+            val serverThread = thread(isDaemon = true) {
+                try {
+                    while (!server.isClosed) {
+                        val sock = try { server.accept() } catch (_: Exception) { break }
+                        thread(isDaemon = true) {
+                            try {
+                                val reader = sock.getInputStream().bufferedReader()
+                                val firstLine = reader.readLine() ?: ""
+                                if (firstLine.contains("/upload/abort")) {
+                                    abortEndpointHit.countDown()
+                                    sock.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".toByteArray())
+                                    sock.close()
+                                } else {
+                                    uploadConnected.countDown()
+                                    // Hold socket open without responding so client blocks on responseCode until cancelled
+                                    Thread.sleep(4000)
+                                    sock.close()
+                                }
+                            } catch (_: Exception) {
+                                try { sock.close() } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            try {
+                // 2a. Cancelling via TransferController returns TransferResult(wasInterrupted = true) and hits /upload/abort
+                val wifiController = TransferProtocol.TransferController()
+                var lastProgressStatus = ""
+                var result: TransferProtocol.TransferResult? = null
+                val job = launch(Dispatchers.IO) {
+                    result = TransferProtocol.transferOverWifiDetailed(
+                        espIp = "127.0.0.1",
+                        port = serverPort,
+                        project = proj,
+                        controller = wifiController,
+                        onProgress = { _, status -> lastProgressStatus = status }
+                    )
+                }
+
+                assertTrue("Server should receive /upload connection", uploadConnected.await(3, TimeUnit.SECONDS))
+                Thread.sleep(100)
+                wifiController.cancel()
+                job.join()
+
+                val finalResult = result
+                assertNotNull("Controller cancel must return TransferResult cleanly", finalResult)
+                assertFalse("Cancelled transfer must not succeed", finalResult!!.success)
+                assertTrue("Cancelled transfer must report wasInterrupted = true", finalResult.wasInterrupted)
+                assertTrue(
+                    "Status should mention cancelled",
+                    lastProgressStatus.contains("cancel", ignoreCase = true) ||
+                        finalResult.message.contains("cancel", ignoreCase = true)
+                )
+                assertTrue("ESP32 /upload/abort should be called when bytes were sent", abortEndpointHit.await(2, TimeUnit.SECONDS))
+
+                // 2b. Cancelling via coroutine Job.cancel() also aborts blocking I/O immediately and notifies onProgress
+                val jobCancelConnected = CountDownLatch(1)
+                val jobAbortHit = CountDownLatch(1)
+                // Reuse server by adding a quick second connection check via a fresh server socket
+                val server2 = ServerSocket(0)
+                val port2 = server2.localPort
+                val server2Thread = thread(isDaemon = true) {
+                    try {
+                        while (!server2.isClosed) {
+                            val sock = try { server2.accept() } catch (_: Exception) { break }
+                            thread(isDaemon = true) {
+                                try {
+                                    val firstLine = sock.getInputStream().bufferedReader().readLine() ?: ""
+                                    if (firstLine.contains("/upload/abort")) {
+                                        jobAbortHit.countDown()
+                                        sock.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".toByteArray())
+                                        sock.close()
+                                    } else {
+                                        jobCancelConnected.countDown()
+                                        Thread.sleep(4000)
+                                        sock.close()
+                                    }
+                                } catch (_: Exception) {
+                                    try { sock.close() } catch (_: Exception) {}
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+                try {
+                    var jobCancelStatus = ""
+                    var caughtCancel = false
+                    val job2 = launch(Dispatchers.IO) {
+                        try {
+                            val r = TransferProtocol.transferOverWifiDetailed(
+                                espIp = "127.0.0.1",
+                                port = port2,
+                                project = proj,
+                                controller = null,
+                                onProgress = { _, status -> jobCancelStatus = status }
+                            )
+                            caughtCancel = !r.success && r.wasInterrupted
+                        } catch (_: CancellationException) {
+                            caughtCancel = true
+                        }
+                    }
+                    assertTrue(jobCancelConnected.await(3, TimeUnit.SECONDS))
+                    Thread.sleep(100)
+                    job2.cancel(CancellationException("User cancelled job"))
+                    job2.join()
+                    assertTrue("Job.cancel() must interrupt transfer cleanly", caughtCancel)
+                    assertTrue("Job.cancel() must report cancelled status", jobCancelStatus.contains("cancel", ignoreCase = true))
+                    assertTrue("Job.cancel() must call /upload/abort", jobAbortHit.await(2, TimeUnit.SECONDS))
+                } finally {
+                    try { server2.close() } catch (_: Exception) {}
+                    server2Thread.interrupt()
+                }
+            } finally {
+                try { server.close() } catch (_: Exception) {}
+                serverThread.interrupt()
+            }
+
+            // 3. Test pre-cancelled Wi-Fi transfer returns immediately without hanging
+            val preCancelled = TransferProtocol.TransferController().apply { cancel() }
+            val startMs = System.currentTimeMillis()
+            val immediateRes = TransferProtocol.transferOverWifiDetailed(
+                espIp = "127.0.0.1",
+                port = 1,
+                project = proj,
+                controller = preCancelled,
+                onProgress = { _, _ -> }
+            )
+            val elapsed = System.currentTimeMillis() - startMs
+            assertFalse(immediateRes.success)
+            assertTrue(immediateRes.wasInterrupted)
+            assertTrue("Pre-cancelled transfer must return immediately, took ${elapsed}ms", elapsed < 1000L)
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }
 

@@ -2,9 +2,12 @@ package com.lovebot.connect.studio.templates
 
 import android.content.Context
 import com.lovebot.connect.DisplayTech
+import com.lovebot.connect.studio.facedesigner.FaceTheme
+import com.lovebot.connect.studio.facedesigner.PixelMatrixFaceData
 import com.lovebot.connect.studio.model.AnimationFrame
 import com.lovebot.connect.studio.model.AnimationProject
 import com.lovebot.connect.studio.model.DisplayConfig
+import com.lovebot.connect.studio.model.StudioPixelFormat
 import java.io.DataInputStream
 import java.io.InputStream
 import java.util.UUID
@@ -23,6 +26,8 @@ data class StudioTemplate(
     val nativeHeight: Int = 64,
     val isOled: Boolean = true,
     val tags: List<String> = emptyList(),
+    val useNativeDimensions: Boolean = false,
+    val framesProvider: ((width: Int, height: Int) -> List<AnimationFrame>)? = null,
     val frameGenerator: (frameIndex: Int, width: Int, height: Int) -> IntArray
 ) {
     fun matchesCategory(cat: String): Boolean {
@@ -37,8 +42,12 @@ data class StudioTemplate(
         return false
     }
 
-    fun toProject(targetWidth: Int = nativeWidth, targetHeight: Int = nativeHeight): AnimationProject {
-        val frames = (0 until frameCount).map { idx ->
+    fun toProject(
+        targetWidth: Int = nativeWidth,
+        targetHeight: Int = nativeHeight,
+        preferredConfig: DisplayConfig? = null
+    ): AnimationProject {
+        val frames = framesProvider?.invoke(targetWidth, targetHeight) ?: (0 until frameCount).map { idx ->
             val pixels = frameGenerator(idx, targetWidth, targetHeight)
             AnimationFrame(
                 id = UUID.randomUUID().toString(),
@@ -46,18 +55,24 @@ data class StudioTemplate(
                 pixels = pixels
             )
         }
-        val isOledTarget = isOled && (targetWidth == 128 && targetHeight == 64)
+        val isOledTarget = preferredConfig?.let { it.tech == DisplayTech.OLED_MONO }
+            ?: (isOled && (targetWidth == 128 && targetHeight == 64))
         return AnimationProject(
             id = UUID.randomUUID().toString(),
             name = name,
             category = category,
             config = DisplayConfig(
                 driver = if (isOledTarget) "SSD1306" else "ST7789",
-                displayType = if (isOledTarget) "OLED 0.96\" 128x64" else "TFT IPS",
+                displayType = if (isOledTarget) "OLED 0.96\" ${targetWidth}x${targetHeight}" else "TFT IPS",
                 width = targetWidth,
                 height = targetHeight,
                 fps = defaultFps,
-                tech = if (isOledTarget) DisplayTech.OLED_MONO else DisplayTech.TFT_COLOR
+                colorMode = if (isOledTarget) "Monochrome" else (preferredConfig?.colorMode ?: "RGB565"),
+                tech = if (isOledTarget) DisplayTech.OLED_MONO else DisplayTech.TFT_COLOR,
+                phosphorColor = preferredConfig?.phosphorColor ?: com.lovebot.connect.OledPhosphorColor.CYAN_BLUE,
+                pixelFormat = if (isOledTarget) StudioPixelFormat.MONOCHROME else (preferredConfig?.pixelFormat ?: StudioPixelFormat.RGB565),
+                monoFgColor = preferredConfig?.monoFgColor ?: 0xFF00E5FF.toInt(),
+                monoBgColor = preferredConfig?.monoBgColor ?: 0xFF000000.toInt()
             ),
             frames = frames
         )
@@ -95,12 +110,143 @@ object TemplateGalleryData {
         "Custom Templates"
     )
 
+    private fun buildFaceExpressionTemplate(
+        id: String,
+        name: String,
+        icon: String,
+        description: String,
+        tags: List<String>,
+        generator: (Int, Int, FaceTheme) -> List<AnimationFrame>
+    ): StudioTemplate {
+        val nativeW = PixelMatrixFaceData.DEFAULT_CANVAS_WIDTH
+        val nativeH = PixelMatrixFaceData.DEFAULT_CANVAS_HEIGHT
+        val sampleFrames = generator(nativeW, nativeH, FaceTheme.CYAN_ON_BLACK)
+
+        return StudioTemplate(
+            id = id,
+            name = name,
+            category = "Expressions",
+            icon = icon,
+            description = description,
+            frameCount = sampleFrames.size,
+            defaultFps = 10,
+            nativeWidth = nativeW,
+            nativeHeight = nativeH,
+            isOled = false,
+            tags = tags,
+            useNativeDimensions = true,
+            framesProvider = { targetW, targetH ->
+                val rawFrames = generator(nativeW, nativeH, FaceTheme.CYAN_ON_BLACK)
+                if (targetW == nativeW && targetH == nativeH) {
+                    rawFrames
+                } else {
+                    rawFrames.map { f ->
+                        f.copy(
+                            id = UUID.randomUUID().toString(),
+                            pixels = PixelMatrixFaceData.renderFaceToTarget(
+                                facePixels = f.pixels,
+                                faceWidth = nativeW,
+                                faceHeight = nativeH,
+                                targetWidth = targetW,
+                                targetHeight = targetH
+                            )
+                        )
+                    }
+                }
+            },
+            frameGenerator = { frameIdx, targetW, targetH ->
+                val rawFrames = generator(nativeW, nativeH, FaceTheme.CYAN_ON_BLACK)
+                val f = rawFrames[frameIdx.coerceIn(0, rawFrames.size - 1)]
+                if (targetW == nativeW && targetH == nativeH) {
+                    f.pixels
+                } else {
+                    PixelMatrixFaceData.renderFaceToTarget(
+                        facePixels = f.pixels,
+                        faceWidth = nativeW,
+                        faceHeight = nativeH,
+                        targetWidth = targetW,
+                        targetHeight = targetH
+                    )
+                }
+            }
+        )
+    }
+
+    /**
+     * Migrated Face Designer Expressions (all 9 required expressions preserving original artwork, frame order & timing).
+     */
+    val FACE_EXPRESSION_TEMPLATES: List<StudioTemplate> = listOf(
+        buildFaceExpressionTemplate(
+            id = "face_blink",
+            name = "Blink",
+            icon = "👁️",
+            description = "Original 5-frame robot eye blink cycle (300/60/80/60/400ms)",
+            tags = listOf("Robot Faces", "Eyes", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateBlinkAnimation(w, h, t) },
+        buildFaceExpressionTemplate(
+            id = "face_look_left",
+            name = "Look Left",
+            icon = "👀",
+            description = "Original robot look-left gaze sequence (250/200/350/250ms)",
+            tags = listOf("Robot Faces", "Eyes", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateLookLeftAnimation(w, h, t) },
+        buildFaceExpressionTemplate(
+            id = "face_look_right",
+            name = "Look Right",
+            icon = "👀",
+            description = "Original robot look-right gaze sequence (250/200/350/250ms)",
+            tags = listOf("Robot Faces", "Eyes", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateLookRightAnimation(w, h, t) },
+        buildFaceExpressionTemplate(
+            id = "face_look_up",
+            name = "Look Up",
+            icon = "⬆️",
+            description = "Original robot look-up gaze sequence (250/350/250ms)",
+            tags = listOf("Robot Faces", "Eyes", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateLookUpAnimation(w, h, t) },
+        buildFaceExpressionTemplate(
+            id = "face_look_down",
+            name = "Look Down",
+            icon = "⬇️",
+            description = "Original robot look-down gaze sequence (250/350/250ms)",
+            tags = listOf("Robot Faces", "Eyes", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateLookDownAnimation(w, h, t) },
+        buildFaceExpressionTemplate(
+            id = "face_happy",
+            name = "Happy",
+            icon = "😄",
+            description = "Original 5-frame happy beaming smile expression",
+            tags = listOf("Robot Faces", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateHappyAnimation(w, h, t) },
+        buildFaceExpressionTemplate(
+            id = "face_sad",
+            name = "Sad",
+            icon = "😢",
+            description = "Original 4-frame sad downward gaze expression",
+            tags = listOf("Robot Faces", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateSadAnimation(w, h, t) },
+        buildFaceExpressionTemplate(
+            id = "face_angry",
+            name = "Angry",
+            icon = "😡",
+            description = "Original 3-frame angry furrowed-brow expression",
+            tags = listOf("Robot Faces", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateAngryAnimation(w, h, t) },
+        buildFaceExpressionTemplate(
+            id = "face_sleeping",
+            name = "Sleeping",
+            icon = "😴",
+            description = "Original 3-frame peaceful sleeping Zzz expression",
+            tags = listOf("Robot Faces", "Expressions", "Emoji")
+        ) { w, h, t -> PixelMatrixFaceData.generateSleepingAnimation(w, h, t) }
+    )
+
     private var cachedTemplates: List<StudioTemplate>? = null
 
     fun getTemplates(context: Context? = null): List<StudioTemplate> {
         cachedTemplates?.let { return it }
         val loaded = loadOledTemplates(context)
-        val combined = if (loaded.isNotEmpty()) loaded + BUILT_IN_FALLBACK else BUILT_IN_FALLBACK
+        val combined = FACE_EXPRESSION_TEMPLATES + loaded + BUILT_IN_FALLBACK
         cachedTemplates = combined
         return combined
     }

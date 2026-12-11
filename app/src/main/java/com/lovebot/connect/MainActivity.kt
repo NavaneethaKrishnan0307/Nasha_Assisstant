@@ -8,9 +8,9 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.lovebot.connect.assistant.voice.LoveBotAppTts
 import com.lovebot.connect.assistant.voice.cleanBotSpeechText
 
 import androidx.activity.ComponentActivity
@@ -62,6 +62,7 @@ import com.lovebot.connect.ReminderAlarmScreen
 import com.lovebot.connect.WiFiSetupScreen
 import com.lovebot.connect.accounts.ui.AccountConnectionsScreen
 import com.lovebot.connect.assistant.ui.VoiceAssistantScreen
+import com.lovebot.connect.audio.UniversalAudioCaptureManager
 import com.lovebot.connect.studio.ui.AnimationStudioScreen
 
 import kotlin.math.min
@@ -167,30 +168,22 @@ fun LoveBotApp() {
     }
 
     var showSpotifyScreen by remember { mutableStateOf(false) }
-    var spotifyAccessGranted by remember {
-        mutableStateOf(preferences.getBoolean("spotify_access_granted", false))
-    }
-    var currentSpotifyTrack by remember {
-        mutableStateOf(preferences.getString("spotify_current_track", "No track playing") ?: "No track playing")
-    }
-    var currentSpotifyArtist by remember {
-        mutableStateOf(preferences.getString("spotify_current_artist", "Open Spotify to play music") ?: "Open Spotify to play music")
-    }
+    val audioStreamingState by UniversalAudioCaptureManager.state.collectAsState()
     var isSpotifyPlaying by remember {
         mutableStateOf(preferences.getBoolean("spotify_is_playing", false))
     }
 
+    // Optional lightweight Spotify metadata listener (universal AudioPlaybackCapture does not depend on this)
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context?, intent: Intent?) {
+                val appPrefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
                 when (intent?.action) {
                     "com.spotify.music.metadatachanged" -> {
                         val track = intent.getStringExtra("track") ?: ""
                         val artist = intent.getStringExtra("artist") ?: ""
                         if (track.isNotBlank()) {
-                            currentSpotifyTrack = track
-                            currentSpotifyArtist = artist
-                            preferences.edit()
+                            appPrefs.edit()
                                 .putString("spotify_current_track", track)
                                 .putString("spotify_current_artist", artist)
                                 .apply()
@@ -199,7 +192,7 @@ fun LoveBotApp() {
                     "com.spotify.music.playbackstatechanged" -> {
                         val playing = intent.getBooleanExtra("playing", false)
                         isSpotifyPlaying = playing
-                        preferences.edit().putBoolean("spotify_is_playing", playing).apply()
+                        appPrefs.edit().putBoolean("spotify_is_playing", playing).apply()
                     }
                 }
             }
@@ -360,17 +353,13 @@ fun LoveBotApp() {
             val textColor = MaterialTheme.colorScheme.onBackground
             val primary = MaterialTheme.colorScheme.primary
 
-            val homeTts = remember { mutableStateOf<TextToSpeech?>(null) }
-            DisposableEffect(context) {
-                var speech: TextToSpeech? = null
-                speech = TextToSpeech(context) { status ->
-                    if (status == TextToSpeech.SUCCESS) {
-                        homeTts.value = speech
-                    }
-                }
+            val appTts = remember(context) { LoveBotAppTts.getInstance(context) }
+            LaunchedEffect(appTts) {
+                appTts.warmUpIfReady()
+            }
+            DisposableEffect(appTts) {
                 onDispose {
-                    speech?.stop()
-                    speech?.shutdown()
+                    appTts.stop()
                 }
             }
 
@@ -516,11 +505,9 @@ fun LoveBotApp() {
                                 RobotExpression.SLEEPING ->
                                     RobotExpression.IDLE
                             }
-                            homeTts.value?.speak(
-                                cleanBotSpeechText("Hello $userNickname! I'm $botName."),
-                                TextToSpeech.QUEUE_FLUSH,
-                                null,
-                                "bot_tap"
+                            appTts.speakWithCurrentSettings(
+                                text = cleanBotSpeechText("Hello $userNickname! I'm $botName."),
+                                customPreferences = preferences
                             )
                         },
                     shape = RoundedCornerShape(28.dp),
@@ -590,7 +577,10 @@ fun LoveBotApp() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            homeTts.value?.speak(cleanBotSpeechText(botGreeting), TextToSpeech.QUEUE_FLUSH, null, "home_bubble")
+                            appTts.speakWithCurrentSettings(
+                                text = cleanBotSpeechText(botGreeting),
+                                customPreferences = preferences
+                            )
                             Toast.makeText(context, "$botName: \"$botGreeting\"", Toast.LENGTH_SHORT).show()
                         },
                     shape = RoundedCornerShape(20.dp),
@@ -742,7 +732,7 @@ fun LoveBotApp() {
                             Icon(
                                 Icons.Filled.MusicNote,
                                 contentDescription = "Spotify",
-                                tint = if (spotifyAccessGranted) Color(0xFF1DB954) else (if (isDarkMode) Color(0xFFD4B9FF) else Color(0xFF9065CF))
+                                tint = if (audioStreamingState.isStreamingActive || isSpotifyPlaying) Color(0xFF1DB954) else (if (isDarkMode) Color(0xFFD4B9FF) else Color(0xFF9065CF))
                             )
                         },
                         modifier = Modifier.weight(1f),
@@ -919,40 +909,20 @@ fun LoveBotApp() {
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Account Connections & Shopping / Tickets Voice Assistant
-                Row(
+                // Account Connections
+                FeatureCard(
+                    title = "Accounts",
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Filled.ManageAccounts,
+                            contentDescription = "Account Connections",
+                            modifier = Modifier.size(30.dp)
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    isDarkMode = isDarkMode
                 ) {
-                    FeatureCard(
-                        title = "Accounts",
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Filled.ManageAccounts,
-                                contentDescription = "Account Connections",
-                                modifier = Modifier.size(30.dp)
-                            )
-                        },
-                        modifier = Modifier.weight(1f),
-                        isDarkMode = isDarkMode
-                    ) {
-                        showAccountConnections = true
-                    }
-
-                    FeatureCard(
-                        title = "Shop & Tickets",
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Filled.ShoppingBag,
-                                contentDescription = "Shopping and Tickets",
-                                modifier = Modifier.size(30.dp)
-                            )
-                        },
-                        modifier = Modifier.weight(1f),
-                        isDarkMode = isDarkMode
-                    ) {
-                        showVoiceAssistant = true
-                    }
+                    showAccountConnections = true
                 }
 
 // Footer

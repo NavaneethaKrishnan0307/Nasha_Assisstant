@@ -12,7 +12,6 @@ import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -49,6 +48,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
@@ -80,7 +80,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lovebot.connect.assistant.control.ControlManagerRepository
+import com.lovebot.connect.assistant.ui.ControlManagerSettingsSection
 import com.lovebot.connect.assistant.ui.VoiceStudioSettingsSection
+import com.lovebot.connect.assistant.voice.LoveBotAppTts
+import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
 import kotlin.math.min
 
 fun cleanTextForSpeech(text: String): String {
@@ -220,7 +225,7 @@ void loop() {
 
 private enum class CustomPage {
     DASHBOARD, EXPRESSIONS, VOICE,
-    COMMANDS, PERSONALITY, IDENTITY, NOTIFICATIONS
+    COMMANDS, PERSONALITY, IDENTITY, NOTIFICATIONS, CONTROL_MANAGER
 }
 
 private data class PersonalityProfile(
@@ -292,6 +297,7 @@ fun CustomizationScreen(
                         CustomPage.PERSONALITY -> "Personality & Character"
                         CustomPage.IDENTITY -> "Bot Identity"
                         CustomPage.NOTIFICATIONS -> "Notifications"
+                        CustomPage.CONTROL_MANAGER -> "Control Manager"
                         else -> "Customization"
                     },
                     fontSize = 22.sp,
@@ -423,6 +429,94 @@ fun CustomizationScreen(
                         }
                     }
                     Spacer(Modifier.height(12.dp))
+                }
+
+                // Rectangular feature card: Control Manager
+                val dashboardContext = LocalContext.current
+                val controlManager = remember(dashboardContext) {
+                    ControlManagerRepository.getInstance(dashboardContext)
+                }
+                val controlSettings by controlManager.settings.collectAsStateWithLifecycle()
+                val authorizedTotal = controlSettings.authorizedContacts.count { it.enabled } +
+                    controlSettings.authorizedGroups.count { it.enabled }
+
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { page = CustomPage.CONTROL_MANAGER },
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = surface
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isDark) Color(0xFF483A5D) else Color(0xFFE2D6F5)
+                    ),
+                    elevation = CardDefaults.cardElevation(2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .background(
+                                    color = if (isDark) Color(0xFF332746) else Color(0xFFEDE3FD),
+                                    shape = RoundedCornerShape(14.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = null,
+                                tint = purple,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+
+                        Spacer(Modifier.width(14.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Control Manager",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = text
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "WhatsApp voice messaging & permissions · $authorizedTotal active",
+                                fontSize = 12.sp,
+                                color = text.copy(alpha = 0.68f)
+                            )
+                        }
+
+                        Spacer(Modifier.width(8.dp))
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (controlSettings.whatsappMessagingEnabled) {
+                                if (isDark) Color(0xFF1F3B2E) else Color(0xFFE7F6EE)
+                            } else {
+                                if (isDark) Color(0xFF3B2430) else Color(0xFFFCEEEF)
+                            }
+                        ) {
+                            Text(
+                                text = if (controlSettings.whatsappMessagingEnabled) "Enabled" else "Disabled",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (controlSettings.whatsappMessagingEnabled) {
+                                    if (isDark) Color(0xFF7DE2AD) else Color(0xFF1C7C4D)
+                                } else {
+                                    if (isDark) Color(0xFFF49FB2) else Color(0xFFA62847)
+                                },
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -2068,18 +2162,11 @@ fun CustomizationScreen(
                     )
                 }
 
-                val tts = remember { mutableStateOf<TextToSpeech?>(null) }
-                DisposableEffect(context) {
-                    lateinit var speech: TextToSpeech
-                    speech = TextToSpeech(context) { status ->
-                        if (status == TextToSpeech.SUCCESS) {
-                            tts.value = speech
-                        }
-                    }
-                    onDispose {
-                        speech.stop()
-                        speech.shutdown()
-                    }
+                val appTts = remember(context) { LoveBotAppTts.getInstance(context) }
+                val settingsProvider = remember(preferences) { SharedPrefsVoiceSettingsProvider(preferences) }
+                LaunchedEffect(appTts) { appTts.warmUpIfReady() }
+                DisposableEffect(appTts) {
+                    onDispose { appTts.stop() }
                 }
 
                 val characters = listOf(
@@ -2115,19 +2202,20 @@ fun CustomizationScreen(
                     val greeting = preferences.getString("personality_greeting_${profile.name}", profile.sampleGreeting)
                         ?: profile.sampleGreeting
                     customGreeting = greeting
-                    preferences.edit()
-                        .putString("personality", profile.name)
-                        .putString("bot_greeting", greeting)
-                        .apply()
+                    val preset = settingsProvider.savePersonalitySelection(profile.name, greeting)
+                    appTts.syncCloudPreferencesAsync(preferences)
                     onExpressionChange(profile.expression)
 
-                    tts.value?.let { speech ->
-                        try {
-                            speech.speak(cleanTextForSpeech(greeting), TextToSpeech.QUEUE_FLUSH, null, "persona_greet")
-                        } catch (_: Exception) {}
-                    }
+                    appTts.speakWithCurrentSettings(
+                        text = cleanTextForSpeech(greeting),
+                        customPreferences = preferences
+                    )
 
-                    Toast.makeText(context, "LoveBot is now acting as your ${profile.name}! ❤️", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        context,
+                        "LoveBot is now your ${profile.name} (${preset.personaLabel} voice) ❤️",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
 
                 Spacer(Modifier.height(10.dp))
@@ -2230,11 +2318,10 @@ fun CustomizationScreen(
                             // Test Dialogue
                             OutlinedButton(
                                 onClick = {
-                                    tts.value?.let { speech ->
-                                        try {
-                                            speech.speak(cleanTextForSpeech(customGreeting), TextToSpeech.QUEUE_FLUSH, null, "persona_audition")
-                                        } catch (_: Exception) {}
-                                    }
+                                    appTts.speakWithCurrentSettings(
+                                        text = cleanTextForSpeech(customGreeting),
+                                        customPreferences = preferences
+                                    )
                                 },
                                 modifier = Modifier
                                     .weight(1f)
@@ -2429,18 +2516,11 @@ fun CustomizationScreen(
                 val borderColor = if (isDark) Color(0xFF483A5D) else Color(0xFFE2D6F5)
                 val textColor = if (isDark) Color.White else Color(0xFF302342)
 
-                val identityTts = remember { mutableStateOf<TextToSpeech?>(null) }
-                DisposableEffect(context) {
-                    lateinit var speech: TextToSpeech
-                    speech = TextToSpeech(context) { status ->
-                        if (status == TextToSpeech.SUCCESS) {
-                            identityTts.value = speech
-                        }
-                    }
-                    onDispose {
-                        speech.stop()
-                        speech.shutdown()
-                    }
+                val appTts = remember(context) { LoveBotAppTts.getInstance(context) }
+                val settingsProvider = remember(preferences) { SharedPrefsVoiceSettingsProvider(preferences) }
+                LaunchedEffect(appTts) { appTts.warmUpIfReady() }
+                DisposableEffect(appTts) {
+                    onDispose { appTts.stop() }
                 }
 
                 var botName by remember {
@@ -2449,25 +2529,19 @@ fun CustomizationScreen(
                 var userNickname by remember {
                     mutableStateOf(preferences.getString("user_nickname", "Darling") ?: "Darling")
                 }
-                var relationshipRole by remember {
-                    mutableStateOf(preferences.getString("relationship_role", "Virtual Companion") ?: "Virtual Companion")
-                }
-                var botStatus by remember {
-                    mutableStateOf(preferences.getString("bot_status", "Just chilling") ?: "Just chilling")
-                }
                 var greeting by remember {
                     mutableStateOf(
                         preferences.getString("bot_greeting", "Hello! How are you today? I'm always here for you ")
                             ?: "Hello! How are you today? I'm always here for you"
                     )
                 }
-                var accentColor by remember {
-                    mutableStateOf(Color(0xFF51DFFF))
-                }
 
                 fun auditionIdentity() {
-                    val phrase = "Hello $userNickname! I am $botName, your $relationshipRole. It is so wonderful to be with you, $userNickname!"
-                    identityTts.value?.speak(cleanTextForSpeech(phrase), TextToSpeech.QUEUE_FLUSH, null, "identity_audition")
+                    val phrase = "Hello $userNickname! I am $botName. It is so wonderful to be with you, $userNickname!"
+                    appTts.speakWithCurrentSettings(
+                        text = cleanTextForSpeech(phrase),
+                        customPreferences = preferences
+                    )
                     Toast.makeText(context, "$botName calling you: \"$phrase\"", Toast.LENGTH_LONG).show()
                 }
 
@@ -2511,7 +2585,7 @@ fun CustomizationScreen(
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "$relationshipRole · Calls you \"$userNickname\"",
+                                    text = "Calls you \"$userNickname\"",
                                     fontSize = 13.sp,
                                     color = textColor.copy(alpha = 0.75f)
                                 )
@@ -2680,55 +2754,7 @@ fun CustomizationScreen(
                 Spacer(Modifier.height(16.dp))
 
                 // ------------------------------------------
-                // 4. RELATIONSHIP ROLE & STATUS
-                // ------------------------------------------
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = cardBg),
-                    border = BorderStroke(1.dp, borderColor)
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text("Relationship Role", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = primaryPurple)
-                        Spacer(Modifier.height(8.dp))
-
-                        ShapeSelectorRow(
-                            options = listOf("Virtual Companion", "Soulmate", "Best Friend", "Guardian Angel", "Study Partner", "Daily Assistant"),
-                            selected = relationshipRole,
-                            onSelected = {
-                                relationshipRole = it
-                                preferences.edit().putString("relationship_role", it).apply()
-                            },
-                            primaryColor = primaryPurple,
-                            borderColor = borderColor,
-                            textColor = textColor,
-                            isDark = isDark
-                        )
-
-                        Spacer(Modifier.height(14.dp))
-
-                        Text("Current Bot Mood", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = primaryPurple)
-                        Spacer(Modifier.height(8.dp))
-
-                        ShapeSelectorRow(
-                            options = listOf("Just chilling", "Full of love ❤️", "Listening closely", "Dreaming of you", "Hyper & Happy", "Thinking hard"),
-                            selected = botStatus,
-                            onSelected = {
-                                botStatus = it
-                                preferences.edit().putString("bot_status", it).apply()
-                            },
-                            primaryColor = primaryPurple,
-                            borderColor = borderColor,
-                            textColor = textColor,
-                            isDark = isDark
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(16.dp))
-
-                // ------------------------------------------
-                // 5. GREETING MESSAGE
+                // 4. GREETING MESSAGE
                 // ------------------------------------------
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -2751,56 +2777,19 @@ fun CustomizationScreen(
                     }
                 }
 
-                Spacer(Modifier.height(16.dp))
-
-                // ------------------------------------------
-                // 6. VISOR ACCENT LIGHT COLOR
-                // ------------------------------------------
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = cardBg),
-                    border = BorderStroke(1.dp, borderColor)
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text("Visor Ear & Chest Light Accent", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = primaryPurple)
-                        Spacer(Modifier.height(10.dp))
-
-                        val accentPalette = listOf(
-                            Color(0xFF51DFFF), // Cyan
-                            Color(0xFFFF6090), // Pink
-                            Color(0xFFB388FF), // Violet
-                            Color(0xFFFFD54F), // Gold
-                            Color(0xFF69F0AE)  // Mint
-                        )
-
-                        ColorPickerRow(
-                            colors = accentPalette,
-                            selectedColor = accentColor,
-                            onColorSelected = { accentColor = it }
-                        )
-                    }
-                }
-
                 Spacer(Modifier.height(24.dp))
 
                 // ------------------------------------------
-                // 7. SAVE BUTTON
+                // 5. SAVE BUTTON
                 // ------------------------------------------
                 Button(
                     onClick = {
-                        val fullGreeting = if (!greeting.contains(userNickname)) {
-                            greeting
-                        } else {
-                            greeting
-                        }
-                        preferences.edit()
-                            .putString("bot_name", botName)
-                            .putString("user_nickname", userNickname)
-                            .putString("relationship_role", relationshipRole)
-                            .putString("bot_status", botStatus)
-                            .putString("bot_greeting", fullGreeting)
-                            .apply()
+                        settingsProvider.saveIdentitySettings(
+                            botName = botName,
+                            userNickname = userNickname,
+                            botGreeting = greeting
+                        )
+                        appTts.syncCloudPreferencesAsync(preferences)
                         auditionIdentity()
                         Toast.makeText(context, "Identity saved! LoveBot calls you \"$userNickname\" 💜", Toast.LENGTH_SHORT).show()
                     },
@@ -3428,6 +3417,10 @@ fun CustomizationScreen(
                         fontWeight = FontWeight.Bold
                     )
                 }
+            }
+
+            CustomPage.CONTROL_MANAGER -> {
+                ControlManagerSettingsSection(isDark = isDark)
             }
         }
     }

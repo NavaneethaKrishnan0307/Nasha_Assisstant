@@ -4,7 +4,6 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -21,14 +20,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lovebot.connect.DisplayTech
-import com.lovebot.connect.OledPhosphorColor
 import com.lovebot.connect.studio.engine.ProjectRepository
-import com.lovebot.connect.studio.facedesigner.PixelMatrixFaceDesigner
 import com.lovebot.connect.studio.model.*
+import com.lovebot.connect.studio.templates.TemplateGalleryData
 import java.util.UUID
 
 enum class StudioTab(val title: String, val icon: String) {
-    FACE_DESIGNER("Face Designer", "🤖"),
     TEMPLATES("Templates", "🎨"),
     DRAW("Draw", "✏️"),
     ANIMATE("Animate", "🎬"),
@@ -53,7 +50,6 @@ fun AnimationStudioScreen(
 
     var currentTab by remember { mutableStateOf(StudioTab.ANIMATE) }
 
-    // Active project state
     var activeProject by remember {
         mutableStateOf(
             AnimationProject(
@@ -62,6 +58,31 @@ fun AnimationStudioScreen(
                 frames = listOf(AnimationFrame(pixels = IntArray(240 * 240) { 0xFF000000.toInt() }))
             )
         )
+    }
+
+    // Track individually selected frame IDs (defaults to all frames selected)
+    var selectedFrameIds by remember {
+        mutableStateOf(activeProject.frames.map { it.id }.toSet())
+    }
+
+    // Registry of processed animations automatically shared with Export & Transfer Studio
+    val processedAnimations = remember { mutableStateListOf(activeProject) }
+    var selectedExportProjectId by remember { mutableStateOf(activeProject.id) }
+
+    fun syncProcessedAnimation(project: AnimationProject, selectForExport: Boolean = true) {
+        val updated = project.copy(updatedAt = System.currentTimeMillis())
+        val existingIdx = processedAnimations.indexOfFirst { it.id == updated.id }
+        if (existingIdx >= 0) {
+            processedAnimations[existingIdx] = updated
+        } else {
+            processedAnimations.add(0, updated)
+            if (processedAnimations.size > 20) {
+                processedAnimations.removeAt(processedAnimations.lastIndex)
+            }
+        }
+        if (selectForExport) {
+            selectedExportProjectId = updated.id
+        }
     }
 
     var activeFrameIndex by remember { mutableIntStateOf(0) }
@@ -79,8 +100,56 @@ fun AnimationStudioScreen(
         }
     }
 
-    // Saved projects list for gallery
+    // Keep active project (filtered to selected frames) synced into Export & Transfer Studio
+    LaunchedEffect(
+        activeProject.id,
+        activeProject.name,
+        activeProject.config,
+        activeProject.frames,
+        selectedFrameIds
+    ) {
+        syncProcessedAnimation(activeProject.withSelectedFrames(selectedFrameIds), selectForExport = true)
+    }
+
+    // Saved projects list for gallery & Export Studio selector
     var savedProjectsList by remember { mutableStateOf(ProjectRepository.listProjects(context)) }
+    LaunchedEffect(currentTab) {
+        if (currentTab == StudioTab.PROJECTS || currentTab == StudioTab.EXPORT || currentTab == StudioTab.TEMPLATES) {
+            savedProjectsList = ProjectRepository.listProjects(context)
+        }
+    }
+
+    fun updateActiveProject(
+        updated: AnimationProject,
+        syncInputs: Boolean = false,
+        resetSelectionToAll: Boolean = false
+    ) {
+        activeProject = updated
+        if (resetSelectionToAll) {
+            selectedFrameIds = updated.frames.map { it.id }.toSet()
+        }
+        if (syncInputs) {
+            widthInput = updated.config.width.toString()
+            heightInput = updated.config.height.toString()
+            fpsInput = updated.config.fps.toString()
+        }
+    }
+
+    fun toggleFrameSelection(frameId: String) {
+        selectedFrameIds = if (frameId in selectedFrameIds) {
+            selectedFrameIds - frameId
+        } else {
+            selectedFrameIds + frameId
+        }
+    }
+
+    fun selectAllFrames() {
+        selectedFrameIds = activeProject.frames.map { it.id }.toSet()
+    }
+
+    fun deselectAllFrames() {
+        selectedFrameIds = emptySet()
+    }
 
     fun resizeProjectDimensions(newW: Int, newH: Int) {
         if (newW <= 0 || newH <= 0 || (newW == activeProject.config.width && newH == activeProject.config.height)) return
@@ -98,11 +167,15 @@ fun AnimationStudioScreen(
             }
             oldFrame.copy(pixels = newPixels)
         }
-        activeProject = activeProject.copy(
-            config = activeProject.config.copy(width = newW, height = newH),
-            frames = resizedFrames
+        updateActiveProject(
+            activeProject.copy(
+                config = activeProject.config.copy(width = newW, height = newH),
+                frames = resizedFrames
+            )
         )
     }
+
+    val isOled = activeProject.config.tech == DisplayTech.OLED_MONO
 
     Scaffold(
         containerColor = if (isDarkMode) Color(0xFF171321) else Color(0xFFF5F0FF)
@@ -143,12 +216,12 @@ fun AnimationStudioScreen(
                         color = textColor
                     )
                     Text(
-                        text = if (activeProject.config.tech == DisplayTech.OLED_MONO)
-                            "SSD1306 OLED (${activeProject.config.phosphorColor.title} Glow) · Monochrome Maker"
+                        text = if (isOled)
+                            "SSD1306 OLED (${activeProject.config.phosphorColor.title}) · 1-Bit Monochrome"
                         else
-                            "TFT ST7789 (RGB565) · Multi-Tab Maker & Wi-Fi Beam",
+                            "TFT ST7789 (${activeProject.config.effectivePixelFormat.label}) · Multi-Tab Maker & Beam",
                         fontSize = 11.sp,
-                        color = textColor.copy(alpha = 0.7f)
+                        color = if (isOled) activeProject.config.phosphorColor.onColor else textColor.copy(alpha = 0.7f)
                     )
                 }
 
@@ -156,7 +229,10 @@ fun AnimationStudioScreen(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = if (showConfigSection) primaryPurple else (if (isDarkMode) Color(0xFF2C223D) else Color(0xFFEDE3FD)),
-                    border = BorderStroke(1.dp, primaryPurple.copy(alpha = 0.5f)),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isOled) activeProject.config.phosphorColor.onColor.copy(alpha = 0.6f) else primaryPurple.copy(alpha = 0.5f)
+                    ),
                     modifier = Modifier.clickable { showConfigSection = !showConfigSection }
                 ) {
                     Row(
@@ -184,6 +260,7 @@ fun AnimationStudioScreen(
 
             // ----------------------------------------------------
             // 2. COLLAPSIBLE DISPLAY CONFIGURATION SECTION
+            // (ONLY: TFT Resolution Presets, Width, Height, FPS, Loop Animation)
             // ----------------------------------------------------
             if (showConfigSection) {
                 Card(
@@ -197,166 +274,20 @@ fun AnimationStudioScreen(
                             .fillMaxWidth()
                             .padding(14.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("⚙️ Display & Hardware Configuration", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = primaryPurple)
-                            Spacer(Modifier.weight(1f))
-                            Surface(
-                                color = if (activeProject.config.tech == DisplayTech.OLED_MONO)
-                                    activeProject.config.phosphorColor.onColor.copy(alpha = 0.15f)
-                                else
-                                    Color(0xFF4EFA9D).copy(alpha = 0.15f),
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Text(
-                                    text = if (activeProject.config.tech == DisplayTech.OLED_MONO)
-                                        "Driver: SSD1306 (I2C @ 0x3C)"
-                                    else
-                                        "Driver: ST7789 (SPI DMA)",
-                                    color = if (activeProject.config.tech == DisplayTech.OLED_MONO)
-                                        activeProject.config.phosphorColor.onColor
-                                    else
-                                        Color(0xFF1B8A50),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(10.dp))
-
-                        // Display Technology Switcher (TFT vs OLED)
-                        Text("Display Technology:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = textColor)
-                        Spacer(Modifier.height(4.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            val isTft = activeProject.config.tech == DisplayTech.TFT_COLOR
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isTft) primaryPurple else (if (isDarkMode) Color(0xFF332746) else Color(0xFFEDE3FD)),
-                                border = BorderStroke(1.dp, if (isTft) primaryPurple else borderColor),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable {
-                                        activeProject = activeProject.copy(
-                                            config = activeProject.config.copy(
-                                                tech = DisplayTech.TFT_COLOR,
-                                                driver = "ST7789"
-                                            )
-                                        )
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("🌈", fontSize = 14.sp)
-                                    Spacer(Modifier.width(6.dp))
-                                    Column {
-                                        Text("TFT / IPS Color", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (isTft) Color.White else textColor)
-                                        Text("ST7789 / GC9A01 · RGB565", fontSize = 9.sp, color = if (isTft) Color.White.copy(alpha = 0.8f) else textColor.copy(alpha = 0.6f))
-                                    }
-                                }
-                            }
-
-                            val isOled = activeProject.config.tech == DisplayTech.OLED_MONO
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isOled) primaryPurple else (if (isDarkMode) Color(0xFF332746) else Color(0xFFEDE3FD)),
-                                border = BorderStroke(1.dp, if (isOled) activeProject.config.phosphorColor.onColor else borderColor),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable {
-                                        activeProject = activeProject.copy(
-                                            config = activeProject.config.copy(
-                                                tech = DisplayTech.OLED_MONO,
-                                                driver = "SSD1306"
-                                            )
-                                        )
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("📟", fontSize = 14.sp)
-                                    Spacer(Modifier.width(6.dp))
-                                    Column {
-                                        Text("OLED Monochrome", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (isOled) Color.White else textColor)
-                                        Text("SSD1306 / SH1106 · Phosphor Glow", fontSize = 9.sp, color = if (isOled) Color.White.copy(alpha = 0.8f) else textColor.copy(alpha = 0.6f))
-                                    }
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.height(10.dp))
-
-                        // OLED Phosphor Glow Theme Selector (visible when OLED mode is active)
-                        if (activeProject.config.tech == DisplayTech.OLED_MONO) {
-                            Text("OLED Phosphor Glow Theme:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = textColor)
-                            Spacer(Modifier.height(4.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                OledPhosphorColor.entries.forEach { phosphor ->
-                                    val isSel = activeProject.config.phosphorColor == phosphor
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = if (isSel) primaryPurple else (if (isDarkMode) Color(0xFF332746) else Color(0xFFEDE3FD)),
-                                        border = BorderStroke(
-                                            width = if (isSel) 1.5.dp else 1.dp,
-                                            color = if (isSel) phosphor.onColor else borderColor
-                                        ),
-                                        modifier = Modifier.clickable {
-                                            activeProject = activeProject.copy(
-                                                config = activeProject.config.copy(phosphorColor = phosphor)
-                                            )
-                                        }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(10.dp)
-                                                    .background(phosphor.onColor, CircleShape)
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = phosphor.title,
-                                                fontSize = 11.sp,
-                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (isSel) Color.White else textColor
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.height(10.dp))
-                        }
-
-                        // Resolution Presets
-                        val presetsToShow = if (activeProject.config.tech == DisplayTech.OLED_MONO) OLED_STUDIO_RESOLUTIONS else TFT_STUDIO_RESOLUTIONS
                         Text(
-                            text = if (activeProject.config.tech == DisplayTech.OLED_MONO) "OLED Resolution Presets:" else "TFT Resolution Presets:",
+                            text = "TFT Resolution Presets:",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = textColor
                         )
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(6.dp))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            presetsToShow.forEach { res ->
+                            TFT_STUDIO_RESOLUTIONS.forEach { res ->
                                 val isSel = activeProject.config.width == res.width && activeProject.config.height == res.height
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
@@ -381,7 +312,7 @@ fun AnimationStudioScreen(
 
                         Spacer(Modifier.height(10.dp))
 
-                        // Custom Dimensions Input
+                        // Width, Height, FPS Inputs
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -420,7 +351,9 @@ fun AnimationStudioScreen(
                                     fpsInput = it.filter { c -> c.isDigit() }.take(2)
                                     val f = fpsInput.toIntOrNull()
                                     if (f != null && f in 1..60) {
-                                        activeProject = activeProject.copy(config = activeProject.config.copy(fps = f))
+                                        updateActiveProject(
+                                            activeProject.copy(config = activeProject.config.copy(fps = f))
+                                        )
                                     }
                                 },
                                 label = { Text("FPS (1-60)") },
@@ -432,7 +365,7 @@ fun AnimationStudioScreen(
 
                         Spacer(Modifier.height(8.dp))
 
-                        // Loop & Direction
+                        // Loop Animation Toggle
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
@@ -441,7 +374,9 @@ fun AnimationStudioScreen(
                                 Checkbox(
                                     checked = activeProject.config.loop,
                                     onCheckedChange = {
-                                        activeProject = activeProject.copy(config = activeProject.config.copy(loop = it))
+                                        updateActiveProject(
+                                            activeProject.copy(config = activeProject.config.copy(loop = it))
+                                        )
                                     }
                                 )
                                 Text("Loop Animation", fontSize = 12.sp, color = textColor)
@@ -502,30 +437,14 @@ fun AnimationStudioScreen(
             // 4. TAB CONTENT ROUTING
             // ----------------------------------------------------
             when (currentTab) {
-                StudioTab.FACE_DESIGNER -> {
-                    PixelMatrixFaceDesigner(
-                        isDarkMode = isDarkMode,
-                        onPushToStudio = { faceProject ->
-                            activeProject = faceProject
-                            activeFrameIndex = 0
-                            widthInput = faceProject.config.width.toString()
-                            heightInput = faceProject.config.height.toString()
-                            fpsInput = faceProject.config.fps.toString()
-                            currentTab = StudioTab.ANIMATE
-                        }
-                    )
-                }
-
                 StudioTab.TEMPLATES -> {
                     TemplateGalleryView(
                         config = activeProject.config,
                         customProjects = savedProjectsList,
                         onSelectProject = { loaded ->
-                            activeProject = loaded
+                            updateActiveProject(loaded, syncInputs = true, resetSelectionToAll = true)
                             activeFrameIndex = 0
-                            widthInput = loaded.config.width.toString()
-                            heightInput = loaded.config.height.toString()
-                            fpsInput = loaded.config.fps.toString()
+                            syncProcessedAnimation(loaded, selectForExport = true)
                             currentTab = StudioTab.ANIMATE
                             Toast.makeText(context, "Loaded \"${loaded.name}\"! 🎨", Toast.LENGTH_SHORT).show()
                         },
@@ -545,7 +464,7 @@ fun AnimationStudioScreen(
                             val newFrames = activeProject.frames.toMutableList()
                             val idx = activeFrameIndex.coerceIn(0, newFrames.size - 1)
                             newFrames[idx] = updatedFrame
-                            activeProject = activeProject.copy(frames = newFrames)
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                         },
                         isDarkMode = isDarkMode
                     )
@@ -558,23 +477,27 @@ fun AnimationStudioScreen(
                         activeFrameIndex = activeFrameIndex,
                         onFrameSelect = { activeFrameIndex = it },
                         onAddFrame = {
+                            val newFrame = AnimationFrame(pixels = IntArray(activeProject.config.width * activeProject.config.height) { 0xFF000000.toInt() })
                             val newFrames = activeProject.frames.toMutableList()
-                            newFrames.add(AnimationFrame(pixels = IntArray(activeProject.config.width * activeProject.config.height) { 0xFF000000.toInt() }))
-                            activeProject = activeProject.copy(frames = newFrames)
+                            newFrames.add(newFrame)
+                            selectedFrameIds = selectedFrameIds + newFrame.id
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                             activeFrameIndex = newFrames.size - 1
                         },
                         onDuplicateFrame = { idx ->
                             val newFrames = activeProject.frames.toMutableList()
                             val cloned = newFrames[idx].clone(UUID.randomUUID().toString())
                             newFrames.add(idx + 1, cloned)
-                            activeProject = activeProject.copy(frames = newFrames)
+                            selectedFrameIds = selectedFrameIds + cloned.id
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                             activeFrameIndex = idx + 1
                         },
                         onDeleteFrame = { idx ->
                             if (activeProject.frames.size > 1) {
                                 val newFrames = activeProject.frames.toMutableList()
-                                newFrames.removeAt(idx)
-                                activeProject = activeProject.copy(frames = newFrames)
+                                val removed = newFrames.removeAt(idx)
+                                selectedFrameIds = selectedFrameIds - removed.id
+                                updateActiveProject(activeProject.copy(frames = newFrames))
                                 activeFrameIndex = activeFrameIndex.coerceIn(0, newFrames.size - 1)
                             }
                         },
@@ -582,29 +505,252 @@ fun AnimationStudioScreen(
                             val newFrames = activeProject.frames.toMutableList()
                             val item = newFrames.removeAt(from)
                             newFrames.add(to, item)
-                            activeProject = activeProject.copy(frames = newFrames)
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                             activeFrameIndex = to
                         },
                         onUpdateDuration = { idx, dur ->
                             val newFrames = activeProject.frames.toMutableList()
                             newFrames[idx] = newFrames[idx].copy(durationMs = dur)
-                            activeProject = activeProject.copy(frames = newFrames)
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                         },
+                        selectedFrameIds = selectedFrameIds,
+                        onToggleFrameSelection = ::toggleFrameSelection,
+                        onSelectAllFrames = ::selectAllFrames,
+                        onDeselectAllFrames = ::deselectAllFrames,
                         isDarkMode = isDarkMode
                     )
                 }
 
                 StudioTab.ANIMATE -> {
+                    // Compact Top Settings Bar at top of Animate (ONLY: TFT resolution presets, Width, Height, FPS, Loop Animation)
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = cardBg),
+                        border = BorderStroke(1.dp, borderColor)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = "TFT Resolution Presets:",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = primaryPurple
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                TFT_STUDIO_RESOLUTIONS.forEach { res ->
+                                    val isSel = activeProject.config.width == res.width && activeProject.config.height == res.height
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (isSel) primaryPurple else (if (isDarkMode) Color(0xFF332746) else Color(0xFFEDE3FD)),
+                                        border = if (isSel) null else BorderStroke(1.dp, borderColor),
+                                        modifier = Modifier.clickable {
+                                            widthInput = res.width.toString()
+                                            heightInput = res.height.toString()
+                                            resizeProjectDimensions(res.width, res.height)
+                                        }
+                                    ) {
+                                        Text(
+                                            text = res.name,
+                                            fontSize = 10.sp,
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (isSel) Color.White else textColor,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = widthInput,
+                                    onValueChange = {
+                                        widthInput = it.filter { c -> c.isDigit() }.take(4)
+                                        val w = widthInput.toIntOrNull()
+                                        if (w != null && w in 16..640) {
+                                            resizeProjectDimensions(w, activeProject.config.height)
+                                        }
+                                    },
+                                    label = { Text("Width", fontSize = 10.sp) },
+                                    modifier = Modifier.weight(1f),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true
+                                )
+                                OutlinedTextField(
+                                    value = heightInput,
+                                    onValueChange = {
+                                        heightInput = it.filter { c -> c.isDigit() }.take(4)
+                                        val h = heightInput.toIntOrNull()
+                                        if (h != null && h in 16..640) {
+                                            resizeProjectDimensions(activeProject.config.width, h)
+                                        }
+                                    },
+                                    label = { Text("Height", fontSize = 10.sp) },
+                                    modifier = Modifier.weight(1f),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true
+                                )
+                                OutlinedTextField(
+                                    value = fpsInput,
+                                    onValueChange = {
+                                        fpsInput = it.filter { c -> c.isDigit() }.take(2)
+                                        val f = fpsInput.toIntOrNull()
+                                        if (f != null && f in 1..60) {
+                                            updateActiveProject(
+                                                activeProject.copy(config = activeProject.config.copy(fps = f))
+                                            )
+                                        }
+                                    },
+                                    label = { Text("FPS", fontSize = 10.sp) },
+                                    modifier = Modifier.weight(0.9f),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true
+                                )
+                            }
+
+                            Spacer(Modifier.height(4.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.clickable {
+                                        updateActiveProject(
+                                            activeProject.copy(config = activeProject.config.copy(loop = !activeProject.config.loop))
+                                        )
+                                    }
+                                ) {
+                                    Checkbox(
+                                        checked = activeProject.config.loop,
+                                        onCheckedChange = {
+                                            updateActiveProject(
+                                                activeProject.copy(config = activeProject.config.copy(loop = it))
+                                            )
+                                        }
+                                    )
+                                    Text("Loop Animation", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textColor)
+                                }
+
+                                Text(
+                                    text = "${activeProject.config.width}×${activeProject.config.height} · ${activeProject.config.fps} FPS",
+                                    fontSize = 11.sp,
+                                    color = primaryPurple,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
                     TftDisplayMockup(
                         frames = activeProject.frames,
                         config = activeProject.config,
                         activeFrameIndex = activeFrameIndex,
                         onFrameChange = { activeFrameIndex = it },
-                        onConfigChange = { activeProject = activeProject.copy(config = it) },
+                        onConfigChange = { newConfig ->
+                            updateActiveProject(activeProject.copy(config = newConfig), syncInputs = true)
+                        },
                         isDarkMode = isDarkMode
                     )
 
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
+
+                    // Migrated Face Expression Templates Quick Picker (all 9 expressions)
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = cardBg),
+                        border = BorderStroke(1.dp, borderColor)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "🤖 LoveBot Face Expressions (9 Templates)",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = primaryPurple
+                                )
+                                Text(
+                                    text = activeProject.name,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isOled) activeProject.config.phosphorColor.onColor else Color(0xFF4EFA9D)
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                TemplateGalleryData.FACE_EXPRESSION_TEMPLATES.forEach { tmpl ->
+                                    val isSelected = activeProject.name == tmpl.name
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isSelected) primaryPurple else (if (isDarkMode) Color(0xFF332746) else Color(0xFFEDE3FD)),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isSelected) (if (isOled) activeProject.config.phosphorColor.onColor else Color(0xFF4EFA9D)) else borderColor
+                                        ),
+                                        modifier = Modifier.clickable {
+                                            val proj = tmpl.toProject(
+                                                targetWidth = tmpl.nativeWidth,
+                                                targetHeight = tmpl.nativeHeight,
+                                                preferredConfig = activeProject.config
+                                            )
+                                            updateActiveProject(proj, syncInputs = true, resetSelectionToAll = true)
+                                            activeFrameIndex = 0
+                                            syncProcessedAnimation(proj, selectForExport = true)
+                                        }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(tmpl.icon, fontSize = 13.sp)
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                text = tmpl.name,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (isSelected) Color.White else textColor
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
 
                     TimelineEditorView(
                         frames = activeProject.frames,
@@ -612,23 +758,27 @@ fun AnimationStudioScreen(
                         activeFrameIndex = activeFrameIndex,
                         onFrameSelect = { activeFrameIndex = it },
                         onAddFrame = {
+                            val newFrame = AnimationFrame(pixels = IntArray(activeProject.config.width * activeProject.config.height) { 0xFF000000.toInt() })
                             val newFrames = activeProject.frames.toMutableList()
-                            newFrames.add(AnimationFrame(pixels = IntArray(activeProject.config.width * activeProject.config.height) { 0xFF000000.toInt() }))
-                            activeProject = activeProject.copy(frames = newFrames)
+                            newFrames.add(newFrame)
+                            selectedFrameIds = selectedFrameIds + newFrame.id
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                             activeFrameIndex = newFrames.size - 1
                         },
                         onDuplicateFrame = { idx ->
                             val newFrames = activeProject.frames.toMutableList()
                             val cloned = newFrames[idx].clone(UUID.randomUUID().toString())
                             newFrames.add(idx + 1, cloned)
-                            activeProject = activeProject.copy(frames = newFrames)
+                            selectedFrameIds = selectedFrameIds + cloned.id
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                             activeFrameIndex = idx + 1
                         },
                         onDeleteFrame = { idx ->
                             if (activeProject.frames.size > 1) {
                                 val newFrames = activeProject.frames.toMutableList()
-                                newFrames.removeAt(idx)
-                                activeProject = activeProject.copy(frames = newFrames)
+                                val removed = newFrames.removeAt(idx)
+                                selectedFrameIds = selectedFrameIds - removed.id
+                                updateActiveProject(activeProject.copy(frames = newFrames))
                                 activeFrameIndex = activeFrameIndex.coerceIn(0, newFrames.size - 1)
                             }
                         },
@@ -636,24 +786,89 @@ fun AnimationStudioScreen(
                             val newFrames = activeProject.frames.toMutableList()
                             val item = newFrames.removeAt(from)
                             newFrames.add(to, item)
-                            activeProject = activeProject.copy(frames = newFrames)
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                             activeFrameIndex = to
                         },
                         onUpdateDuration = { idx, dur ->
                             val newFrames = activeProject.frames.toMutableList()
                             newFrames[idx] = newFrames[idx].copy(durationMs = dur)
-                            activeProject = activeProject.copy(frames = newFrames)
+                            updateActiveProject(activeProject.copy(frames = newFrames))
                         },
+                        selectedFrameIds = selectedFrameIds,
+                        onToggleFrameSelection = ::toggleFrameSelection,
+                        onSelectAllFrames = ::selectAllFrames,
+                        onDeselectAllFrames = ::deselectAllFrames,
                         isDarkMode = isDarkMode
                     )
+
+                    Spacer(Modifier.height(12.dp))
+
+                    val selectedCount = activeProject.frames.count { it.id in selectedFrameIds }
+                    Button(
+                        onClick = {
+                            val selectedProject = activeProject.withSelectedFrames(selectedFrameIds)
+                            if (selectedProject.frames.isEmpty()) {
+                                Toast.makeText(
+                                    context,
+                                    "Select at least one frame before generating firmware code!",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                return@Button
+                            }
+                            syncProcessedAnimation(selectedProject, selectForExport = true)
+                            currentTab = StudioTab.EXPORT
+                            Toast.makeText(
+                                context,
+                                "Generated ${activeProject.config.displayLabel} code for $selectedCount selected frame(s) ⚡",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (selectedCount > 0) primaryPurple else Color(0xFF5A4C70)
+                        )
+                    ) {
+                        Text("⚡", fontSize = 16.sp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (selectedCount > 0)
+                                "Generate ${activeProject.config.displayLabel} Code ($selectedCount/${activeProject.frames.size} Frames) & Open Export"
+                            else
+                                "Select ≥1 Frame to Generate Firmware Code",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
                 }
 
                 StudioTab.IMPORT -> {
                     ImportMediaView(
                         config = activeProject.config,
                         onImportComplete = { importedFrames ->
-                            activeProject = activeProject.copy(frames = importedFrames)
+                            val updated = activeProject.copy(
+                                frames = importedFrames,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            updateActiveProject(updated, resetSelectionToAll = true)
                             activeFrameIndex = 0
+                            syncProcessedAnimation(updated, selectForExport = true)
+                            currentTab = StudioTab.ANIMATE
+                        },
+                        onImportNamed = { importedTitle, importedFrames ->
+                            val updated = activeProject.copy(
+                                id = UUID.randomUUID().toString(),
+                                name = importedTitle,
+                                frames = importedFrames,
+                                updatedAt = System.currentTimeMillis(),
+                                category = "Imported Media"
+                            )
+                            updateActiveProject(updated, resetSelectionToAll = true)
+                            activeFrameIndex = 0
+                            syncProcessedAnimation(updated, selectForExport = true)
                             currentTab = StudioTab.ANIMATE
                         },
                         isDarkMode = isDarkMode
@@ -664,20 +879,19 @@ fun AnimationStudioScreen(
                     ProjectsManagerView(
                         currentProject = activeProject,
                         onOpenProject = { loaded ->
-                            activeProject = loaded
+                            updateActiveProject(loaded, syncInputs = true, resetSelectionToAll = true)
                             activeFrameIndex = 0
-                            widthInput = loaded.config.width.toString()
-                            heightInput = loaded.config.height.toString()
-                            fpsInput = loaded.config.fps.toString()
+                            syncProcessedAnimation(loaded, selectForExport = true)
                             currentTab = StudioTab.ANIMATE
                             Toast.makeText(context, "Opened \"${loaded.name}\"", Toast.LENGTH_SHORT).show()
                         },
                         onNewProject = {
-                            activeProject = AnimationProject(
+                            val fresh = AnimationProject(
                                 name = "New Animation",
                                 config = activeProject.config,
                                 frames = listOf(AnimationFrame(pixels = IntArray(activeProject.config.width * activeProject.config.height) { 0xFF000000.toInt() }))
                             )
+                            updateActiveProject(fresh, syncInputs = true, resetSelectionToAll = true)
                             activeFrameIndex = 0
                             currentTab = StudioTab.DRAW
                             Toast.makeText(context, "New project initialized!", Toast.LENGTH_SHORT).show()
@@ -687,9 +901,24 @@ fun AnimationStudioScreen(
                 }
 
                 StudioTab.EXPORT -> {
+                    val availableForExport = remember(processedAnimations.toList(), savedProjectsList) {
+                        (processedAnimations + savedProjectsList).distinctBy { it.id }
+                    }
+                    val exportTarget = availableForExport.firstOrNull { it.id == selectedExportProjectId }
+                        ?: activeProject.withSelectedFrames(selectedFrameIds)
+
                     ExportTransferView(
-                        project = activeProject,
-                        isDarkMode = isDarkMode
+                        project = exportTarget,
+                        isDarkMode = isDarkMode,
+                        availableAnimations = availableForExport,
+                        onSelectAnimation = { selected ->
+                            selectedExportProjectId = selected.id
+                            updateActiveProject(selected, syncInputs = true, resetSelectionToAll = true)
+                            activeFrameIndex = 0
+                        },
+                        onBackToAnimate = {
+                            currentTab = StudioTab.ANIMATE
+                        }
                     )
                 }
             }
