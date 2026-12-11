@@ -19,7 +19,9 @@
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <WebSocketsClient.h>
+#include <ArduinoJson.h>  // >= 7.0 (Library Manager) — display protocol parsing
 #include <driver/i2s.h>
+#include <math.h>
 #include <esp_system.h>
 #include <esp_mac.h>
 
@@ -229,6 +231,235 @@ static void renderTftStatus(bool force = false) {
     tft.setCursor(16, 220);
     tft.setTextColor(lastError.length() > 0 ? 0xF800 : 0x07FF);
     tft.println(lastError.length() > 0 ? lastError : statusLine);
+#endif
+}
+
+// =====================================================================
+// ESP32 Display Protocol (standard JSON via relay text frames — see
+// docs/ESP32_DISPLAY_PROTOCOL.md). {"type":"display","status":...,
+// "title":...,"results":[{name,price,platform,availability,detail}],
+// "speech":...,"expression":"happy"} — display fields only, never HTML
+// or credentials. While a display message is active (60 s), it takes
+// precedence over the status screen below.
+// =====================================================================
+#define DISP_MAX_RESULTS 12
+#define DISP_PAGE_SIZE 4
+static String dispType = "general";
+static String dispStatus = "success";
+static String dispTitle = "LoveBot";
+static String dispSpeech = "";
+static String dispExpression = "idle";
+static String dispRequestId = "";
+static String dispNames[DISP_MAX_RESULTS];
+static String dispPrices[DISP_MAX_RESULTS];
+static String dispMeta[DISP_MAX_RESULTS];
+static int dispResultCount = 0;
+static int dispPage = 0;
+static int dispTotalPages = 1;
+static volatile bool displayDirty = false;
+static unsigned long displayUntilMs = 0;
+static unsigned long lastDispAnimMs = 0;
+
+static String sanitizeDisplayText(const String& in) {
+    String s = in;
+    s.replace("\xE2\x82\xB9", "Rs");  // ₹
+    s.replace("\xE2\x80\xA6", "..."); // …
+    s.replace("\xE2\x80\xA2", "-");   // •
+    s.replace("\xE2\x98\x85", "*");   // ★
+    s.replace("\xE2\x86\x92", "->");  // →
+    s.replace("\xE2\x80\x94", "-");   // —
+    return s;
+}
+
+static String truncDisp(const String& s, int maxChars) {
+    if ((int)s.length() <= maxChars) return s;
+    return s.substring(0, maxChars) + "...";
+}
+
+static bool handleDisplayJson(const String& body) {
+    if (body.length() == 0 || body.length() > 16000) return false;
+    JsonDocument doc;
+    if (deserializeJson(doc, body)) return false;
+    const char* t = doc["type"].as<const char*>();
+    dispType = t ? sanitizeDisplayText(String(t)) : "general";
+    const char* st = doc["status"].as<const char*>();
+    dispStatus = st ? String(st) : "success";
+    const char* ti = doc["title"].as<const char*>();
+    dispTitle = ti ? sanitizeDisplayText(String(ti)) : "LoveBot";
+    const char* sp = doc["speech"].as<const char*>();
+    dispSpeech = sp ? sanitizeDisplayText(String(sp)) : "";
+    const char* ex = doc["expression"].as<const char*>();
+    dispExpression = ex ? String(ex) : "idle";
+    const char* rq = doc["requestId"].as<const char*>();
+    dispRequestId = rq ? String(rq) : "";
+    dispResultCount = 0;
+    JsonArray arr = doc["results"].as<JsonArray>();
+    if (!arr.isNull()) {
+        for (JsonObject item : arr) {
+            if (dispResultCount >= DISP_MAX_RESULTS) break;
+            const char* nm = item["name"].as<const char*>();
+            if (!nm) continue;
+            int i = dispResultCount;
+            dispNames[i] = sanitizeDisplayText(String(nm));
+            String price;
+            JsonVariant pv = item["price"];
+            if (pv.is<const char*>()) price = String(pv.as<const char*>());
+            else if (pv.is<int>()) price = String("Rs") + String(pv.as<int>());
+            else if (pv.is<double>()) price = String("Rs") + String((long)(pv.as<double>() + 0.5));
+            dispPrices[i] = sanitizeDisplayText(price);
+            String meta;
+            const char* pf = item["platform"].as<const char*>();
+            const char* av = item["availability"].as<const char*>();
+            const char* de = item["detail"].as<const char*>();
+            if (pf && *pf) meta += String(pf);
+            if (av && *av) { if (meta.length()) meta += " | "; meta += String(av); }
+            if (de && *de) { if (meta.length()) meta += " | "; meta += String(de); }
+            dispMeta[i] = sanitizeDisplayText(meta);
+            dispResultCount++;
+        }
+    }
+    dispTotalPages = dispResultCount > 0 ? (dispResultCount + DISP_PAGE_SIZE - 1) / DISP_PAGE_SIZE : 1;
+    dispPage = 0;
+    JsonObject pg = doc["pagination"].as<JsonObject>();
+    if (!pg.isNull()) {
+        int p = pg["page"].as<int>();
+        if (p >= 0 && p < dispTotalPages) dispPage = p;
+    }
+    displayUntilMs = millis() + 60000UL;
+    displayDirty = true;
+    return true;
+}
+
+#if ENABLE_ST7789_TFT
+static void drawFace(int cx, int cy) {
+    tft.fillCircle(cx, cy, 27, 0x18E3);
+    tft.drawCircle(cx, cy, 27, 0x07FF);
+    int eyeR = (dispExpression == "listening") ? 5 : 4;
+    int eyeY = cy - 6 + (dispExpression == "thinking" ? -2 : 0);
+    tft.fillCircle(cx - 10, eyeY, eyeR, ST77XX_WHITE);
+    tft.fillCircle(cx + 10, eyeY, eyeR, ST77XX_WHITE);
+    if (dispExpression == "happy") {
+        for (double a = 0.35; a < 2.8; a += 0.15) {
+            int x = cx + (int)(cos(a) * 12);
+            int y = cy + 2 + (int)(sin(a) * 7);
+            tft.fillRect(x, y, 3, 3, ST77XX_WHITE);
+        }
+    } else if (dispExpression == "speaking") {
+        int h = 6 + (int)((millis() / 300) % 3) * 4;
+        tft.fillRect(cx - 8, cy + 6, 16, h, ST77XX_WHITE);
+    } else if (dispExpression == "listening") {
+        tft.drawCircle(cx, cy + 11, 5, ST77XX_WHITE);
+    } else if (dispExpression == "sad") {
+        for (double a = 0.35; a < 2.8; a += 0.15) {
+            int x = cx + (int)(cos(a) * 12);
+            int y = cy + 16 - (int)(sin(a) * 7);
+            tft.fillRect(x, y, 3, 3, ST77XX_WHITE);
+        }
+        tft.drawLine(cx - 16, cy - 16, cx - 4, cy - 11, ST77XX_WHITE);
+        tft.drawLine(cx + 16, cy - 16, cx + 4, cy - 11, ST77XX_WHITE);
+    } else if (dispExpression == "thinking") {
+        tft.drawLine(cx - 8, cy + 11, cx + 8, cy + 11, ST77XX_WHITE);
+        tft.fillCircle(cx, cy - 16, 2, 0x07FF);
+        tft.fillCircle(cx + 9, cy - 18, 2, 0x07FF);
+    } else {
+        tft.drawLine(cx - 7, cy + 10, cx + 7, cy + 10, 0xAD55);
+    }
+}
+
+static void renderDisplayPage() {
+    tft.fillScreen(ST77XX_BLACK);
+    tft.setTextWrap(false);
+    tft.setCursor(12, 10);
+    tft.setTextSize(2);
+    tft.setTextColor(dispStatus == "error" ? 0xF800 : 0x07FF);
+    tft.print(truncDisp(dispTitle, 34));
+    drawFace(438, 36);
+    if (dispStatus == "loading" || dispExpression == "thinking") {
+        int cx = 240, cy = 170;
+        int a0 = (int)((millis() / 80) % 360);
+        for (int k = 0; k < 10; k++) {
+            double a = (a0 + k * 24) * 0.0174533;
+            int x = cx + (int)(cos(a) * 34);
+            int y = cy + (int)(sin(a) * 34);
+            tft.fillCircle(x, y, 4, 0x07FF);
+        }
+        tft.setCursor(170, 230);
+        tft.setTextSize(2);
+        tft.setTextColor(ST77XX_WHITE);
+        tft.print("Thinking...");
+    } else if (dispResultCount > 0) {
+        int start = dispPage * DISP_PAGE_SIZE;
+        int end = min(dispResultCount, start + DISP_PAGE_SIZE);
+        int y = 66;
+        tft.setTextSize(2);
+        for (int i = start; i < end; i++) {
+            tft.setCursor(12, y);
+            tft.setTextColor(ST77XX_WHITE);
+            tft.print(truncDisp(dispNames[i], 38));
+            y += 22;
+            String meta = dispPrices[i];
+            if (dispMeta[i].length()) {
+                if (meta.length()) meta += "  ";
+                meta += dispMeta[i];
+            }
+            if (meta.length()) {
+                tft.setCursor(12, y);
+                tft.setTextColor(0xFFE0);
+                tft.print(truncDisp(meta, 44));
+                y += 20;
+            }
+            y += 14;
+        }
+        if (dispSpeech.length()) {
+            tft.setCursor(12, 268);
+            tft.setTextSize(1);
+            tft.setTextColor(0xAD55);
+            tft.print(truncDisp(dispSpeech, 76));
+        }
+    } else {
+        tft.setTextSize(2);
+        tft.setTextColor(dispStatus == "error" ? 0xF800 : ST77XX_WHITE);
+        if (dispStatus == "empty") {
+            tft.setCursor(12, 66);
+            tft.print("No results found");
+        }
+        String rest = dispSpeech;
+        int y = dispStatus == "empty" ? 100 : 66;
+        while (rest.length() && y < 264) {
+            if ((int)rest.length() <= 38) {
+                tft.setCursor(12, y);
+                tft.print(rest);
+                break;
+            }
+            int cut = rest.lastIndexOf(' ', 38);
+            if (cut <= 0) cut = 38;
+            tft.setCursor(12, y);
+            tft.print(rest.substring(0, cut));
+            rest = rest.substring(cut + 1);
+            y += 24;
+        }
+    }
+    tft.setCursor(12, 296);
+    tft.setTextSize(2);
+    tft.setTextColor(0xAD55);
+    tft.print("Page " + String(dispPage + 1) + "/" + String(dispTotalPages));
+    tft.setCursor(340, 296);
+    tft.print(truncDisp(dispExpression, 10));
+    tft.setTextWrap(true);
+}
+#endif
+
+static void serviceDisplay() {
+#if ENABLE_ST7789_TFT
+    if (displayDirty) {
+        renderDisplayPage();
+        displayDirty = false;
+        lastDispAnimMs = millis();
+    } else if ((dispExpression == "speaking" || dispExpression == "thinking" || dispStatus == "loading") &&
+               millis() - lastDispAnimMs > 280) {
+        lastDispAnimMs = millis();
+        renderDisplayPage();
+    }
 #endif
 }
 
@@ -558,6 +789,11 @@ static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
             } else if (msgType == "stop") {
                 stopAudioPlayback();
                 statusLine = "Stream stopped";
+            } else if (msgType == "display") {
+                // Standard display protocol forwarded by the relay DO.
+                if (handleDisplayJson(msg)) {
+                    statusLine = "Display updated";
+                }
             } else if (msgType == "quota_exceeded") {
                 stopAudioPlayback();
                 lastError = "Daily relay quota reached";
@@ -716,5 +952,10 @@ void loop() {
     }
 
     sendTelemetryIfConnected();
-    renderTftStatus(false);
+    // Display message takes precedence for 60 s; then the status screen resumes.
+    if ((long)(millis() - displayUntilMs) < 0) {
+        serviceDisplay();
+    } else {
+        renderTftStatus(false);
+    }
 }
