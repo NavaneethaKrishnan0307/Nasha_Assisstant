@@ -717,6 +717,52 @@ class DistrictShowtimeParserTests(unittest.TestCase):
         self.assertIsNone(server.parse_district_seat_aria("Sort by price"))
 
 
+class OrdersHelperTests(unittest.TestCase):
+    def test_login_wall_detection(self):
+        self.assertTrue(
+            server.looks_like_login_wall(
+                "https://www.amazon.in/ap/signin", "Hello, sign in to your account"
+            )
+        )
+        self.assertTrue(
+            server.looks_like_login_wall(
+                "https://www.redbus.in/mybookings?login=true", "Enter email / mobile number"
+            )
+        )
+        self.assertFalse(
+            server.looks_like_login_wall(
+                "https://www.amazon.in/gp/your-account/order-history",
+                "Your Orders Order ID: 402-1234567-8901234 Upcoming",
+            )
+        )
+
+    def test_parse_booking_card_text(self):
+        parsed = server.parse_booking_card_text(
+            "ATS Travels Chennai to Salem\nOrder ID: 402-1234567-8901234\nUpcoming\nCancel"
+        )
+        self.assertEqual(parsed["ref"], "402-1234567-8901234")
+        self.assertEqual(parsed["status"], "Upcoming")
+        self.assertIn("ATS Travels", parsed["title"])
+
+    def test_cancel_endpoint_requires_confirm(self):
+        client = TestClient(server.app)
+        saved = os.environ.get("PRICE_FEED_API_KEY")
+        os.environ["PRICE_FEED_API_KEY"] = "cancel-secret"
+        try:
+            res = client.post(
+                "/cancel",
+                json={"platform": "redbus", "bookingRef": "X1", "confirm": False},
+                headers={"x-api-key": "cancel-secret"},
+            )
+            self.assertEqual(res.status_code, 400)
+            self.assertIn("confirm", res.json()["detail"])
+        finally:
+            if saved is None:
+                os.environ.pop("PRICE_FEED_API_KEY", None)
+            else:
+                os.environ["PRICE_FEED_API_KEY"] = saved
+
+
 class HttpContractTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)

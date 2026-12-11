@@ -132,6 +132,28 @@ object Esp32DisplayProtocol {
             }
         }
 
+        payload.bookings?.let { bookings ->
+            if (bookings.items.isNotEmpty()) {
+                return buildMessage(
+                    type = "bookings",
+                    title = listOfNotNull("Bookings", bookings.platform).joinToString(" • "),
+                    results = bookings.items.map { item ->
+                        DisplayResult(
+                            name = item.title ?: item.ref ?: "Booking",
+                            price = null,
+                            platform = bookings.platform,
+                            availability = item.status,
+                            detail = item.ref
+                        )
+                    },
+                    speech = speech,
+                    expression = "happy",
+                    requestId = requestId,
+                    present = true
+                )
+            }
+        }
+
         payload.movieSeatMap?.let { seatMap ->
             val available = seatMap.seats.filter { it.isAvailable }
             if (available.isNotEmpty()) {

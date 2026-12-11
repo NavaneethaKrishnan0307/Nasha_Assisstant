@@ -371,6 +371,10 @@ export function extractRichPayloadFromToolOutputs(executedToolOutputs = []) {
         payload.cartSummary = rp.cartSummary;
         hasContent = true;
       }
+      if (rp.bookings && typeof rp.bookings === "object") {
+        payload.bookings = rp.bookings;
+        hasContent = true;
+      }
       if (rp.reviews && typeof rp.reviews === "object") {
         payload.reviews = rp.reviews;
         hasContent = true;

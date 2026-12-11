@@ -183,6 +183,28 @@ export function buildDisplayFromRichPayload(richPayload, { speech = "", expressi
     });
   }
 
+  if (
+    richPayload.bookings &&
+    Array.isArray(richPayload.bookings.items) &&
+    richPayload.bookings.items.length > 0
+  ) {
+    return buildDisplayMessage({
+      requestId,
+      type: "bookings",
+      title: `Bookings${richPayload.bookings.platform ? ` • ${richPayload.bookings.platform}` : ""}`,
+      expression: "happy",
+      speech,
+      page,
+      results: richPayload.bookings.items.map((b) => ({
+        name: b.title || b.ref || "Booking",
+        price: null,
+        platform: richPayload.bookings.platform || null,
+        availability: b.status || null,
+        detail: b.ref || null
+      }))
+    });
+  }
+
   if (richPayload.movieSeatMap && Array.isArray(richPayload.movieSeatMap.seats) && richPayload.movieSeatMap.seats.length > 0) {
     const seatMap = richPayload.movieSeatMap;
     return buildDisplayMessage({

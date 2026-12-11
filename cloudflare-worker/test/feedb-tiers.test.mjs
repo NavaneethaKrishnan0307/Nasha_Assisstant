@@ -36,6 +36,55 @@ function mockFetch(url, opts = {}) {
       )
     );
   }
+  if (u.includes("feed.test/orders")) {
+    let platform = "redbus";
+    try {
+      platform = JSON.parse(opts.body || "{}").platform || platform;
+    } catch {}
+    if (platform === "amazon") {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: false,
+            status: "LOGIN_REQUIRED",
+            message: "Please sign in to Amazon India once in the Feed-B browser (py login.py amazon), then I can list your bookings.",
+            loginUrl: "https://www.amazon.in/ap/signin"
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    }
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          status: "OK",
+          bookings: [
+            { ref: "TB12345678", title: "ATS Travels Chennai to Salem", status: "Upcoming", cancelAvailable: true }
+          ],
+          ordersUrl: "https://www.redbus.in/mybookings"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+  }
+  if (u.includes("feed.test/cancel")) {
+    let ref = "TB12345678";
+    try {
+      ref = JSON.parse(opts.body || "{}").bookingRef || ref;
+    } catch {}
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          status: "CANCELLED",
+          bookingRef: ref,
+          confirmationText: "Your booking has been cancelled successfully. Refund initiated."
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+  }
   if (u.includes("feed.test/showtimes")) {
     return Promise.resolve(
       new Response(
@@ -378,6 +427,44 @@ test("router direct args decode District showId from app seat-check message", ()
   assert.equal(args.showtime, "09:00 AM");
   assert.equal(args.movieName, "Makkal Kaavalan");
   assert.equal(args.theatreUrl, "https://www.district.in/movies/pvr-sathyam-CD1");
+});
+
+test("orders: login-required is honest, bookings list from account page", async () => {
+  const byName = buildTools();
+  const amazon = await byName.get("listMyBookings").function({ platform: "amazon" });
+  assert.equal(amazon.ok, false);
+  assert.equal(amazon.error, "LOGIN_REQUIRED");
+
+  const redbus = await byName.get("listMyBookings").function({ platform: "redbus" });
+  assert.equal(redbus.ok, true);
+  assert.equal(redbus.bookings[0].ref, "TB12345678");
+  assert.equal(redbus.richPayload.bookings.items[0].status, "Upcoming");
+});
+
+test("cancel: confirmation gate first, provider-confirmed cancel second", async () => {
+  const byName = buildTools();
+  const gated = await byName.get("cancelBooking").function({ platform: "redbus", bookingRef: "TB12345678" });
+  assert.equal(gated.ok, false);
+  assert.equal(gated.error, "CONFIRMATION_REQUIRED");
+  assert.equal(gated.booking.ref, "TB12345678");
+
+  const done = await byName.get("cancelBooking").function({
+    platform: "redbus",
+    bookingRef: "TB12345678",
+    confirmed: true
+  });
+  assert.equal(done.ok, true);
+  assert.equal(done.status, "CANCELLED");
+  assert.match(done.message, /confirmed the cancellation/);
+});
+
+test("router direct args for cancel extract platform/ref/confirmation", () => {
+  const args = buildFallbackToolArgs("cancelBooking", "cancel my bus ticket TB12345678, confirm");
+  assert.equal(args.platform, "redbus");
+  assert.equal(args.bookingRef, "TB12345678");
+  assert.equal(args.confirmed, true);
+  const unconfirmed = buildFallbackToolArgs("cancelBooking", "cancel my bus ticket TB12345678");
+  assert.equal(unconfirmed.confirmed, false);
 });
 
 test("router routes seat-layout requests to the seat tools", () => {

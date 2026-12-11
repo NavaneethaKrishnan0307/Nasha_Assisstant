@@ -97,11 +97,13 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
         "name": "Amazon India",
         "search_url": "https://www.amazon.in/s?k={q}",
         "login_url": "https://www.amazon.in/ap/signin",
+        "orders_url": "https://www.amazon.in/gp/your-account/order-history",
     },
     "flipkart": {
         "name": "Flipkart",
         "search_url": "https://www.flipkart.com/search?q={q}",
         "login_url": "https://www.flipkart.com/account/login",
+        "orders_url": "https://www.flipkart.com/account/orders",
     },
     # --- Fashion ---
     "meesho": {
@@ -119,11 +121,13 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
         "name": "redBus",
         "search_url": "https://www.redbus.in/bus-tickets/{from}-to-{to}?onward={date}",
         "login_url": "https://www.redbus.in/",
+        "orders_url": "https://www.redbus.in/mybookings",
     },
     "irctc": {
         "name": "IRCTC",
         "search_url": "https://www.irctc.co.in/nget/train-search",
         "login_url": "https://www.irctc.co.in/nget/train-search",
+        "orders_url": "https://www.irctc.co.in/nget/user-profile/my-profile",
     },
 }
 
@@ -1332,6 +1336,42 @@ async def fetch_platform_items(
 # HTTP API
 # --------------------------------------------------------------------------
 
+def looks_like_login_wall(url: str, text: str) -> bool:
+    """True when an account page bounced to a sign-in wall. Pure helper."""
+    low_url = (url or "").lower()
+    if any(token in low_url for token in ("signin", "sign-in", "/login", "login?")):
+        return True
+    low_text = (text or "").lower()[:3000]
+    has_order_context = any(
+        word in low_text for word in ("your orders", "my bookings", "order history", "my orders", "booking history")
+    )
+    return (
+        "sign in" in low_text or "login to your account" in low_text or "enter email" in low_text
+    ) and not has_order_context
+
+
+_BOOKING_REF_RE = re.compile(r"\b(?:Order|Booking|PNR|Ticket)(?:\s*(?:ID|No|Number|Ref))?\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{5,24})\b", re.I)
+_BOOKING_STATUSES = ("cancelled", "canceled", "delivered", "upcoming", "completed", "confirmed", "in progress", "shipped", "travelled", "traveled")
+
+
+def parse_booking_card_text(text: str) -> Dict[str, Any]:
+    """Extract ref/title/status from one orders-page card's text. Pure."""
+    lines = [re.sub(r"\s+", " ", l).strip() for l in (text or "").splitlines()]
+    lines = [l for l in lines if l]
+    ref = None
+    m = _BOOKING_REF_RE.search(" ".join(lines))
+    if m:
+        ref = m.group(1).strip()
+    status = None
+    for line in lines:
+        low = line.lower()
+        if any(s in low for s in _BOOKING_STATUSES) and len(line) <= 60:
+            status = line
+            break
+    title = next((l for l in lines if not _BOOKING_REF_RE.search(l) and len(l) >= 4), None)
+    return {"ref": ref, "title": title, "status": status}
+
+
 class ReviewsRequest(BaseModel):
     platform: str
     url: str
@@ -2180,6 +2220,303 @@ async def _district_movie_seatmap_impl(theatre_url: str, movie_name: str, time_t
                 }
             finally:
                 await context.close()
+
+
+class OrdersRequest(BaseModel):
+    platform: str
+
+
+async def _orders_impl(platform: str) -> Dict[str, Any]:
+    """List bookings/orders from the provider account page in the Feed-B
+    persistent profile. Honest LOGIN_REQUIRED when the session is not
+    signed in — never fabricates bookings."""
+    from playwright.async_api import async_playwright
+
+    orders_url = PLATFORMS[platform].get("orders_url") or PLATFORMS[platform]["login_url"]
+    profile_dir = PROFILE_ROOT / platform
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    async with _lock_for(platform):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 800},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(orders_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_500)
+                body_text = await page.locator("body").inner_text()
+                if looks_like_login_wall(page.url, body_text):
+                    return {
+                        "ok": False,
+                        "status": "LOGIN_REQUIRED",
+                        "message": f"Please sign in to {PLATFORMS[platform]['name']} once in the Feed-B browser (py login.py {platform}), then I can list your bookings.",
+                        "loginUrl": PLATFORMS[platform]["login_url"],
+                        "ordersUrl": page.url,
+                    }
+                cards = await page.evaluate(
+                    """() => {
+                        const out = [];
+                        const sels = ['a[href*=\"order\"]', 'a[href*=\"booking\"]', 'a[href*=\"ticket\"]'];
+                        // Card = smallest ancestor (<=1400 chars) of a Cancel control or orders link.
+                        const seeds = Array.from(document.querySelectorAll('button, a'));
+                        for (const el of seeds) {
+                            const t = (el.innerText || el.textContent || '').trim();
+                            if (!/^(cancel|view|track|invoice)/i.test(t)) continue;
+                            let p = el;
+                            for (let d = 0; d < 7 && p; d++) {
+                                p = p.parentElement;
+                                if (p && (p.innerText || '').length > 60 && (p.innerText || '').length < 1400) break;
+                            }
+                            if (p && p.innerText) out.push({text: p.innerText, hasCancel: /cancel/i.test(p.innerText)});
+                            if (out.length >= 12) break;
+                        }
+                        if (!out.length) {
+                            const headings = Array.from(document.querySelectorAll('h1,h2,h3,h4'));
+                            for (const h of headings.slice(0, 12)) {
+                                let p = h;
+                                for (let d = 0; d < 5 && p; d++) {
+                                    p = p.parentElement;
+                                    if (p && (p.innerText || '').length > 60 && (p.innerText || '').length < 1400) break;
+                                }
+                                if (p && p.innerText) out.push({text: p.innerText, hasCancel: /cancel/i.test(p.innerText)});
+                            }
+                        }
+                        return out;
+                    }"""
+                )
+                bookings = []
+                seen_refs = set()
+                for card in cards or []:
+                    parsed = parse_booking_card_text(card.get("text") or "")
+                    ref = parsed.get("ref")
+                    title = parsed.get("title") or ""
+                    # Logged-out account pages render marketing/footer blocks;
+                    # a real booking has a reference or a substantive title.
+                    if _is_junk_name(title):
+                        continue
+                    if not ref and (len(title) < 10 or title.lower() in ("redbus", "about", "consumer policy")):
+                        continue
+                    key = ref or title[:60]
+                    if not key or key in seen_refs:
+                        continue
+                    seen_refs.add(key)
+                    bookings.append(
+                        {
+                            "ref": ref,
+                            "title": parsed.get("title"),
+                            "status": parsed.get("status"),
+                            "cancelAvailable": bool(card.get("hasCancel")),
+                        }
+                    )
+                return {
+                    "ok": True,
+                    "status": "OK",
+                    "platform": PLATFORMS[platform]["name"],
+                    "bookings": bookings,
+                    "ordersUrl": page.url,
+                    "collectedAt": datetime.now(timezone.utc).isoformat(),
+                }
+            finally:
+                await context.close()
+
+
+class CancelRequest(BaseModel):
+    platform: str
+    bookingRef: str = ""
+    confirm: bool = False
+
+
+async def _cancel_impl(platform: str, booking_ref: str) -> Dict[str, Any]:
+    """Cancel one booking/order inside the signed-in Feed-B profile.
+    Only ever called after the Worker enforced confirmed=true. Success is
+    reported ONLY when the provider page itself confirms cancellation."""
+    from playwright.async_api import async_playwright
+
+    orders_url = PLATFORMS[platform].get("orders_url") or PLATFORMS[platform]["login_url"]
+    profile_dir = PROFILE_ROOT / platform
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    async with _lock_for(platform):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 800},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(orders_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_500)
+                body_text = await page.locator("body").inner_text()
+                if looks_like_login_wall(page.url, body_text):
+                    return {
+                        "ok": False,
+                        "status": "LOGIN_REQUIRED",
+                        "message": f"Please sign in to {PLATFORMS[platform]['name']} once in the Feed-B browser (py login.py {platform}) so I can manage that booking.",
+                        "loginUrl": PLATFORMS[platform]["login_url"],
+                    }
+                # Find and click the Cancel control inside the target card.
+                clicked = await page.evaluate(
+                    """(ref) => {
+                        const seeds = Array.from(document.querySelectorAll('button, a'))
+                            .filter(el => /^cancel/i.test((el.innerText || el.textContent || '').trim()));
+                        for (const el of seeds) {
+                            let p = el;
+                            for (let d = 0; d < 8 && p; d++) {
+                                p = p.parentElement;
+                                if (p && ref && (p.innerText || '').includes(ref)) {
+                                    el.scrollIntoView({block: 'center'});
+                                    el.click();
+                                    return true;
+                                }
+                                if (p && !ref) {
+                                    el.scrollIntoView({block: 'center'});
+                                    el.click();
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }""",
+                    booking_ref,
+                )
+                if not clicked:
+                    return {
+                        "ok": False,
+                        "status": "CANCEL_NOT_FOUND",
+                        "message": "I couldn't find a cancellable booking matching that reference on your account page. It may already be cancelled, travelled, or outside the cancellable window.",
+                        "ordersUrl": page.url,
+                    }
+                await page.wait_for_timeout(3_000)
+                # Reason selection (first option) then final confirm button.
+                try:
+                    await page.evaluate(
+                        """() => {
+                            const opt = document.querySelector('label, [role=\"radio\"], [role=\"option\"]');
+                            if (opt) opt.click();
+                        }"""
+                    )
+                except Exception:
+                    pass
+                confirm_clicked = False
+                for pattern in (
+                    r"confirm cancellation",
+                    r"yes,?\s*cancel",
+                    r"cancel booking",
+                    r"^cancel$",
+                    r"proceed",
+                ):
+                    try:
+                        btn = page.get_by_role("button", name=re.compile(pattern, re.I)).first
+                        await btn.click(timeout=4_000)
+                        confirm_clicked = True
+                        break
+                    except Exception:
+                        continue
+                if not confirm_clicked:
+                    try:
+                        confirm_clicked = await page.evaluate(
+                            """() => {
+                                const btns = Array.from(document.querySelectorAll('button, a'));
+                                const el = btns.find(b => /confirm cancellation|yes,? cancel|cancel booking/i.test(b.innerText || b.textContent || ''));
+                                if (el) { el.click(); return true; }
+                                return false;
+                            }"""
+                        )
+                    except Exception:
+                        confirm_clicked = False
+                await page.wait_for_timeout(4_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=6_000)
+                except Exception:
+                    pass
+                final_text = await page.locator("body").inner_text()
+                low = final_text.lower()
+                confirmed = any(
+                    phrase in low
+                    for phrase in (
+                        "cancelled successfully",
+                        "cancellation successful",
+                        "has been cancelled",
+                        "refund initiated",
+                        "refund will be processed",
+                        "cancelled!",
+                    )
+                )
+                snippet = re.sub(r"\s+", " ", final_text)[:300]
+                if confirmed:
+                    return {
+                        "ok": True,
+                        "status": "CANCELLED",
+                        "bookingRef": booking_ref or None,
+                        "confirmationText": snippet,
+                        "url": page.url,
+                        "collectedAt": datetime.now(timezone.utc).isoformat(),
+                    }
+                if not confirm_clicked:
+                    guidance = "The provider asked for extra steps I can't complete automatically (e.g. a reason/confirmation screen). "
+                else:
+                    guidance = "The provider page did not show a cancellation confirmation yet. "
+                return {
+                    "ok": False,
+                    "status": "UNCONFIRMED",
+                    "message": guidance + "I have NOT cancelled it — please open your bookings page to finish cancelling safely.",
+                    "ordersUrl": page.url,
+                    "pageText": snippet,
+                }
+            finally:
+                await context.close()
+
+
+@app.post("/orders", dependencies=[Depends(require_api_key)])
+async def orders(req: OrdersRequest) -> JSONResponse:
+    platform_key = normalize_platform(req.platform)
+    if platform_key not in ("redbus", "amazon", "flipkart", "irctc"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"orders listing not supported for platform '{req.platform}'. Use redbus, amazon, flipkart or irctc.",
+        )
+    try:
+        result = await asyncio.wait_for(
+            _orders_impl(platform_key), timeout=max(SEARCH_TIMEOUT_S, 120)
+        )
+    except asyncio.TimeoutError:
+        result = {"ok": False, "status": "TIMEOUT", "message": "Orders page fetch timed out; open the provider app to view bookings."}
+    return JSONResponse({**result, "platformKey": platform_key})
+
+
+@app.post("/cancel", dependencies=[Depends(require_api_key)])
+async def cancel(req: CancelRequest) -> JSONResponse:
+    platform_key = normalize_platform(req.platform)
+    if platform_key not in ("redbus", "amazon", "flipkart", "irctc"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"cancellation not supported for platform '{req.platform}'. Use redbus, amazon, flipkart or irctc.",
+        )
+    if not req.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="confirm=true is required: cancellation needs explicit user confirmation first.",
+        )
+    try:
+        result = await asyncio.wait_for(
+            _cancel_impl(platform_key, (req.bookingRef or "").strip()),
+            timeout=max(SEARCH_TIMEOUT_S, 180),
+        )
+    except asyncio.TimeoutError:
+        result = {"ok": False, "status": "TIMEOUT", "message": "Cancellation flow timed out; check the provider page before retrying — do not assume it cancelled."}
+    return JSONResponse({**result, "platformKey": platform_key})
 
 
 @app.post("/showtimes", dependencies=[Depends(require_api_key)])

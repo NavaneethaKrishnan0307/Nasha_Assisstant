@@ -15,6 +15,7 @@ import { getAllProviderDefinitions, getProviderDefinition } from "../services/pr
 import { createQuickCommerceService } from "../services/quickCommerceService.js";
 import { createSearchStorageStore } from "../services/searchStorageStore.js";
 import { createShoppingService } from "../services/shoppingService.js";
+import { createOrdersService } from "../services/ordersService.js";
 import { createTrainService } from "../services/trainService.js";
 import { sanitizeToolArguments } from "../utils.js";
 
@@ -137,6 +138,12 @@ export function createCommerceTravelTools({
     priceHistoryStore: activePriceHistoryStore,
     cache,
     waitUntil
+  });
+  const ordersService = createOrdersService({
+    fetchImpl,
+    env,
+    nowProvider,
+    timeoutMs
   });
   const quickCommerceService = createQuickCommerceService({
     fetchImpl,
@@ -708,6 +715,34 @@ export function createCommerceTravelTools({
         required: ["platform"]
       },
       function: wrap(shoppingService.buyShoppingProduct)
+    },
+    {
+      name: "listMyBookings",
+      description:
+        "List the user's bookings/orders on a provider account (redBus, Amazon, Flipkart, IRCTC) via the signed-in Feed-B browser profile. Returns references, titles and statuses; honestly reports LOGIN_REQUIRED when the profile isn't signed in. Never invents bookings.",
+      parameters: {
+        type: "object",
+        properties: {
+          platform: { type: "string", description: "redbus, amazon, flipkart or irctc" }
+        },
+        required: ["platform"]
+      },
+      function: wrap(ordersService.listMyBookings)
+    },
+    {
+      name: "cancelBooking",
+      description:
+        "Cancel a real booking/order on the provider account via Feed-B. SAFETY: first call WITHOUT confirmed (or let it read first) and present the found booking + provider policy to the user; only call with confirmed=true AFTER the user explicitly confirms (e.g. 'confirm cancel'). Success is reported only when the provider page itself confirms cancellation.",
+      parameters: {
+        type: "object",
+        properties: {
+          platform: { type: "string", description: "redbus, amazon, flipkart or irctc" },
+          bookingRef: { type: "string", description: "Booking/order/PNR reference when known" },
+          confirmed: { type: "boolean", description: "True ONLY after explicit user confirmation" }
+        },
+        required: ["platform"]
+      },
+      function: wrap(ordersService.cancelBooking)
     },
     {
       name: "getPriceHistory",

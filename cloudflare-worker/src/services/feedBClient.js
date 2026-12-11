@@ -289,6 +289,92 @@ export async function fetchFeedBMovieSeatmap({
   }
 }
 
+function feedBEndpoint(cfg, suffix) {
+  const endpoint = new URL(cfg.baseUrl);
+  endpoint.pathname = endpoint.pathname.endsWith("/search")
+    ? `${endpoint.pathname.slice(0, -"/search".length)}/${suffix}`
+    : `${endpoint.pathname.replace(/\/$/, "")}/${suffix}`;
+  endpoint.search = "";
+  return endpoint;
+}
+
+function feedBHeaders(cfg) {
+  return {
+    Authorization: `Bearer ${cfg.apiKey}`,
+    "x-api-key": cfg.apiKey,
+    "Content-Type": "application/json",
+    Accept: "application/json"
+  };
+}
+
+/**
+ * Bookings/orders on the signed-in provider account page via Feed-B.
+ * Returns { status: "OK"|"LOGIN_REQUIRED", bookings, loginUrl, ordersUrl }
+ * or null when Feed-B is unreachable.
+ */
+export async function fetchFeedBOrders({ env = {}, fetchImpl = fetch, platform, timeoutMs = 8000 } = {}) {
+  const cfg = getFeedBConfig(env);
+  if (!cfg.configured || !platform) return null;
+  try {
+    const data = await fetchJsonWithTimeout(
+      feedBEndpoint(cfg, "orders").toString(),
+      { method: "POST", headers: feedBHeaders(cfg), body: JSON.stringify({ platform }) },
+      Math.max(timeoutMs, 120000),
+      fetchImpl
+    );
+    if (!data) return null;
+    return {
+      status: coerceOptionalString(data.status) || (data.ok ? "OK" : "UNAVAILABLE"),
+      bookings: Array.isArray(data.bookings) ? data.bookings : [],
+      loginUrl: coerceOptionalString(data.loginUrl) || null,
+      ordersUrl: coerceOptionalString(data.ordersUrl) || null,
+      message: coerceOptionalString(data.message) || null
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Cancel one booking/order in the signed-in Feed-B profile. The caller
+ * MUST have explicit user confirmation (ordersService enforces the gate
+ * before this is ever invoked with confirmed intent). Returns the raw
+ * status incl. provider confirmation text, or null on transport failure.
+ */
+export async function fetchFeedBCancel({
+  env = {},
+  fetchImpl = fetch,
+  platform,
+  bookingRef = "",
+  timeoutMs = 8000
+} = {}) {
+  const cfg = getFeedBConfig(env);
+  if (!cfg.configured || !platform) return null;
+  try {
+    const data = await fetchJsonWithTimeout(
+      feedBEndpoint(cfg, "cancel").toString(),
+      {
+        method: "POST",
+        headers: feedBHeaders(cfg),
+        body: JSON.stringify({ platform, bookingRef, confirm: true })
+      },
+      Math.max(timeoutMs, 180000),
+      fetchImpl
+    );
+    if (!data) return null;
+    return {
+      status: coerceOptionalString(data.status) || "UNCONFIRMED",
+      bookingRef: coerceOptionalString(data.bookingRef) || bookingRef || null,
+      confirmationText: coerceOptionalString(data.confirmationText) || null,
+      loginUrl: coerceOptionalString(data.loginUrl) || null,
+      url: coerceOptionalString(data.url) || null,
+      message: coerceOptionalString(data.message) || null
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchFeedBItems({
   env = {},
   fetchImpl = fetch,

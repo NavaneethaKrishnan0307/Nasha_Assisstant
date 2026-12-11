@@ -804,6 +804,16 @@ function matchDirectAdvancedToolNames(
     return [...matched];
   }
 
+  // 0f. Account bookings listing / cancellation (redBus/Amazon/Flipkart/IRCTC)
+  if (/\bcancel(?:lation|s|led)?\b/i.test(text) && /\b(ticket|booking|order|pnr)\b/i.test(text)) {
+    matched.add("cancelBooking");
+    return [...matched];
+  }
+  if (/\bmy\s+(bookings|orders|tickets)\b/i.test(text) || /\bshow\b[^.?!]{0,40}\borders\b/i.test(text)) {
+    matched.add("listMyBookings");
+    return [...matched];
+  }
+
   // 0g. Product Reviews (Amazon/Flipkart live review extraction)
   if (/\breviews?\b/i.test(text) && /\b(amazon|flipkart)\b/i.test(text)) {
     matched.add("getProductReviews");
@@ -2407,6 +2417,30 @@ export function buildFallbackToolArgs(toolName, message) {
       query: cleaned || String(message || "").trim().slice(0, 120),
       ...(loc ? { location: loc } : {}),
       ...(pincodeMatch?.[1] ? { pincode: pincodeMatch[1] } : {})
+    };
+  }
+  if (toolName === "listMyBookings" || toolName === "cancelBooking") {
+    const lowerMsg = String(message || "").toLowerCase();
+    const platform = /redbus|\bbus\b/.test(lowerMsg)
+      ? "redbus"
+      : /amazon/.test(lowerMsg)
+        ? "amazon"
+        : /flipkart/.test(lowerMsg)
+          ? "flipkart"
+          : /irctc|\btrain\b/.test(lowerMsg)
+            ? "irctc"
+            : "";
+    const refMatch = String(message || "").match(
+      /\b(?:order|booking|pnr|ticket)(?:\s*(?:id|no|number|ref(?:erence)?))?\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,})\b/i
+    );
+    const confirmed =
+      toolName === "cancelBooking" &&
+      /\bcancel/i.test(lowerMsg) &&
+      /\b(confirm|yes|go ahead|proceed)\b/i.test(lowerMsg);
+    return {
+      ...(platform ? { platform } : {}),
+      ...(refMatch ? { bookingRef: refMatch[1] } : {}),
+      ...(toolName === "cancelBooking" ? { confirmed } : {})
     };
   }
   if (toolName === "getProductReviews" || toolName === "buyShoppingProduct") {

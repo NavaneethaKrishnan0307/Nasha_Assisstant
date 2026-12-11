@@ -124,6 +124,53 @@ fun AssistantRichPayloadView(
             )
         }
 
+        payload.bookings?.let { bookings ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = surfaceColor,
+                border = BorderStroke(1.dp, borderColor),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text(
+                        text = listOfNotNull("My Bookings", bookings.platform).joinToString(" • "),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = primaryColor
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    bookings.items.forEach { item ->
+                        Text(
+                            text = item.title ?: item.ref ?: "Booking",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = textColor
+                        )
+                        val meta = listOfNotNull(
+                            item.ref?.let { "Ref: $it" },
+                            item.status,
+                            if (item.cancelAvailable) "Cancellable" else null
+                        ).joinToString(" · ")
+                        if (meta.isNotEmpty()) {
+                            Text(text = meta, fontSize = 11.sp, color = mutedText)
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                    bookings.ordersUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                        Text(
+                            text = "Open bookings page",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = primaryColor,
+                            modifier = Modifier.clickable {
+                                onOpenProviderUrl(ProviderActionLink("Open Bookings", url, bookings.platform ?: "Provider"))
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
         payload.reviews?.let { reviews ->
             Surface(
                 shape = RoundedCornerShape(14.dp),
