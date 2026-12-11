@@ -1446,7 +1446,7 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
                 body_text = await page.locator("body").inner_text()
                 confirmed = "added to cart" in body_text.lower() or "cart subtotal" in body_text.lower()
                 total_text = None
-                m = re.search(r"(cart subtotal|price \( indian rupees|subtotal|total)[^\n₹]{0,40}?(?:₹|Rs\.?)\s*([\d,]+(?:\.\d+)?)", body_text, re.I)
+                m = re.search(r"(cart subtotal|price \( indian rupees|subtotal|total)[^₹]{0,40}?(?:₹|Rs\.?)\s*([\d,]+(?:\.\d+)?)", body_text, re.I | re.S)
                 if m:
                     total_text = re.sub(r"\s+", " ", m.group(0)).strip()[:160]
                 if not confirmed:
