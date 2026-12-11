@@ -44,6 +44,18 @@ const char* AP_PASSWORD  = "lovebot123";
 #define I2S_DOUT_PIN    7
 #define AUDIO_UDP_PORT  8888
 
+// -------- TTP223 Capacitive Touch Pagination (optional) --------
+// NOT wired on the bench unit yet: pins below are provisional defaults —
+// change TOUCH_PREV_PIN / TOUCH_NEXT_PIN to match your wiring before
+// connecting modules (VCC 3V3, GND, OUT -> pin; TTP223 OUT is HIGH on
+// touch, LOW idle). Set ENABLE_TTP223_TOUCH to 0 to compile it out.
+#define ENABLE_TTP223_TOUCH 1
+#if ENABLE_TTP223_TOUCH
+#define TOUCH_PREV_PIN      13
+#define TOUCH_NEXT_PIN      14
+#define TOUCH_DEBOUNCE_MS   220
+#endif
+
 // -------- Protocol Constants --------
 #define LBAU_HEADER_SIZE   28
 #define LBAU_FLAG_SILENT   0x00
@@ -614,7 +626,43 @@ static void serviceDisplay() {
 #endif
 }
 
+#if ENABLE_TTP223_TOUCH
+// Tap PREV/NEXT to page through multi-page display results. A tap only
+// registers on a LOW->HIGH edge after the pin was seen LOW, so an
+// unwired/floating pin (constant HIGH under INPUT_PULLUP) can never flip
+// pages. One tap = one page; release required before the next tap.
+static bool touchPrevArmed = false;
+static bool touchNextArmed = false;
+static unsigned long touchLastMs = 0;
+
+static void serviceTtp223Touch() {
+    if (dispTotalPages <= 1) return;
+    if (digitalRead(TOUCH_PREV_PIN) == LOW) touchPrevArmed = true;
+    if (digitalRead(TOUCH_NEXT_PIN) == LOW) touchNextArmed = true;
+    const unsigned long now = millis();
+    if (now - touchLastMs < TOUCH_DEBOUNCE_MS) return;
+    if (touchPrevArmed && digitalRead(TOUCH_PREV_PIN) == HIGH && dispPage > 0) {
+        touchPrevArmed = false;
+        touchLastMs = now;
+        dispPage--;
+    } else if (touchNextArmed && digitalRead(TOUCH_NEXT_PIN) == HIGH &&
+               dispPage < dispTotalPages - 1) {
+        touchNextArmed = false;
+        touchLastMs = now;
+        dispPage++;
+    } else {
+        return;
+    }
+    displayDirty = true;
+    displayUntilMs = millis() + 60000UL;
+}
+#endif
+
 static void initTft() {
+#if ENABLE_TTP223_TOUCH
+    pinMode(TOUCH_PREV_PIN, INPUT_PULLUP);
+    pinMode(TOUCH_NEXT_PIN, INPUT_PULLUP);
+#endif
 #if ENABLE_ST7789_TFT
     pinMode(TFT_BL_PIN, OUTPUT);
     digitalWrite(TFT_BL_PIN, HIGH);
@@ -762,5 +810,8 @@ void setup() {
 void loop() {
     server.handleClient();
     pollUdpPackets();
+#if ENABLE_TTP223_TOUCH
+    serviceTtp223Touch();
+#endif
     serviceDisplay();  // renders in main loop; I2S playback stays on its own task
 }

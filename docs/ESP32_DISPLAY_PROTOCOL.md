@@ -82,6 +82,21 @@ Board: ESP32S3 Dev Module, 16 MB Flash, 8 MB OPI PSRAM (existing settings unchan
 Results/state live in fixed 12-entry string arrays (PSRAM-friendly, no heap churn);
 JSON documents are capped at 16 KB.
 
+## Optional TTP223 touch pagination
+
+Both sketches include optional capacitive-touch page navigation for
+multi-page results: tap **PREV** for the previous page, **NEXT** for the
+next page (220 ms debounce, one page per tap, release to re-arm).
+
+- Controlled by `#define ENABLE_TTP223_TOUCH` (set `0` to compile out).
+- Pins are provisional `#define`s — `TOUCH_PREV_PIN 13`, `TOUCH_NEXT_PIN 14`
+  — because the modules are **not wired on the bench unit yet**. Change
+  them to your wiring before connecting: `VCC -> 3V3`, `GND -> GND`,
+  `OUT -> pin` (TTP223 OUT is HIGH on touch, LOW idle).
+- Safe while unwired: inputs use `INPUT_PULLUP` and a tap only registers
+  on a LOW→HIGH edge after the pin was seen LOW, so floating pins never
+  flip pages. Not yet compile/hardware-verified (no Arduino CLI here).
+
 ## Saved-login session testing (§7 of the integration spec)
 
 Sessions live in two places, **never on the ESP32**:
