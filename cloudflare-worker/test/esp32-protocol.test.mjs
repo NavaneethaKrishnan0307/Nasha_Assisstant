@@ -10,6 +10,25 @@ import {
 import { cleanReplyText } from "../src/utils.js";
 import { extractRichPayloadFromToolOutputs } from "../src/services/verification.js";
 
+test("rich payload extractor preserves reviews from tool outputs", () => {
+  const extracted = extractRichPayloadFromToolOutputs([
+    {
+      name: "getProductReviews",
+      output: {
+        richPayload: {
+          reviews: {
+            platform: "Amazon India",
+            positives: [{ rating: 5, title: "Great", text: "Loved it" }],
+            negatives: []
+          }
+        }
+      }
+    }
+  ]);
+  assert.equal(extracted.reviews.platform, "Amazon India");
+  assert.equal(extracted.reviews.positives[0].title, "Great");
+});
+
 test("rich payload extractor preserves cartSummary from tool outputs", () => {
   const extracted = extractRichPayloadFromToolOutputs([
     {

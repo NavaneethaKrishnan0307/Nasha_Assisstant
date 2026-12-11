@@ -511,9 +511,11 @@ class NashaAiApiService(
 
         fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
+            // Live Feed-B browser chains (search + reviews/seatmap) can take
+            // 1-3 minutes; allow for them instead of failing slow queries.
+            .readTimeout(300, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(130, TimeUnit.SECONDS)
+            .callTimeout(310, TimeUnit.SECONDS)
             .build()
     }
 }
