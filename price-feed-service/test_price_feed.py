@@ -63,6 +63,7 @@ class ExtractItemsTests(unittest.TestCase):
         milk = next(i for i in items if i["name"] == "Amul Taaza Toned Milk")
         self.assertEqual(milk["price"], 27.0)
         self.assertEqual(milk["mrp"], 28.0)
+        self.assertEqual(milk["quantity"], "500 ml")
 
     def test_next_data_json_parsed_and_deduplicated(self):
         items = server.items_from_html(NEXT_DATA_HTML, "milk", "https://example.test/search")

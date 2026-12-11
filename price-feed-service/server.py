@@ -35,7 +35,11 @@ BASE_DIR = Path(__file__).parent
 PROFILE_ROOT = BASE_DIR / "browser-profiles"
 LISTEN_HOST = os.environ.get("PRICE_FEED_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("PRICE_FEED_PORT", "17861"))
-HEADLESS = os.environ.get("PRICE_FEED_HEADLESS", "1") not in ("0", "false", "no")
+# Headed by default: Zepto/Blinkit serve blank pages to headless browsers
+# (verified live), while a visible window with a logged-in profile renders
+# the real search results with prices. Set PRICE_FEED_HEADLESS=1 to try
+# headless on platforms that allow it.
+HEADLESS = os.environ.get("PRICE_FEED_HEADLESS", "0") in ("1", "true", "yes")
 SEARCH_TIMEOUT_S = float(os.environ.get("PRICE_FEED_SEARCH_TIMEOUT_S", "45"))
 
 PLATFORMS: Dict[str, Dict[str, str]] = {
@@ -187,37 +191,47 @@ def _card_name(card_text: str) -> Optional[str]:
     return best
 
 
+def _card_quantity(card_text: str) -> Optional[str]:
+    match = re.search(r"\b\d+(?:\.\d+)?\s*(?:ml|g|kg|ltr|litre|litres|l)\b", card_text, re.I)
+    return re.sub(r"\s+", " ", match.group(0)).strip() if match else None
+
+
 def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, Any]]:
-    """Extract priced product cards from a rendered search page. Live page only."""
+    """Extract priced product cards from a rendered search page. Live page only.
+
+    DOM search-result cards are authoritative for the query, so they are
+    tried first. Embedded JSON state is only a fallback — pages also embed
+    unrelated recommendation widgets whose products must not win.
+    """
     soup = BeautifulSoup(html, "html.parser")
 
-    # 1) Embedded JSON state (Next.js data, JSON-LD, etc.) is most reliable.
-    for script in soup.find_all("script"):
-        text = script.string or script.get_text() or ""
-        if '"price"' not in text and "<!--" not in text:
-            continue
-        candidate = text.strip()
-        if candidate.startswith("{") or candidate.startswith("["):
-            try:
-                items = items_from_json_payload(json.loads(candidate), fallback_url)
-            except (ValueError, TypeError):
-                items = []
-            if items:
-                return items
-
-    # 2) DOM cards containing a ₹ price.
+    # 1) DOM cards containing a ₹ price. A product card is typically an <a>
+    #    wrapping ADD + ₹price + name + pack size + rating; stop climbing at
+    #    the first <a> ancestor or the smallest ancestor with a name.
     items: List[Dict[str, Any]] = []
     seen = set()
+    processed_cards = set()
     for element in soup.find_all(string=lambda t: t and "₹" in t):
+        if element.parent is not None and element.parent.name in ("script", "style"):
+            continue
         card = element
         card_text = ""
-        for _ in range(6):
+        for _ in range(7):
             if card is None:
                 break
+            if getattr(card, "name", None) in ("script", "style"):
+                card = None
+                card_text = ""
+                break
             card_text = card.get_text("\n")
+            if getattr(card, "name", None) == "a":
+                break
             if len(card_text) <= 400 and _card_name(card_text):
                 break
             card = card.parent
+        if not card_text or card is None or id(card) in processed_cards:
+            continue
+        processed_cards.add(id(card))
         # Prices come from the whole card (selling + struck MRP), not one span.
         # Only ₹-prefixed amounts count, so quantities like "500 ml" are ignored.
         amounts = [a for a in (parse_money(m) for m in _RUPEE_RE.findall(card_text)) if a]
@@ -233,14 +247,14 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
-        anchor = card.find("a", href=True) if card else None
+        anchor = card if getattr(card, "name", None) == "a" else card.find("a", href=True)
         url = anchor.get("href") if anchor and str(anchor.get("href", "")).startswith("http") else fallback_url
         items.append(
             {
                 "name": name,
                 "price": price,
                 "mrp": mrp,
-                "quantity": None,
+                "quantity": _card_quantity(card_text),
                 "brand": None,
                 "url": url,
                 "inStock": "out of stock" not in card_text.lower(),
@@ -256,7 +270,23 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
             it for it in items if any(token in it["name"].lower() for token in tokens)
         ]
         if matched:
-            return matched
+            items = matched
+    if items:
+        return items
+
+    # 2) Fallback: embedded JSON state (Next.js data, JSON-LD, etc.).
+    for script in soup.find_all("script"):
+        text = script.string or script.get_text() or ""
+        if '"price"' not in text and "<!--" not in text:
+            continue
+        candidate = text.strip()
+        if candidate.startswith("{") or candidate.startswith("["):
+            try:
+                items = items_from_json_payload(json.loads(candidate), fallback_url)
+            except (ValueError, TypeError):
+                items = []
+            if items:
+                return items
     return items
 
 

@@ -70,10 +70,12 @@ Response:
 
 ## Notes / troubleshooting
 
-- **403 / captcha / no items:** the platform challenged the headless browser.
+- **403 / captcha / no items:** the platform challenged the browser.
   Re-run `py login.py <platform>` (headed), complete any captcha manually,
-  confirm pincode in the site, and/or start the server with
-  `$env:PRICE_FEED_HEADLESS=0` so fetches run in a visible window.
+  and confirm pincode in the site. The server fetches **headed by default**
+  (`PRICE_FEED_HEADLESS` unset) because Zepto/Blinkit serve blank pages to
+  headless browsers — a browser window will visibly open per search; that
+  is expected. Set `PRICE_FEED_HEADLESS=1` only to try headless.
 - **Wrong prices for another area:** your saved browser profile's pincode
   wins — set it in the site via `login.py`; the API pincode is passed for
   reference/future use but the logged-in store determines price.
