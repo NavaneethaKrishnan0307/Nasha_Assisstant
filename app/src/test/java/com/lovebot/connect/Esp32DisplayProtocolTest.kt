@@ -1,0 +1,162 @@
+package com.lovebot.connect
+
+import com.lovebot.connect.assistant.display.Esp32DisplayClient
+import com.lovebot.connect.assistant.display.Esp32DisplayProtocol
+import com.lovebot.connect.assistant.model.BusCardItem
+import com.lovebot.connect.assistant.model.PriceComparisonData
+import com.lovebot.connect.assistant.model.PriceComparisonItem
+import com.lovebot.connect.assistant.model.RichAssistantPayload
+import com.lovebot.connect.assistant.model.TrainCardItem
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class Esp32DisplayProtocolTest {
+
+    private fun groceryPayload() = RichAssistantPayload(
+        priceComparison = PriceComparisonData(
+            domain = "quick_commerce",
+            items = listOf(
+                PriceComparisonItem(
+                    platform = "Zepto",
+                    productName = "Amul Taaza Toned Fresh Milk | Pouch",
+                    quantity = "500 ml",
+                    productPrice = 30.0,
+                    availability = "In Stock",
+                    productUrl = "https://www.zeptonow.com/search?token=secret"
+                )
+            )
+        )
+    )
+
+    @Test
+    fun build_mapsPriceComparisonToProductResultsWithoutUrls() {
+        val json = Esp32DisplayProtocol.build(groceryPayload(), "Milk is 30 rupees", RobotExpression.SPEAKING, "req-1")
+        assertEquals("product_results", json.getString("type"))
+        assertEquals("success", json.getString("status"))
+        assertEquals("req-1", json.getString("requestId"))
+        assertEquals("speaking", json.getString("expression"))
+        val first = json.getJSONArray("results").getJSONObject(0)
+        assertEquals("₹30", first.getString("price"))
+        assertEquals("Zepto", first.getString("platform"))
+        assertEquals("500 ml", first.getString("detail"))
+        assertFalse("payload must never leak product URLs/tokens", json.toString().contains("secret"))
+        assertFalse("payload must never leak product URLs", json.toString().contains("zeptonow.com"))
+    }
+
+    @Test
+    fun build_mapsTrainsAndBuses() {
+        val trains = Esp32DisplayProtocol.build(
+            RichAssistantPayload(
+                trains = listOf(
+                    TrainCardItem(
+                        trainNumber = "12635",
+                        trainName = "Vaigai SF Exp",
+                        departureTime = "13:15",
+                        arrivalTime = "20:30",
+                        fareRange = "340",
+                        availabilityStatus = "AVL 42"
+                    )
+                )
+            ),
+            "trains", RobotExpression.HAPPY, "r2"
+        )
+        assertEquals("train_results", trains.getString("type"))
+        assertEquals("12635 • Vaigai SF Exp", trains.getJSONArray("results").getJSONObject(0).getString("name"))
+        assertEquals("₹340", trains.getJSONArray("results").getJSONObject(0).getString("price"))
+
+        val buses = Esp32DisplayProtocol.build(
+            RichAssistantPayload(
+                buses = listOf(
+                    BusCardItem(
+                        tripId = "1",
+                        operator = "zingbus plus",
+                        busType = "A/C Sleeper",
+                        departureTime = "21:40",
+                        arrivalTime = "06:30",
+                        fare = 855.0,
+                        availableSeats = 10
+                    )
+                )
+            ),
+            "buses", RobotExpression.HAPPY, "r3"
+        )
+        assertEquals("bus_results", buses.getString("type"))
+        assertEquals("₹855", buses.getJSONArray("results").getJSONObject(0).getString("price"))
+        assertEquals("10 seats", buses.getJSONArray("results").getJSONObject(0).getString("availability"))
+    }
+
+    @Test
+    fun build_paginatesMoreThanPageSizeResults() {
+        val items = (1..9).map { i ->
+            PriceComparisonItem(platform = "Amazon", productName = "Product $i", productPrice = 100.0 * i)
+        }
+        val json = Esp32DisplayProtocol.build(
+            RichAssistantPayload(priceComparison = PriceComparisonData(domain = "shopping", items = items)),
+            "many", RobotExpression.HAPPY, "r4"
+        )
+        assertEquals(Esp32DisplayProtocol.PAGE_SIZE, json.getJSONArray("results").length())
+        val pagination = json.getJSONObject("pagination")
+        assertEquals(3, pagination.getInt("totalPages"))
+        assertTrue(pagination.getBoolean("hasMore"))
+        assertEquals(1, pagination.getInt("nextPage"))
+    }
+
+    @Test
+    fun buildGeneralAndErrorAndLoadingShapes() {
+        val general = Esp32DisplayProtocol.build(null, "hello", RobotExpression.LISTENING, "r5")
+        assertEquals("general", general.getString("type"))
+        assertEquals("listening", general.getString("expression"))
+        assertEquals("success", general.getString("status"))
+
+        val loading = Esp32DisplayProtocol.buildLoading("r6")
+        assertEquals("loading", loading.getString("status"))
+        assertEquals("thinking", loading.getString("expression"))
+
+        val error = Esp32DisplayProtocol.buildError("r7", "network down")
+        assertEquals("error", error.getString("type"))
+        assertEquals("sad", error.getString("expression"))
+        assertEquals("network down", error.getString("error"))
+    }
+
+    @Test
+    fun client_postsDisplayJsonToEsp32Endpoint() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{\"ok\":true}"))
+        server.start()
+        try {
+            val host = server.url("/").toString().removePrefix("http://").trimEnd('/')
+            val client = Esp32DisplayClient(hostProvider = { host })
+            val json = Esp32DisplayProtocol.build(groceryPayload(), "hi", RobotExpression.HAPPY, "req-9")
+            assertTrue(client.send(json))
+            val recorded = server.takeRequest()
+            assertEquals("/display", recorded.path)
+            assertEquals("POST", recorded.method)
+            assertTrue(recorded.body.readUtf8().contains("product_results"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun client_disabledOrUnreachableFailsSilently() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val host = server.url("/").toString().removePrefix("http://").trimEnd('/')
+            val disabled = Esp32DisplayClient(hostProvider = { host }, enabledProvider = { false })
+            assertFalse(disabled.send(Esp32DisplayProtocol.build(null, "x", RobotExpression.HAPPY, "r")))
+            assertEquals(0, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+        val unreachable = Esp32DisplayClient(hostProvider = { "127.0.0.1:1" })
+        assertFalse(unreachable.send(Esp32DisplayProtocol.build(null, "x", RobotExpression.HAPPY, "r")))
+    }
+}

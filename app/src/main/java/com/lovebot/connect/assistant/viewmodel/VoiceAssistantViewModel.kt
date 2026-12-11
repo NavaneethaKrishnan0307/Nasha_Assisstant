@@ -8,6 +8,8 @@ import com.lovebot.connect.RobotExpression
 import com.lovebot.connect.assistant.device.AndroidDeviceActionExecutor
 import com.lovebot.connect.assistant.device.DeviceActionExecutionResult
 import com.lovebot.connect.assistant.device.DeviceActionExecutor
+import com.lovebot.connect.assistant.display.Esp32DisplayClient
+import com.lovebot.connect.assistant.display.Esp32DisplayProtocol
 import com.lovebot.connect.assistant.device.NoOpDeviceActionExecutor
 import com.lovebot.connect.assistant.hardware.HttpEsp32AudioTransmitter
 import com.lovebot.connect.assistant.memory.ChatPromptHistoryStore
@@ -84,8 +86,27 @@ class VoiceAssistantViewModel(
     deviceContactLookup: DeviceContactLookup = EmptyDeviceContactLookup,
     private val whatsAppSender: WhatsAppMessageSender = NoOpWhatsAppMessageSender,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val chatPromptHistoryStore: ChatPromptHistoryStore = ChatPromptHistoryStore()
+    private val chatPromptHistoryStore: ChatPromptHistoryStore = ChatPromptHistoryStore(),
+    private val esp32DisplayClient: Esp32DisplayClient? = null
 ) : ViewModel() {
+
+    /**
+     * Fire-and-forget display update to the physical ESP32-S3 LoveBot.
+     * Failures are silent (robot may be off / on another network) and never
+     * block or break the conversation. Payload is display-only JSON.
+     */
+    private fun sendDisplayToRobot(
+        payload: RichAssistantPayload?,
+        speech: String,
+        expression: RobotExpression
+    ) {
+        val client = esp32DisplayClient ?: return
+        val requestId = UUID.randomUUID().toString().take(12)
+        val json = Esp32DisplayProtocol.build(payload, speech, expression, requestId)
+        viewModelScope.launch(ioDispatcher) {
+            runCatching { client.send(json) }
+        }
+    }
 
     private val whatsAppCoordinator = WhatsAppVoiceCoordinator(
         controlManager = controlManager,
@@ -330,6 +351,7 @@ class VoiceAssistantViewModel(
         happyResetJob?.cancel()
         speechClient.cancelListening()
         cancelActiveTts()
+        sendDisplayToRobot(null, "", RobotExpression.THINKING)
         onTranscriptRecognized(trimmed, ++activeTurnId)
     }
 
@@ -986,6 +1008,7 @@ class VoiceAssistantViewModel(
             )
         }
 
+        sendDisplayToRobot(richPayload, reply, RobotExpression.SPEAKING)
         speakTextWithFreshSession(
             text = reply,
             turnId = turnId,
@@ -1089,6 +1112,17 @@ class VoiceAssistantViewModel(
                         controlManager = controlManager,
                         whatsAppSender = whatsAppSender
                     )
+                    val esp32DisplayClient = Esp32DisplayClient(
+                        hostProvider = {
+                            prefs.getString(
+                                Esp32DisplayClient.PREF_HOST,
+                                Esp32DisplayClient.DEFAULT_HOST
+                            ) ?: Esp32DisplayClient.DEFAULT_HOST
+                        },
+                        enabledProvider = {
+                            prefs.getBoolean(Esp32DisplayClient.PREF_ENABLED, true)
+                        }
+                    )
                     return VoiceAssistantViewModel(
                         repository = repository,
                         voiceSettingsProvider = settingsProvider,
@@ -1100,7 +1134,8 @@ class VoiceAssistantViewModel(
                         controlManager = controlManager,
                         deviceContactLookup = contactLookup,
                         whatsAppSender = whatsAppSender,
-                        chatPromptHistoryStore = chatPromptHistoryStore
+                        chatPromptHistoryStore = chatPromptHistoryStore,
+                        esp32DisplayClient = esp32DisplayClient
                     ) as T
                 }
             }
