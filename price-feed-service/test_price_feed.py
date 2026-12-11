@@ -147,6 +147,22 @@ class RedBusCardTests(unittest.TestCase):
         self.assertEqual(items[0]["mrp"], 977.0)
 
 
+PROMO_ONLY_HTML = """
+<html><body>
+  <div class="card">
+    <div>FREE DELIVERY</div>
+    <div><span>₹99</span></div>
+  </div>
+</body></html>
+"""
+
+
+class PromoFilterTests(unittest.TestCase):
+    def test_unrelated_promo_not_returned_as_product_price(self):
+        items = server.items_from_html(PROMO_ONLY_HTML, "Amul Taaza milk 500 ml", "https://example.test/search")
+        self.assertEqual(items, [])
+
+
 class PlatformConfigTests(unittest.TestCase):
     def test_exact_platform_urls(self):
         p = server.PLATFORMS

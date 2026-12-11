@@ -507,14 +507,15 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         if len(items) >= 6:
             break
 
-    # Prefer items that actually match the query tokens.
+    # Prefer items that actually match the query tokens. For priced passes,
+    # no token match means unrelated promos (e.g. "FREE DELIVERY ₹99") —
+    # return nothing rather than presenting them as product prices.
     tokens = [t for t in re.findall(r"[a-z]{3,}", query.lower()) if t not in ("the", "and", "for")]
     if tokens:
         matched = [
             it for it in items if any(token in it["name"].lower() for token in tokens)
         ]
-        if matched:
-            items = matched
+        items = matched if matched else []
     if items:
         return items
 
@@ -573,8 +574,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         matched_numeric = [
             it for it in numeric_items if any(token in it["name"].lower() for token in tokens)
         ]
-        if matched_numeric:
-            numeric_items = matched_numeric
+        numeric_items = matched_numeric if matched_numeric else []
     if numeric_items:
         return numeric_items
 
