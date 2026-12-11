@@ -2334,9 +2334,10 @@ export function buildFallbackToolArgs(toolName, message) {
 
     const cleaned = String(message || "")
       .replace(
-        /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:compare|find|search(?:\s+for)?|check|get|show(?:\s+me)?|what(?:'s|\s+is)\s+the)\s+(?:online\s+)?(?:prices?\s+(?:of|for)\s+)?/i,
+        /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:compare|find|search(?:\s+for)?|check|get|show(?:\s+me)?|what(?:'s|\s+is)(?:\s+the)?)\s+(?:online\s+)?(?:prices?\s+(?:of|for)\s+)?/i,
         ""
       )
+      .replace(/^prices?\s+(?:of|for)\s+/i, "")
       .replace(
         /\b(?:on|in|across)\s+(?:amazon(?:\.in)?|flipkart|myntra|meesho)(?:[,\s]+(?:and|or|vs\.?)\s+(?:amazon(?:\.in)?|flipkart|myntra|meesho))*\b/gi,
         ""

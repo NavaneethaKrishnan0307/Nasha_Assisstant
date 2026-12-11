@@ -122,8 +122,15 @@ export function parseProductVariantAttributes(titleOrQuery = "") {
   const modelCodes = extractModelCodes(titleOrQuery);
 
   const tierMatch = text.match(DEVICE_MODEL_TIER_RE);
-  const hasDeviceSeries = Boolean(tierMatch);
-  const modelTier = tierMatch?.[1] ? tierMatch[1].replace(/\s+/g, " ").toLowerCase() : null;
+  // Motorola Edge line: "edge 70 pro" / "moto edge 60" — tier is the suffix
+  // after the number (pro/plus/ultra), so plain "Edge 70" != "Edge 70 Pro".
+  const edgeTierMatch = text.match(/\b(?:motorola\s+|moto\s+)?edge\s+\d+[a-z]*(?:\s+(pro\s+max|pro|plus|ultra))?\b/i);
+  const hasDeviceSeries = Boolean(tierMatch || edgeTierMatch);
+  const modelTier = tierMatch?.[1]
+    ? tierMatch[1].replace(/\s+/g, " ").toLowerCase()
+    : edgeTierMatch?.[1]
+      ? edgeTierMatch[1].replace(/\s+/g, " ").toLowerCase()
+      : null;
 
   const brandAndLineTokens = [
     ...new Set(

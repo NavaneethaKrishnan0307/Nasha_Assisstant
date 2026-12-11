@@ -476,6 +476,9 @@ test("motorola edge listings without brand in title stay compatible; redmi rejec
   assert.equal(areVariantsCompatible(target, edge).compatible, true);
   const redmi = parseProductVariantAttributes("Redmi Note 17 Pro 5G (Stealth Black, 8GB RAM, 128GB ROM)");
   assert.equal(areVariantsCompatible(target, redmi).compatible, false);
+  // Plain Edge 70 (non-Pro) must not satisfy an Edge 70 Pro query.
+  const plainEdge = parseProductVariantAttributes("Edge 70 (Pantone Bronze Green, 8GB RAM, 256GB Storage)");
+  assert.equal(areVariantsCompatible(target, plainEdge).compatible, false);
   const comparison = comparePrices(
     [
       { platform: "Amazon India", productName: "Edge 70 Pro 5G (Tea Green, 12GB RAM, 256GB)", productPrice: 46950, verificationStatus: "LIVE_VERIFIED" },
