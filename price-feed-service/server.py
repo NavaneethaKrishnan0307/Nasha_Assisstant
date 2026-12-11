@@ -229,7 +229,11 @@ def items_from_json_payload(payload: Any, fallback_url: str) -> List[Dict[str, A
                 "mrp": parse_money(_first_value(raw, _MRP_KEYS)),
                 "quantity": _first_value(raw, ("quantity", "packSize", "pack_size", "weight", "unit")),
                 "brand": _first_value(raw, ("brand",)),
-                "url": str(url) if isinstance(url, str) and url.startswith("http") else fallback_url,
+                "url": _abs_url(fallback_url, url if isinstance(url, str) else None),
+                "imageUrl": next(
+                    (v for v in (_first_value(raw, ("imageUrl", "image_url", "thumbnail", "thumbnailUrl", "searchImage")),) if isinstance(v, str) and v.startswith("http")),
+                    None,
+                ),
                 "inStock": raw.get("inStock", raw.get("in_stock", True)) is not False,
             }
         )
@@ -564,6 +568,28 @@ def _card_time_range(card_text: str) -> Optional[str]:
     return None
 
 
+def _abs_url(base: str, href) -> str:
+    if not href or not isinstance(href, str):
+        return base
+    from urllib.parse import urljoin
+
+    joined = urljoin(base, href)
+    return joined if joined.startswith("http") else base
+
+
+def _card_image_url(card):
+    if card is None or isinstance(card, str) or not hasattr(card, "find"):
+        return None
+    img = card.find("img")
+    if img is None:
+        return None
+    for attr in ("src", "data-src"):
+        value = img.get(attr)
+        if value and isinstance(value, str) and value.startswith("http"):
+            return value
+    return None
+
+
 def _card_anchor(card):
     if card is None or isinstance(card, str) or not hasattr(card, "find"):
         return None
@@ -632,7 +658,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
             continue
         seen.add(dedupe_key)
         anchor = _card_anchor(card)
-        url = anchor.get("href") if anchor and str(anchor.get("href", "")).startswith("http") else fallback_url
+        url = _abs_url(fallback_url, anchor.get("href") if anchor else None)
         items.append(
             {
                 "name": name,
@@ -642,6 +668,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 "variant": _card_time_range(card_text),
                 "brand": None,
                 "url": url,
+                "imageUrl": _card_image_url(card),
                 "inStock": "out of stock" not in card_text.lower(),
                 "_cardLen": len(card_text),
             }
@@ -722,7 +749,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
             continue
         numeric_seen.add(dedupe_key)
         anchor = _card_anchor(card)
-        url = anchor.get("href") if anchor and str(anchor.get("href", "")).startswith("http") else fallback_url
+        url = _abs_url(fallback_url, anchor.get("href") if anchor else None)
         numeric_items.append(
             {
                 "name": name,
@@ -732,6 +759,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 "variant": _card_time_range(card_text),
                 "brand": None,
                 "url": url,
+                "imageUrl": _card_image_url(card),
                 "inStock": "out of stock" not in card_text.lower(),
                 "_cardLen": len(card_text),
             }
@@ -980,6 +1008,176 @@ async def fetch_platform_items(
 # HTTP API
 # --------------------------------------------------------------------------
 
+class SeatmapRequest(BaseModel):
+    platform: str
+    query: str = ""
+    from_station: str = ""
+    to_station: str = ""
+    date: str = ""
+    operator: str = ""
+
+
+async def _redbus_seatmap_impl(from_city: str, to_city: str, date_iso: str, operator: str) -> Dict[str, Any]:
+    """Open the exact bus on redBus, click its 'View seats', extract the
+    structured seat list (aria-labels carry number/deck/type/price/status)
+    and capture a live screenshot of the seat-layout panel."""
+    import base64
+
+    from playwright.async_api import async_playwright
+
+    search_url = _redbus_search_url(from_city, to_city, date_iso or _tomorrow_ist_iso())
+    profile_dir = PROFILE_ROOT / "redbus"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    async with _lock_for("redbus"):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 800},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_000)
+                # Real locator click (JS .click() does not trigger React handlers).
+                click_info = {"clicked": False}
+                try:
+                    btn_index = await page.evaluate(
+                        """(operator) => {
+                            const btns = Array.from(document.querySelectorAll('button')).filter(b =>
+                                (b.getAttribute('aria-label') || '').toLowerCase().startsWith('view seats for'));
+                            const wanted = (operator || '').toLowerCase();
+                            const idx = btns.findIndex(b => !wanted || (b.getAttribute('aria-label') || '').toLowerCase().includes(wanted));
+                            return idx;
+                        }""",
+                        operator or "",
+                    )
+                    if btn_index is not None and btn_index >= 0:
+                        target = page.locator('button[aria-label^="View seats for"]').nth(btn_index)
+                        trip_id = await target.evaluate(
+                            "el => { const li = el.closest('li'); return li ? (li.id || '') : ''; }"
+                        )
+                        aria_label = await target.get_attribute("aria-label") or ""
+                        await target.scroll_into_view_if_needed()
+                        await target.click(timeout=10_000)
+                        click_info = {
+                            "clicked": True,
+                            "tripId": trip_id or "",
+                            "operator": re.sub(r"^View seats for\s*", "", aria_label, flags=re.I).strip(),
+                        }
+                except Exception:
+                    click_info = {"clicked": False}
+                if not click_info.get("clicked"):
+                    click_info = await page.evaluate(
+                        """(operator) => {
+                            const btns = Array.from(document.querySelectorAll('button'));
+                            const wanted = operator ? operator.toLowerCase() : '';
+                            const btn = btns.find(b => {
+                                const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                                return aria.startsWith('view seats') && (!wanted || aria.includes(wanted));
+                            });
+                            if (!btn) return { clicked: false };
+                            btn.scrollIntoView({ block: 'center' });
+                            const card = btn.closest('li');
+                            const tripId = card ? (card.id || '') : '';
+                            const aria = btn.getAttribute('aria-label') || '';
+                            const opName = aria.replace(/^View seats for\\s*/i, '').trim();
+                            btn.click();
+                            return { clicked: true, tripId, operator: opName };
+                        }""",
+                        operator or "",
+                    )
+                if not click_info or not click_info.get("clicked"):
+                    return {
+                        "ok": False,
+                        "error": "BUS_NOT_FOUND",
+                        "message": f"No matching bus with a View seats button was found for '{operator or from_city + ' to ' + to_city}'.",
+                    }
+                await page.wait_for_timeout(4_000)
+                try:
+                    await page.wait_for_selector(
+                        '[class*="seat__"][aria-label*="Seat number"]', timeout=15_000
+                    )
+                except Exception:
+                    pass  # extraction below will report honestly empty
+                raw_seats = await page.evaluate(
+                    """() => {
+                        const els = Array.from(document.querySelectorAll('[class*="seat__"]')).filter(el => {
+                            const aria = el.getAttribute('aria-label') || '';
+                            return aria.toLowerCase().includes('seat number');
+                        });
+                        return els.map(el => {
+                            const r = el.getBoundingClientRect();
+                            return { id: el.id || '', aria: el.getAttribute('aria-label') || '', x: r.x, y: r.y };
+                        });
+                    }"""
+                )
+                shot = await page.screenshot(
+                    type="jpeg",
+                    quality=70,
+                    clip={"x": 0, "y": 0, "width": 640, "height": 800},
+                )
+            finally:
+                await context.close()
+
+    seats = []
+    # Group by deck + rounded Y into rows; column = order within row.
+    parsed = []
+    for raw in raw_seats or []:
+        aria = str(raw.get("aria") or "")
+        seat_match = re.search(r"Seat number\s+([^,]+)", aria)
+        seat_number = (raw.get("id") or (seat_match.group(1).strip() if seat_match else ""))
+        if not seat_number:
+            continue
+        price_match = re.search(r"price\s+(\d+)\s*rupees", aria, re.I)
+        parsed.append(
+            {
+                "seatNumber": seat_number,
+                "deck": "UPPER" if "upper deck" in aria.lower() else "LOWER",
+                "isSleeper": "seat type sleeper" in aria.lower(),
+                "ladiesSeat": bool(re.search(r"reserved for (female|ladies|women)", aria, re.I)),
+                "price": float(price_match.group(1)) if price_match else None,
+                "status": "AVAILABLE" if "availability available" in aria.lower() else "OCCUPIED",
+                "_x": float(raw.get("x") or 0),
+                "_y": float(raw.get("y") or 0),
+            }
+        )
+    # Row grouping per deck by Y proximity.
+    for deck in ("LOWER", "UPPER"):
+        deck_seats = sorted([s for s in parsed if s["deck"] == deck], key=lambda s: (s["_y"], s["_x"]))
+        row_index = -1
+        last_y = None
+        col = 0
+        for s in deck_seats:
+            if last_y is None or abs(s["_y"] - last_y) > 8:
+                row_index += 1
+                col = 0
+                last_y = s["_y"]
+            s["row"] = row_index
+            s["column"] = col
+            col += 1
+    for s in parsed:
+        s.pop("_x", None)
+        s.pop("_y", None)
+        seats.append(s)
+
+    return {
+        "ok": True,
+        "operator": click_info.get("operator") or operator,
+        "tripId": click_info.get("tripId") or "",
+        "seats": seats,
+        "screenshotBase64": base64.b64encode(shot).decode("ascii"),
+        "screenshotMime": "image/jpeg",
+        "collectedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 class CartAddRequest(BaseModel):
     platform: str
     query: str
@@ -1155,6 +1353,29 @@ async def search(
             "items": items,
         }
     )
+
+
+@app.post("/seatmap", dependencies=[Depends(require_api_key)])
+async def seatmap(req: SeatmapRequest) -> JSONResponse:
+    platform_key = normalize_platform(req.platform)
+    if platform_key != "redbus":
+        raise HTTPException(
+            status_code=400,
+            detail=f"seatmap not supported for platform '{req.platform}' yet (redbus only).",
+        )
+    route_from, route_to = _parse_route_query(req.query)
+    from_city = (req.from_station or route_from).strip()
+    to_city = (req.to_station or route_to).strip()
+    if not from_city or not to_city:
+        raise HTTPException(status_code=400, detail="from_station and to_station are required for bus seatmaps")
+    try:
+        result = await asyncio.wait_for(
+            _redbus_seatmap_impl(from_city, to_city, req.date.strip(), req.operator.strip()),
+            timeout=SEARCH_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError:
+        result = {"ok": False, "error": "TIMEOUT", "message": "Seat layout fetch timed out; open redBus to view seats."}
+    return JSONResponse({**result, "platform": "redBus", "platformKey": platform_key})
 
 
 @app.post("/cart/add", dependencies=[Depends(require_api_key)])
