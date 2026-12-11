@@ -31,6 +31,24 @@ CARD_HTML = """
 </body></html>
 """
 
+INSTAMART_HTML = """
+<html><body>
+  <div class="card">
+    <h3>Amul Taaza Milky Milk</h3>
+    <div>Fresh and creamy dairy milk</div>
+    <div>500 ml</div>
+    <div><span>30</span></div>
+    <a href="https://instamart.in/product/1">View</a>
+  </div>
+  <div class="card">
+    <h3>Amul Taaza Tetra</h3>
+    <div>Long-life tetra pack toned milk</div>
+    <div>200 ml</div>
+    <div><span>18</span></div>
+  </div>
+</body></html>
+"""
+
 NEXT_DATA_HTML = """
 <html><head>
 <script id="__NEXT_DATA__" type="application/json">
@@ -65,6 +83,15 @@ class ExtractItemsTests(unittest.TestCase):
         self.assertEqual(milk["mrp"], 28.0)
         self.assertEqual(milk["quantity"], "500 ml")
 
+    def test_bare_integer_prices_parsed_for_instamart_style_cards(self):
+        # Instamart renders ₹ via CSS, so DOM text is a bare integer "30".
+        items = server.items_from_html(INSTAMART_HTML, "Amul Taaza milk 500 ml", "https://example.test/search")
+        self.assertEqual(len(items), 2)
+        first = items[0]
+        self.assertEqual(first["name"], "Amul Taaza Milky Milk")
+        self.assertEqual(first["price"], 30.0)
+        self.assertEqual(first["quantity"], "500 ml")
+
     def test_next_data_json_parsed_and_deduplicated(self):
         items = server.items_from_html(NEXT_DATA_HTML, "milk", "https://example.test/search")
         self.assertEqual(len(items), 1)
@@ -72,6 +99,68 @@ class ExtractItemsTests(unittest.TestCase):
         self.assertEqual(items[0]["price"], 27.0)
         self.assertEqual(items[0]["mrp"], 28.0)
         self.assertEqual(items[0]["quantity"], "500 ml")
+
+
+DISTRICT_HTML = """
+<html><body>
+  <a href="https://www.district.in/restaurant/chicken-thokku">
+    <h3>Chicken Thokku Biriyani | Kolathur</h3>
+    <div>Restaurant • 13.6km</div>
+  </a>
+  <a href="https://www.district.in/restaurant/a1-biryani">
+    <h3>A1 Chicken Biryani | Porur</h3>
+    <div>Restaurant • 17.4km</div>
+  </a>
+</body></html>
+"""
+
+OFFER_HTML = """
+<html><body>
+  <div class="card">
+    <div>Waves Bar &amp; Lounge</div>
+    <div>North Indian • ₹2600 for two</div>
+    <div>Flat 40% OFF + FLAT ₹250 OFF</div>
+  </div>
+</body></html>
+"""
+
+
+class PlatformConfigTests(unittest.TestCase):
+    def test_exact_platform_urls(self):
+        p = server.PLATFORMS
+        self.assertEqual(p["blinkit"]["login_url"], "https://blinkit.com/")
+        self.assertTrue(p["instamart"]["search_url"].startswith("https://instamart.in/search?query="))
+        self.assertEqual(p["instamart"]["login_url"], "https://instamart.in/")
+        self.assertTrue(p["zomato"]["search_url"].startswith("https://www.zomato.com/chennai/delivery"))
+        self.assertEqual(p["zomato"]["login_url"], "https://www.zomato.com/login")
+        self.assertEqual(p["swiggy"]["login_url"], "https://www.swiggy.com/")
+        self.assertEqual(p["bookmyshow"]["login_url"], "https://in.bookmyshow.com/explore/home/chennai")
+        self.assertTrue(p["district"]["search_url"].startswith("https://www.district.in/search?tabId=FOR_YOU&search="))
+        self.assertEqual(p["district"]["login_url"], "https://www.district.in/")
+        self.assertEqual(p["flipkart"]["login_url"], "https://www.flipkart.com/account/login")
+        self.assertTrue(p["amazon"]["search_url"].startswith("https://www.amazon.in/s?k="))
+        self.assertEqual(p["amazon"]["login_url"], "https://www.amazon.in/ap/signin")
+        self.assertEqual(p["meesho"]["login_url"], "https://www.meesho.com/")
+        self.assertEqual(p["myntra"]["login_url"], "https://www.myntra.com/login")
+
+    def test_isolated_profile_per_platform(self):
+        dirs = {str(server.PROFILE_ROOT / k) for k in server.PLATFORMS}
+        self.assertEqual(len(dirs), len(server.PLATFORMS))
+
+
+class ListingAndOfferTests(unittest.TestCase):
+    def test_district_listings_without_prices(self):
+        items = server.items_from_html(DISTRICT_HTML, "chicken biryani", "https://www.district.in/search")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["name"], "Chicken Thokku Biriyani | Kolathur")
+        self.assertIsNone(items[0]["price"])
+        self.assertTrue(items[0]["url"].startswith("https://www.district.in/restaurant/"))
+
+    def test_offer_amounts_not_mistaken_for_price(self):
+        items = server.items_from_html(OFFER_HTML, "Waves Bar", "https://www.district.in/")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "Waves Bar & Lounge")
+        self.assertEqual(items[0]["price"], 2600.0)
 
 
 class HttpContractTests(unittest.TestCase):

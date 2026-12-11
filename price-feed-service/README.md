@@ -11,6 +11,30 @@ It speaks the exact contract the Cloudflare Worker's partner-API tier
 already expects (`{items: [{name, price, mrp, quantity, url, inStock}]}`),
 so the worker needs no logic change — just env pointing at this service.
 
+## Platforms (exact URLs, one isolated browser profile each)
+
+Same mechanism for every platform: headed one-time login via `login.py`,
+session persisted by Chromium in `browser-profiles/<platform>/`, reused
+automatically — you are only asked to log in again if a session expires.
+
+| Key | Category | Login page | Search |
+|---|---|---|---|
+| `zepto` | Groceries | zeptonow.com | `/search?query=` |
+| `blinkit` | Groceries | blinkit.com | `/s/?q=` |
+| `instamart` | Groceries | instamart.in | `/search?query=` |
+| `zomato` | Food | zomato.com/login | zomato.com/chennai/delivery |
+| `swiggy` | Food | swiggy.com (popup) | `/search?query=` |
+| `bookmyshow` | Movies | in.bookmyshow.com/explore/home/chennai | (Chennai explore) |
+| `district` | Movies/Dining | district.in | `/search?tabId=FOR_YOU&search=` |
+| `amazon` | Electronics | amazon.in/ap/signin | `/s?k=` |
+| `flipkart` | Electronics | flipkart.com/account/login | `/search?q=` |
+| `meesho` | Fashion | meesho.com | `/search?q=` |
+| `myntra` | Fashion | myntra.com/login | `/search?text=` |
+
+Priced cards (₹ in DOM, or bare-integer ₹ on Instamart) return numeric
+prices; unpriced listings (District/Zomato search results) return
+`price: null` with name + URL — never invented numbers.
+
 ## Setup (one time)
 
 ```powershell

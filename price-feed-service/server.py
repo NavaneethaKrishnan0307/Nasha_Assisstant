@@ -42,7 +42,13 @@ LISTEN_PORT = int(os.environ.get("PRICE_FEED_PORT", "17861"))
 HEADLESS = os.environ.get("PRICE_FEED_HEADLESS", "0") in ("1", "true", "yes")
 SEARCH_TIMEOUT_S = float(os.environ.get("PRICE_FEED_SEARCH_TIMEOUT_S", "45"))
 
+# Exact platform URLs (single source of truth for Feed-B). Search patterns
+# were verified live where possible (Zepto, Instamart, District). Login uses
+# the same mechanism Zepto already uses: one persistent, isolated browser
+# profile per platform (browser-profiles/<key>/), headed one-time login via
+# login.py, session/cookies persisted by Chromium itself — never stored by us.
 PLATFORMS: Dict[str, Dict[str, str]] = {
+    # --- Groceries / quick commerce ---
     "zepto": {
         "name": "Zepto",
         "search_url": "https://www.zeptonow.com/search?query={q}",
@@ -55,15 +61,54 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
     },
     "instamart": {
         "name": "Swiggy Instamart",
-        "search_url": "https://www.swiggy.com/instamart/search?query={q}",
-        # Swiggy has no /login page (404); login is a popup on the homepage.
-        # The same Swiggy account covers Instamart.
-        "login_url": "https://www.swiggy.com/",
+        "search_url": "https://instamart.in/search?query={q}",
+        # Instamart login is the Swiggy account popup on the homepage.
+        "login_url": "https://instamart.in/",
     },
+    # --- Food delivery ---
     "zomato": {
         "name": "Zomato",
-        "search_url": "https://www.zomato.com/search?q={q}",
+        "search_url": "https://www.zomato.com/chennai/delivery?q={q}",
         "login_url": "https://www.zomato.com/login",
+    },
+    "swiggy": {
+        "name": "Swiggy",
+        "search_url": "https://www.swiggy.com/search?query={q}",
+        # Swiggy has no /login page (404); login is a homepage popup.
+        "login_url": "https://www.swiggy.com/",
+    },
+    # --- Movies & entertainment ---
+    "bookmyshow": {
+        "name": "BookMyShow",
+        "search_url": "https://in.bookmyshow.com/explore/home/chennai",
+        "login_url": "https://in.bookmyshow.com/explore/home/chennai",
+    },
+    "district": {
+        "name": "District by Zomato",
+        "search_url": "https://www.district.in/search?tabId=FOR_YOU&search={q}",
+        "login_url": "https://www.district.in/",
+    },
+    # --- Electronics & price comparison ---
+    "amazon": {
+        "name": "Amazon India",
+        "search_url": "https://www.amazon.in/s?k={q}",
+        "login_url": "https://www.amazon.in/ap/signin",
+    },
+    "flipkart": {
+        "name": "Flipkart",
+        "search_url": "https://www.flipkart.com/search?q={q}",
+        "login_url": "https://www.flipkart.com/account/login",
+    },
+    # --- Fashion ---
+    "meesho": {
+        "name": "Meesho",
+        "search_url": "https://www.meesho.com/search?q={q}",
+        "login_url": "https://www.meesho.com/",
+    },
+    "myntra": {
+        "name": "Myntra",
+        "search_url": "https://www.myntra.com/search?text={q}",
+        "login_url": "https://www.myntra.com/login",
     },
 }
 
@@ -177,7 +222,10 @@ def items_from_json_payload(payload: Any, fallback_url: str) -> List[Dict[str, A
 
 
 def _card_name(card_text: str) -> Optional[str]:
-    best: Optional[str] = None
+    """Product name = first plausible line in the card (cards render
+    name before description/pack/rating). Prefer multi-word lines so a lone
+    brand word on some layouts does not win over the full name."""
+    candidates: List[str] = []
     for line in card_text.splitlines():
         cleaned = re.sub(r"\s+", " ", line).strip(" •|")
         if not (4 <= len(cleaned) <= 120):
@@ -186,9 +234,115 @@ def _card_name(card_text: str) -> Optional[str]:
             continue
         if not re.search(r"[A-Za-z]{3,}", cleaned):
             continue
-        if best is None or len(cleaned) > len(best):
-            best = cleaned
+        candidates.append(cleaned)
+    for candidate in candidates:
+        if len(re.findall(r"[A-Za-z]{3,}", candidate)) >= 2:
+            return candidate
+    return candidates[0] if candidates else None
+
+
+def _find_card(element):
+    """Climb from a price text node to its product card element + text.
+
+    Stops at the first <a> ancestor (product link) or the smallest ancestor
+    (<=400 chars) that contains a plausible name line.
+    """
+    card = element
+    card_text = ""
+    for _ in range(7):
+        if card is None:
+            break
+        if getattr(card, "name", None) in ("script", "style"):
+            return None, ""
+        card_text = card.get_text("\n")
+        if getattr(card, "name", None) == "a":
+            break
+        if len(card_text) <= 400 and _card_name(card_text):
+            break
+        card = card.parent
+    return card, card_text
+
+
+def _heading_name(card) -> Optional[str]:
+    """Prefer a real heading (h1-h6) as the product name when present."""
+    best: Optional[str] = None
+    for tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        for heading in card.find_all(tag):
+            text = re.sub(r"\s+", " ", heading.get_text(" ")).strip()
+            if 4 <= len(text) <= 120 and (best is None or len(text) > len(best)):
+                best = text
     return best
+
+
+def _card_amounts(card_text: str) -> List[float]:
+    """₹ amounts in a card, skipping offer lines ('FLAT ₹250 OFF', '40% OFF')
+    so a discount value is never mistaken for the selling price."""
+    amounts: List[float] = []
+    for line in card_text.splitlines():
+        if re.search(r"\boff\b", line, re.I):
+            continue
+        amounts.extend(a for a in (parse_money(m) for m in _RUPEE_RE.findall(line)) if a)
+    return amounts
+
+
+def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
+    """Unpriced listing cards (e.g. District/Zomato search results: restaurant
+    or movie names + links, prices only on detail pages). Returns items with
+    price=None so callers show them honestly as unpriced listings."""
+    from urllib.parse import urljoin
+
+    items: List[Dict[str, Any]] = []
+    seen = set()
+
+    def _add(name: str, card, subline: Optional[str]) -> None:
+        cleaned = re.sub(r"\s+", " ", name).strip()
+        if not (4 <= len(cleaned) <= 140) or cleaned.lower() in seen:
+            return
+        seen.add(cleaned.lower())
+        anchor = card if getattr(card, "name", None) == "a" else card.find("a", href=True)
+        href = anchor.get("href") if anchor else None
+        url = urljoin(fallback_url, href) if href else fallback_url
+        items.append(
+            {
+                "name": cleaned,
+                "price": None,
+                "mrp": None,
+                "quantity": None,
+                "brand": None,
+                "variant": subline,
+                "url": url,
+                "inStock": True,
+            }
+        )
+
+    for heading in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
+        name = heading.get_text(" ")
+        if not (4 <= len(name.strip()) <= 140):
+            continue
+        card = heading
+        for _ in range(4):
+            if card is None or getattr(card, "name", None) == "a":
+                break
+            card = card.parent
+        if card is None:
+            continue
+        lines = [l.strip() for l in card.get_text("\n").splitlines() if l.strip()]
+        subline = next((l for l in lines if l != name.strip() and len(l) <= 120), None)
+        _add(name, card, subline)
+        if len(items) >= 6:
+            return items
+
+    if not items:
+        for anchor in soup.find_all("a", href=True):
+            if anchor.find("img") is None:
+                continue
+            lines = [l.strip() for l in anchor.get_text("\n").splitlines() if l.strip()]
+            if len(lines) < 2:
+                continue
+            _add(lines[0], anchor, lines[1] if len(lines) > 1 else None)
+            if len(items) >= 6:
+                break
+    return items
 
 
 def _card_quantity(card_text: str) -> Optional[str]:
@@ -214,27 +368,13 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     for element in soup.find_all(string=lambda t: t and "₹" in t):
         if element.parent is not None and element.parent.name in ("script", "style"):
             continue
-        card = element
-        card_text = ""
-        for _ in range(7):
-            if card is None:
-                break
-            if getattr(card, "name", None) in ("script", "style"):
-                card = None
-                card_text = ""
-                break
-            card_text = card.get_text("\n")
-            if getattr(card, "name", None) == "a":
-                break
-            if len(card_text) <= 400 and _card_name(card_text):
-                break
-            card = card.parent
+        card, card_text = _find_card(element)
         if not card_text or card is None or id(card) in processed_cards:
             continue
         processed_cards.add(id(card))
         # Prices come from the whole card (selling + struck MRP), not one span.
-        # Only ₹-prefixed amounts count, so quantities like "500 ml" are ignored.
-        amounts = [a for a in (parse_money(m) for m in _RUPEE_RE.findall(card_text)) if a]
+        # Only ₹-prefixed amounts on non-offer lines count.
+        amounts = _card_amounts(card_text)
         if not amounts:
             continue
         name = _card_name(card_text)
@@ -273,6 +413,78 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
             items = matched
     if items:
         return items
+
+    # 1b) Bare-integer price cards (e.g. Instamart, where ₹ is a CSS
+    #     pseudo-element and DOM text is just "30"). Only used when no
+    #     ₹-text cards were found; integer-only amounts (no decimals) avoid
+    #     mistaking ratings like 4.8 for prices.
+    numeric_items: List[Dict[str, Any]] = []
+    numeric_seen = set()
+    numeric_processed = set()
+    for element in soup.find_all(
+        string=lambda t: t and re.fullmatch(r"[0-9][0-9,]*", t.strip() or "")
+    ):
+        if element.parent is not None and element.parent.name in ("script", "style"):
+            continue
+        card, card_text = _find_card(element)
+        if not card_text or card is None or id(card) in numeric_processed:
+            continue
+        numeric_processed.add(id(card))
+        amounts = [
+            a
+            for a in (
+                parse_money(line)
+                for line in card_text.splitlines()
+                if re.fullmatch(r"[0-9][0-9,]*", line.strip() or "")
+            )
+            if a
+        ]
+        if not amounts:
+            continue
+        name = _heading_name(card) or _card_name(card_text)
+        if not name:
+            continue
+        price = min(amounts)
+        mrp = max(amounts) if len(amounts) > 1 and max(amounts) > price else None
+        dedupe_key = (name.lower(), price)
+        if dedupe_key in numeric_seen:
+            continue
+        numeric_seen.add(dedupe_key)
+        anchor = card if getattr(card, "name", None) == "a" else card.find("a", href=True)
+        url = anchor.get("href") if anchor and str(anchor.get("href", "")).startswith("http") else fallback_url
+        numeric_items.append(
+            {
+                "name": name,
+                "price": price,
+                "mrp": mrp,
+                "quantity": _card_quantity(card_text),
+                "brand": None,
+                "url": url,
+                "inStock": "out of stock" not in card_text.lower(),
+            }
+        )
+        if len(numeric_items) >= 6:
+            break
+    if tokens:
+        matched_numeric = [
+            it for it in numeric_items if any(token in it["name"].lower() for token in tokens)
+        ]
+        if matched_numeric:
+            numeric_items = matched_numeric
+    if numeric_items:
+        return numeric_items
+
+    # 1c) Unpriced listings (District/Zomato/BookMyShow search results show
+    #     names + links; prices live on detail pages). Honest price=None.
+    listing_items = _listing_items(soup, fallback_url)
+    if tokens:
+        matched_listings = [
+            it for it in listing_items if any(token in it["name"].lower() for token in tokens)
+        ]
+        if matched_listings:
+            listing_items = matched_listings
+    if listing_items:
+        return listing_items
 
     # 2) Fallback: embedded JSON state (Next.js data, JSON-LD, etc.).
     for script in soup.find_all("script"):
@@ -324,11 +536,20 @@ async def fetch_platform_items(
                 page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
                 # Give the SPA time to render live prices for this exact query.
+                # Some platforms (Instamart) render products several seconds
+                # after load, so also wait until the body carries real content.
                 try:
-                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                    await page.wait_for_load_state("networkidle", timeout=15_000)
                 except Exception:
                     await page.wait_for_timeout(3_000)
-                await page.wait_for_timeout(1_500)
+                try:
+                    await page.wait_for_function(
+                        "() => document.body && document.body.innerText && document.body.innerText.length > 500",
+                        timeout=12_000,
+                    )
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_000)
                 html = await page.content()
             finally:
                 await context.close()
