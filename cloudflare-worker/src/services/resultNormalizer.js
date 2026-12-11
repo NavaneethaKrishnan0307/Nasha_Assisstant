@@ -364,7 +364,7 @@ export function normalizeQuickCommerceActorItems(
         : effectivePlatform === "Zepto"
           ? `https://www.zeptonow.com/search?query=${encodeURIComponent(itemName)}`
           : effectivePlatform === "Swiggy Instamart"
-            ? `https://www.swiggy.com/instamart/search?query=${encodeURIComponent(itemName)}`
+            ? `https://instamart.in/search?query=${encodeURIComponent(itemName)}`
             : fallbackSearchUrl;
 
     const price = parsePriceNumber(

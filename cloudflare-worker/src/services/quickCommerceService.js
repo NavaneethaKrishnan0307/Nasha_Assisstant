@@ -40,7 +40,7 @@ const PLATFORM_DEFS = Object.freeze({
     platformKey: "swiggy_instamart",
     platformName: "Swiggy Instamart",
     packageName: null,
-    buildSearchUrl: (q) => `https://www.swiggy.com/instamart/search?query=${encodeURIComponent(q)}`,
+    buildSearchUrl: (q) => `https://instamart.in/search?query=${encodeURIComponent(q)}`,
     envUrlKey: "INSTAMART_API_URL",
     envApiKey: "INSTAMART_API_KEY",
     envActorIdKey: "INSTAMART_APIFY_ACTOR_ID",

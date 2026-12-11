@@ -751,7 +751,7 @@ export const APIFY_PLATFORM_ACTORS = Object.freeze({
     platformKey: "swiggy_instamart",
     platformName: "Swiggy Instamart",
     category: "quick_commerce",
-    officialUrl: "https://www.swiggy.com/instamart",
+    officialUrl: "https://instamart.in/",
     disabled: true,
     missingCapabilityReason:
       "Swiggy Instamart live grocery inventory requires a dedicated Instamart partner API or user-approved quick-commerce Actor (e-commerce/food-delivery-scraper supports restaurant food delivery only).",
