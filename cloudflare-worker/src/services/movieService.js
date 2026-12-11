@@ -1,7 +1,7 @@
 import { coerceOptionalNumber, coerceOptionalString, fetchJsonWithTimeout } from "../utils.js";
 import { PRIMARY_EIGHT_ACTORS } from "./apifyActorRegistry.js";
 import { createApifyClient } from "./apifyClient.js";
-import { fetchFeedBItems } from "./feedBClient.js";
+import { fetchFeedBItems, fetchFeedBShowtimes, fetchFeedBMovieSeatmap } from "./feedBClient.js";
 import { inspectTopCandidateUrls } from "./pageInspector.js";
 import {
   normalizeGooglePlacesItems,
@@ -1069,6 +1069,113 @@ export function createMovieService({
         // Fall through to discovery delegation below
       }
 
+      // Feed-B District tier: real theatre pages with per-movie showtime
+      // chips (BookMyShow automation is Cloudflare-blocked from here, so
+      // District is the live source; nothing is fabricated when absent).
+      try {
+        const feed = await fetchFeedBShowtimes({
+          env,
+          fetchImpl,
+          city,
+          movieName,
+          date: dateRes.isoDate,
+          timeoutMs
+        });
+        const feedTheatres = Array.isArray(feed?.theatres) ? feed.theatres : [];
+        if (feedTheatres.length > 0) {
+          const nowIst = new Date(nowProvider().getTime());
+          const todayIstIso = nowIst.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+          const isToday = dateRes.isoDate === todayIstIso;
+          const nowMins = (() => {
+            const parts = nowIst.toLocaleTimeString("en-GB", {
+              timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false
+            }).split(":");
+            return Number(parts[0]) * 60 + Number(parts[1]);
+          })();
+          const toMins = (t) => {
+            const m = String(t || "").match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+            if (!m) return null;
+            let h = Number(m[1]) % 12;
+            if (/pm/i.test(m[3])) h += 12;
+            return h * 60 + Number(m[2]);
+          };
+          const theatresOut = [];
+          const flatShowtimes = [];
+          for (const th of feedTheatres) {
+            const theatreUrl = coerceOptionalString(th.theatreUrl);
+            for (const show of Array.isArray(th.shows) ? th.shows : []) {
+              const allTimes = (Array.isArray(show.times) ? show.times : [])
+                .map((t) => coerceOptionalString(t))
+                .filter(Boolean);
+              const times = isToday
+                ? allTimes.filter((t) => {
+                    const mins = toMins(t);
+                    return mins === null || mins >= nowMins;
+                  })
+                : allTimes;
+              if (times.length === 0) continue;
+              theatresOut.push({
+                theatreId: coerceOptionalString(th.theatre) || theatreUrl,
+                name: coerceOptionalString(th.theatre) || "Theatre",
+                city,
+                movieName: coerceOptionalString(show.movie) || movieName || null,
+                language: coerceOptionalString(show.language) || null,
+                format: coerceOptionalString(show.format) || null,
+                showtimes: times,
+                startingPrice: null,
+                bookingUrl: theatreUrl || null
+              });
+              for (const time of times) {
+                flatShowtimes.push({
+                  showId: `district|${time}|${show.movie}|${theatreUrl}`,
+                  theatreId: coerceOptionalString(th.theatre) || theatreUrl,
+                  movieName: coerceOptionalString(show.movie) || movieName || null,
+                  showtime: time,
+                  language: coerceOptionalString(show.language) || null,
+                  format: coerceOptionalString(show.format) || null,
+                  startingPrice: null,
+                  bookingUrl: theatreUrl || null
+                });
+              }
+            }
+          }
+          if (theatresOut.length > 0) {
+            for (const t of theatresOut) t.showtimes.sort();
+            return {
+              ok: true,
+              source: "Feed-B (District local browser)",
+              verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+              liveShowtimesSupported: true,
+              liveTicketInventorySupported: true,
+              lastCheckedAt: timestamp.iso,
+              city,
+              dateIso: dateRes.isoDate,
+              dateReadable: dateRes.readableDate,
+              movieName: movieName || null,
+              theatres: theatresOut,
+              showtimes: flatShowtimes,
+              officialUrls: urls,
+              message:
+                "Here are live District showtimes. Tap a showtime to see its real seat layout; BookMyShow currently blocks automated access, so District is the live source.",
+              richPayload: {
+                bookingState: BOOKING_STATES.RESULTS_AVAILABLE,
+                verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+                lastCheckedAt: timestamp.istLabel,
+                theatres: theatresOut,
+                showtimes: flatShowtimes,
+                providerAction: {
+                  label: "Open on District",
+                  url: urls.preferredUrl,
+                  provider: "District"
+                }
+              }
+            };
+          }
+        }
+      } catch {
+        // Fall through to discovery delegation below
+      }
+
       const delegated = await service.searchMovies(args);
       return {
         ...delegated,
@@ -1077,7 +1184,7 @@ export function createMovieService({
         liveShowtimesSupported: false,
         liveTicketInventorySupported: false,
         message:
-          "Live theatre showtimes need an authorized ticketing partner feed. I can show currently listed movies and open BookMyShow/District for exact showtimes and ticket prices."
+          "I couldn't load live showtimes right now (BookMyShow blocks automated access and District returned no showtimes for this search). I can show currently listed movies and open District/BookMyShow for exact showtimes and ticket prices."
       };
     },
 
@@ -1093,6 +1200,112 @@ export function createMovieService({
           theatreChain: coerceOptionalString(args.theatreName)
         }).preferredUrl;
       const timestamp = buildVerifiedTimestamp(nowProvider);
+
+      // District live tier: showIds from listTheatresWithShowtimes encode
+      // district|<time>|<movie>|<theatreUrl>; the app sends them back in
+      // "Check seats for show <showId> at <time>".
+      const districtShow = (() => {
+        const fromShowId = showId.match(
+          /^district\|(\d{1,2}:\d{2}\s*(?:AM|PM))\|([^|]+)\|(\S+)$/i
+        );
+        if (fromShowId) {
+          return {
+            time: fromShowId[1].trim(),
+            movieName: fromShowId[2].trim(),
+            theatreUrl: fromShowId[3].trim()
+          };
+        }
+        const url = coerceOptionalString(args.theatreUrl || args.bookingUrl);
+        const time = coerceOptionalString(args.showtime || args.time);
+        if (url.includes("district.in") && time) {
+          return {
+            time,
+            movieName: coerceOptionalString(args.movieName || args.movie),
+            theatreUrl: url
+          };
+        }
+        return null;
+      })();
+      if (districtShow) {
+        const feed = await fetchFeedBMovieSeatmap({
+          env,
+          fetchImpl,
+          theatreUrl: districtShow.theatreUrl,
+          movieName: districtShow.movieName,
+          time: districtShow.time,
+          timeoutMs
+        });
+        if (feed?.seats?.length) {
+          const seats = feed.seats
+            .map((s) => ({
+              row: coerceOptionalString(s?.row) || "",
+              seatNumber: coerceOptionalString(s?.seatNumber) || "",
+              column: coerceOptionalNumber(s?.column) || 0,
+              category: coerceOptionalString(s?.category) || "Standard",
+              price: coerceOptionalNumber(s?.price),
+              status: coerceOptionalString(s?.status) || "OCCUPIED"
+            }))
+            .filter((s) => s.seatNumber);
+          const availableCount = seats.filter((s) => s.status === "AVAILABLE").length;
+          const adjacentOptions = adjacentPreferred
+            ? findAdjacentAvailableSeats(seats, ticketCount)
+            : [];
+          const seatMap = {
+            showId:
+              showId ||
+              `district|${districtShow.time}|${districtShow.movieName}|${districtShow.theatreUrl}`,
+            movieName: feed.movieName || districtShow.movieName || null,
+            theatreName: feed.theatreName || coerceOptionalString(args.theatreName) || null,
+            showtime: districtShow.time,
+            seatMapSupported: true,
+            totalSeats: seats.length,
+            availableSeatsCount: availableCount,
+            requestedTickets: ticketCount,
+            reclinerAvailable: seats.some(
+              (s) => s.status === "AVAILABLE" && /recliner/i.test(s.category)
+            ),
+            adjacentOptions,
+            seats,
+            screenshotBase64: feed.screenshotBase64 || null,
+            screenshotMime: feed.screenshotMime || "image/jpeg",
+            bookingUrl: feed.url || districtShow.theatreUrl
+          };
+          if (selectionStateStore) {
+            await selectionStateStore
+              .update(profileId, {
+                movieContext: {
+                  movieName: seatMap.movieName,
+                  theatreName: seatMap.theatreName,
+                  showtime: districtShow.time,
+                  theatreUrl: districtShow.theatreUrl,
+                  city: coerceOptionalString(args.city) || null
+                }
+              })
+              .catch(() => null);
+          }
+          return {
+            ok: true,
+            source: "Feed-B (District local browser)",
+            verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+            lastCheckedAt: timestamp.iso,
+            seatMapSupported: true,
+            seatMap,
+            adjacentOptions,
+            richPayload: {
+              bookingState: BOOKING_STATES.SELECTION_MADE,
+              verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+              lastCheckedAt: timestamp.istLabel,
+              movieSeatMap: seatMap,
+              providerAction: {
+                label: "Continue Booking on District",
+                url: seatMap.bookingUrl,
+                provider: "District"
+              }
+            }
+          };
+        }
+        // Feed-B couldn't load seats: fall through to honest unavailable.
+      }
 
       if (!showId) {
         return {

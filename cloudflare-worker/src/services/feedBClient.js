@@ -192,6 +192,103 @@ export async function fetchFeedBReviews({
   }
 }
 
+/**
+ * Live District showtimes via Feed-B: theatres for a city with per-movie
+ * showtime chips parsed from the real theatre pages. Returns
+ * { theatres: [{ theatre, theatreUrl, shows: [{ movie, language, format, times }] }] }
+ * or null. BookMyShow automation is Cloudflare-blocked, so District is
+ * the working live source; absence is reported, never fabricated.
+ */
+export async function fetchFeedBShowtimes({
+  env = {},
+  fetchImpl = fetch,
+  city,
+  movieName = "",
+  date = "",
+  timeoutMs = 8000
+} = {}) {
+  const cfg = getFeedBConfig(env);
+  if (!cfg.configured || !city) return null;
+  try {
+    const endpoint = new URL(cfg.baseUrl);
+    endpoint.pathname = endpoint.pathname.endsWith("/search")
+      ? `${endpoint.pathname.slice(0, -"/search".length)}/showtimes`
+      : `${endpoint.pathname.replace(/\/$/, "")}/showtimes`;
+    endpoint.search = "";
+    const data = await fetchJsonWithTimeout(
+      endpoint.toString(),
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          "x-api-key": cfg.apiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        body: JSON.stringify({ platform: "district", city, movieName, date })
+      },
+      Math.max(timeoutMs, 300000),
+      fetchImpl
+    );
+    if (!data?.ok || !Array.isArray(data?.theatres)) return null;
+    return { theatres: data.theatres, collectedAt: coerceOptionalString(data.collectedAt) || null };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Live District movie seat layout via Feed-B: clicks the real showtime
+ * chip on the theatre page, parses structured seats from aria-labels and
+ * returns a JPEG screenshot of the actual layout. Returns null on failure.
+ */
+export async function fetchFeedBMovieSeatmap({
+  env = {},
+  fetchImpl = fetch,
+  theatreUrl,
+  movieName = "",
+  time,
+  timeoutMs = 8000
+} = {}) {
+  const cfg = getFeedBConfig(env);
+  if (!cfg.configured || !theatreUrl || !time) return null;
+  try {
+    const endpoint = new URL(cfg.baseUrl);
+    endpoint.pathname = endpoint.pathname.endsWith("/search")
+      ? `${endpoint.pathname.slice(0, -"/search".length)}/movie-seatmap`
+      : `${endpoint.pathname.replace(/\/$/, "")}/movie-seatmap`;
+    endpoint.search = "";
+    const data = await fetchJsonWithTimeout(
+      endpoint.toString(),
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          "x-api-key": cfg.apiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        body: JSON.stringify({ platform: "district", theatreUrl, movieName, time })
+      },
+      Math.max(timeoutMs, 180000),
+      fetchImpl
+    );
+    if (!data?.ok || !Array.isArray(data?.seats)) return null;
+    return {
+      seats: data.seats,
+      screenshotBase64: coerceOptionalString(data.screenshotBase64) || null,
+      screenshotMime: coerceOptionalString(data.screenshotMime) || "image/jpeg",
+      theatreName: coerceOptionalString(data.theatreName) || null,
+      movieName: coerceOptionalString(data.movieName) || movieName || null,
+      showtime: coerceOptionalString(data.showtime) || time,
+      url: coerceOptionalString(data.url) || theatreUrl,
+      collectedAt: coerceOptionalString(data.collectedAt) || null
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchFeedBItems({
   env = {},
   fetchImpl = fetch,

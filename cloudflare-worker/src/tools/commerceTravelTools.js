@@ -258,7 +258,7 @@ export function createCommerceTravelTools({
     {
       name: "getMovieSeatAvailability",
       description:
-        "Fetch live movie seat map and identify adjacent available seats for a showId when supported by an authorized provider.",
+        "Fetch live movie seat map and identify adjacent available seats. District showtimes carry showId 'district|<time>|<movie>|<theatreUrl>' — pass it through verbatim and the real District seat layout (structured seats + screenshot) is loaded via Feed-B. Partner showIds use the authorized provider.",
       parameters: {
         type: "object",
         properties: {

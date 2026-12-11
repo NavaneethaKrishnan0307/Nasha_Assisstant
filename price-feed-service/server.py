@@ -615,6 +615,113 @@ def _is_shopping_url(fallback_url: str) -> bool:
     return any(h in (fallback_url or "") for h in _SHOPPING_HOSTS)
 
 
+# ---------------------------------------------------------------------------
+# District movie showtimes / seat layout (pure parsers, unit-tested)
+# ---------------------------------------------------------------------------
+_TIME_CHIP_RE = re.compile(r"^\d{1,2}:\d{2}\s*(AM|PM)$", re.I)
+_CERT_LINE_RE = re.compile(r"^(U/A|UA|A|U|PG|PG-13|R)(\d{0,2}\+?)?\s*\|")
+_FORMAT_TOKENS = {"2D", "3D", "4DX", "IMAX", "MX4D", "4K LASER", "LASER"}
+_LANGUAGE_LINES = {
+    "tamil", "hindi", "telugu", "malayalam", "kannada", "english",
+    "english subtitle", "tamil, hindi", "hindi, tamil",
+}
+
+
+def parse_district_showtime_lines(lines: List[str]) -> List[Dict[str, Any]]:
+    """Parse a District theatre page's innerText lines into per-movie
+    showtime blocks. Verified live layout:
+        <Movie title>
+        UA16+ | Tamil            <- certificate | languages line
+        Action, Drama, Thriller  <- genre/details
+        Tamil                    <- language/format detail lines
+        09:00 AM                 <- showtime chips, one per line
+        ...
+        <Next movie title> ...
+    Pure function (no browser) so it is unit-testable."""
+    shows: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+    title: Optional[str] = None
+    for raw in lines or []:
+        line = re.sub(r"\s+", " ", str(raw)).strip()
+        if not line:
+            continue
+        if _TIME_CHIP_RE.match(line):
+            if current is not None:
+                current["times"].append(line)
+            continue
+        if _CERT_LINE_RE.match(line):
+            current = {
+                "movie": title or "",
+                "meta": line,
+                "details": [],
+                "times": [],
+            }
+            shows.append(current)
+            title = None
+            continue
+        upper = line.upper()
+        is_format_line = upper in _FORMAT_TOKENS or line.lower() in _LANGUAGE_LINES
+        if current is not None and (not current["times"] or is_format_line):
+            if len(line) <= 80:
+                current["details"].append(line)
+            continue
+        if current is not None and current["times"]:
+            # A non-format line after times started = next movie title.
+            title = line
+            current = None
+            continue
+        title = line
+    out: List[Dict[str, Any]] = []
+    for show in shows:
+        if not show["movie"] or not show["times"]:
+            continue
+        lang = None
+        meta_parts = [p.strip() for p in show["meta"].split("|", 1)]
+        if len(meta_parts) > 1 and meta_parts[1]:
+            lang = meta_parts[1].split(",")[0].strip().title()
+        fmt = None
+        for detail in show["details"]:
+            token = detail.strip().upper()
+            if token in _FORMAT_TOKENS:
+                fmt = token
+                break
+        out.append(
+            {
+                "movie": show["movie"],
+                "language": lang,
+                "format": fmt,
+                "times": show["times"],
+            }
+        )
+    return out
+
+
+_SEAT_ARIA_RE = re.compile(
+    r"(available|unavailable)\s*seat,\s*class\s+([^,]+),\s*row\s+(\S+),\s*column\s+(\d+)"
+    r"(?:,\s*price\s+(\d+(?:\.\d+)?))?",
+    re.I,
+)
+
+
+def parse_district_seat_aria(label: Any) -> Optional[Dict[str, Any]]:
+    """District seat aria-labels look like:
+    'available  seat, class EXECUTIVE, row L, column 3, price 183'."""
+    match = _SEAT_ARIA_RE.search(str(label or ""))
+    if not match:
+        return None
+    status = "AVAILABLE" if match.group(1).lower() == "available" else "OCCUPIED"
+    row = match.group(3).strip()
+    column = int(match.group(4))
+    return {
+        "row": row,
+        "seatNumber": f"{row}{column}",
+        "column": column,
+        "category": match.group(2).strip().title(),
+        "price": float(match.group(5)) if match.group(5) else None,
+        "status": status,
+    }
+
+
 def _collect_json_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
     """Embedded JSON state from all scripts (handles prefixed assignments
     like Myntra's window.__myx = {...}), deduplicated by name+price."""
@@ -1123,7 +1230,7 @@ async def fetch_platform_items(
                 await page.wait_for_timeout(800)
                 # Lazy-rendered result lists (Amazon/Myntra) need scrolling
                 # for below-fold cards to enter the DOM.
-                if platform in ("amazon", "myntra"):
+                if platform in ("amazon", "myntra", "redbus"):
                     for _ in range(2):
                         try:
                             await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
@@ -1807,6 +1914,243 @@ async def reviews(req: ReviewsRequest) -> JSONResponse:
         )
     except asyncio.TimeoutError:
         result = {"ok": False, "error": "TIMEOUT", "message": "Review fetch timed out; open the product page to read reviews."}
+    return JSONResponse({**result, "platformKey": platform_key})
+
+
+class ShowtimesRequest(BaseModel):
+    platform: str = "district"
+    city: str
+    movieName: str = ""
+    date: str = ""
+
+
+async def _district_showtimes_impl(city: str, movie_name: str, date_iso: str) -> Dict[str, Any]:
+    """Live District showtimes: search theatres for the city, open each
+    theatre page, parse per-movie showtime blocks from the real page.
+    BookMyShow is Cloudflare-blocked from this PC (honest empty there);
+    District is the supported working source."""
+    from playwright.async_api import async_playwright
+
+    query = f"{movie_name} {city}".strip()
+    found = await fetch_platform_items("district", query, "", "")
+    theatres = [
+        it for it in (found or [])
+        if str(it.get("variant") or "").startswith("Theatre") and it.get("url")
+    ][:6]
+    if not theatres:
+        return {"ok": True, "theatres": [], "collectedAt": datetime.now(timezone.utc).isoformat()}
+
+    wanted_tokens = [t for t in re.findall(r"[a-z]{3,}", (movie_name or "").lower())]
+    profile_dir = PROFILE_ROOT / "district"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    results: List[Dict[str, Any]] = []
+    async with _lock_for("district"):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 800},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                for theatre in theatres:
+                    try:
+                        await page.goto(theatre["url"], wait_until="domcontentloaded", timeout=30_000)
+                        try:
+                            await page.wait_for_load_state("networkidle", timeout=8_000)
+                        except Exception:
+                            pass
+                        await page.wait_for_timeout(2_500)
+                        lines = await page.evaluate(
+                            "() => (document.body.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean)"
+                        )
+                        shows = parse_district_showtime_lines(lines or [])
+                        if wanted_tokens:
+                            shows = [
+                                s for s in shows
+                                if _matches_tokens(s["movie"], wanted_tokens)
+                            ]
+                        if shows:
+                            results.append(
+                                {
+                                    "theatre": theatre.get("name") or "",
+                                    "theatreUrl": theatre.get("url") or "",
+                                    "shows": shows,
+                                }
+                            )
+                    except Exception:
+                        continue
+            finally:
+                await context.close()
+    return {
+        "ok": True,
+        "city": city,
+        "movieName": movie_name or None,
+        "theatres": results,
+        "collectedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+class MovieSeatmapRequest(BaseModel):
+    platform: str = "district"
+    theatreUrl: str
+    movieName: str = ""
+    time: str
+
+
+async def _district_movie_seatmap_impl(theatre_url: str, movie_name: str, time_text: str) -> Dict[str, Any]:
+    """Click a real showtime chip on a District theatre page, wait for the
+    live seat-layout page, parse structured seats (aria-labels) and take a
+    screenshot of the actual layout. Never invents seats."""
+    import base64
+
+    from playwright.async_api import async_playwright
+
+    wanted_token = next(
+        (t for t in re.findall(r"[A-Za-z]{3,}", movie_name or "")), ""
+    ).lower()
+    profile_dir = PROFILE_ROOT / "district"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    time_variants = {time_text.strip()}
+    m = re.match(r"^(\d{1,2}):(\d{2})\s*(AM|PM)$", time_text.strip(), re.I)
+    if m:
+        hh = int(m.group(1))
+        time_variants.add(f"{hh:02d}:{m.group(2)} {m.group(3).upper()}")
+        time_variants.add(f"{hh}:{m.group(2)} {m.group(3).upper()}")
+    async with _lock_for("district"):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 800},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(theatre_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_500)
+                clicked = False
+                for variant in time_variants:
+                    chips = page.locator(f':text-is("{variant}")')
+                    count = await chips.count()
+                    for idx in range(count):
+                        chip = chips.nth(idx)
+                        try:
+                            if wanted_token:
+                                in_block = await chip.evaluate(
+                                    """(el, token) => {
+                                        let p = el;
+                                        for (let d = 0; d < 9 && p; d++) {
+                                            if (p.innerText && p.innerText.toLowerCase().includes(token)) return true;
+                                            p = p.parentElement;
+                                        }
+                                        return false;
+                                    }""",
+                                    wanted_token,
+                                )
+                                if not in_block:
+                                    continue
+                            await chip.scroll_into_view_if_needed(timeout=4_000)
+                            await chip.click(timeout=8_000)
+                            clicked = True
+                            break
+                        except Exception:
+                            continue
+                    if clicked:
+                        break
+                if not clicked:
+                    return {
+                        "ok": False,
+                        "error": "SHOWTIME_NOT_FOUND",
+                        "message": f"Could not find the {time_text} showtime chip on the theatre page.",
+                    }
+                await page.wait_for_timeout(4_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_000)
+                seat_labels = await page.evaluate(
+                    """() => Array.from(document.querySelectorAll('[aria-label]'))
+                        .map(e => e.getAttribute('aria-label') || '')
+                        .filter(a => /seat/i.test(a))"""
+                )
+                seats = []
+                for label in seat_labels or []:
+                    parsed = parse_district_seat_aria(label)
+                    if parsed:
+                        seats.append(parsed)
+                if not seats and "seat-layout" not in page.url:
+                    return {
+                        "ok": False,
+                        "error": "SEAT_LAYOUT_NOT_LOADED",
+                        "message": "The live seat layout did not load (login or an adult-confirmation step may be required).",
+                        "url": page.url,
+                    }
+                shot = await page.screenshot(type="jpeg", quality=70)
+                theatre_name = await page.evaluate(
+                    "() => { const h = document.querySelector('h1'); return h ? (h.innerText || '').trim().slice(0, 120) : document.title.slice(0, 120); }"
+                )
+                return {
+                    "ok": True,
+                    "seats": seats,
+                    "screenshotBase64": base64.b64encode(shot).decode("ascii"),
+                    "screenshotMime": "image/jpeg",
+                    "theatreName": theatre_name or None,
+                    "movieName": movie_name or None,
+                    "showtime": time_text,
+                    "url": page.url,
+                    "collectedAt": datetime.now(timezone.utc).isoformat(),
+                }
+            finally:
+                await context.close()
+
+
+@app.post("/showtimes", dependencies=[Depends(require_api_key)])
+async def showtimes(req: ShowtimesRequest) -> JSONResponse:
+    platform_key = normalize_platform(req.platform)
+    if platform_key != "district":
+        raise HTTPException(
+            status_code=400,
+            detail=f"showtimes not supported for platform '{req.platform}'. Use district (BookMyShow automation is blocked).",
+        )
+    if not (req.city or "").strip():
+        raise HTTPException(status_code=400, detail="city is required")
+    try:
+        result = await asyncio.wait_for(
+            _district_showtimes_impl(req.city.strip(), (req.movieName or "").strip(), (req.date or "").strip()),
+            timeout=max(SEARCH_TIMEOUT_S, 300),
+        )
+    except asyncio.TimeoutError:
+        result = {"ok": False, "error": "TIMEOUT", "message": "Showtime fetch timed out; open District for live times."}
+    return JSONResponse({**result, "platformKey": platform_key})
+
+
+@app.post("/movie-seatmap", dependencies=[Depends(require_api_key)])
+async def movie_seatmap(req: MovieSeatmapRequest) -> JSONResponse:
+    platform_key = normalize_platform(req.platform)
+    if platform_key != "district":
+        raise HTTPException(
+            status_code=400,
+            detail=f"movie seatmap not supported for platform '{req.platform}'. Use district.",
+        )
+    url = (req.theatreUrl or "").strip()
+    if "district.in" not in url:
+        raise HTTPException(status_code=400, detail="theatreUrl must be a district.in theatre page")
+    if not (req.time or "").strip():
+        raise HTTPException(status_code=400, detail="time is required")
+    try:
+        result = await asyncio.wait_for(
+            _district_movie_seatmap_impl(url, (req.movieName or "").strip(), req.time.strip()),
+            timeout=max(SEARCH_TIMEOUT_S, 180),
+        )
+    except asyncio.TimeoutError:
+        result = {"ok": False, "error": "TIMEOUT", "message": "Seat layout fetch timed out; open District to view seats."}
     return JSONResponse({**result, "platformKey": platform_key})
 
 

@@ -833,6 +833,31 @@ private fun MovieSeatMapCard(
                 Text(text = subtitle, fontSize = 12.sp, color = primaryColor)
             }
 
+            seatMap.screenshotBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                val seatBitmap = remember(b64) {
+                    runCatching {
+                        val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    }.getOrNull()
+                }
+                if (seatBitmap != null) {
+                    Image(
+                        bitmap = seatBitmap.asImageBitmap(),
+                        contentDescription = "Live theatre seat layout",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(230.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                        contentScale = ContentScale.Crop
+                    )
+                    Text(
+                        text = "Live seat layout from the theatre page — tap seats below to select",
+                        fontSize = 11.sp,
+                        color = mutedText
+                    )
+                }
+            }
+
             if (!seatMap.seatMapSupported || seatMap.seats.isEmpty()) {
                 Text(
                     text = "Live seat-level layout is not exposed without an authorized partner feed. Open the official booking page to choose real seats safely.",

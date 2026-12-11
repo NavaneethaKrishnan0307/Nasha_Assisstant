@@ -667,6 +667,56 @@ class RouteQueryAndListingJunkTests(unittest.TestCase):
             self.assertNotIn(junk, names)
 
 
+class DistrictShowtimeParserTests(unittest.TestCase):
+    # Line layout captured live from a District theatre page (Dec 2026).
+    LINES = [
+        "Movies", "Cinepolis BSR Mall OMR, Thoraipakkam, Chennai",
+        "DEC", "12", "Sat", "Filters", "Tamil", "2D",
+        "Makkal Kaavalan", "UA16+ | Tamil", "Action, Drama, Thriller", "Tamil",
+        "09:00 AM", "11:05 AM", "02:05 PM", "05:05 PM", "08:05 PM", "11:05 PM",
+        "Ramayana", "U | Tamil, Hindi", "Epic, Mythological", "Tamil",
+        "10:15 AM", "12:00 PM", "03:05 PM", "3D", "Hindi", "06:55 PM", "3D",
+        "Mr. Bhaarath", "U | Tamil", "Romance, Comedy", "Tamil", "01:55 PM",
+    ]
+
+    def test_parses_movie_blocks_with_times(self):
+        shows = server.parse_district_showtime_lines(self.LINES)
+        by_movie = {s["movie"]: s for s in shows}
+        self.assertIn("Makkal Kaavalan", by_movie)
+        self.assertEqual(by_movie["Makkal Kaavalan"]["language"], "Tamil")
+        self.assertEqual(
+            by_movie["Makkal Kaavalan"]["times"],
+            ["09:00 AM", "11:05 AM", "02:05 PM", "05:05 PM", "08:05 PM", "11:05 PM"],
+        )
+        self.assertIn("Ramayana", by_movie)
+        self.assertEqual(by_movie["Ramayana"]["language"], "Tamil")
+        self.assertEqual(by_movie["Ramayana"]["format"], "3D")
+        self.assertEqual(len(by_movie["Ramayana"]["times"]), 4)
+        self.assertIn("Mr. Bhaarath", by_movie)
+
+    def test_empty_and_nav_only_lines(self):
+        self.assertEqual(server.parse_district_showtime_lines([]), [])
+        self.assertEqual(
+            server.parse_district_showtime_lines(["Movies", "Filters", "DEC", "12"]),
+            [],
+        )
+
+    def test_seat_aria_parsing(self):
+        avail = server.parse_district_seat_aria(
+            "available  seat, class EXECUTIVE, row L, column 3, price 183"
+        )
+        self.assertEqual(avail["status"], "AVAILABLE")
+        self.assertEqual(avail["seatNumber"], "L3")
+        self.assertEqual(avail["category"], "Executive")
+        self.assertEqual(avail["price"], 183.0)
+        occ = server.parse_district_seat_aria(
+            "unavailable seat, class NORMAL, row B, column 7"
+        )
+        self.assertEqual(occ["status"], "OCCUPIED")
+        self.assertIsNone(occ["price"])
+        self.assertIsNone(server.parse_district_seat_aria("Sort by price"))
+
+
 class HttpContractTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)

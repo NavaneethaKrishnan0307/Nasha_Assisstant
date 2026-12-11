@@ -195,6 +195,21 @@ class Esp32DisplayProtocolTest {
     }
 
     @Test
+    fun parseSuccessBody_parsesMovieSeatMapWithScreenshotAndBuilderMapsThem() {
+        val outcome = NashaAiApiService().parseSuccessBody(
+            """{"reply":"seats","richPayload":{"movieSeatMap":{"showId":"district|09:00 AM|Makkal Kaavalan|https://www.district.in/movies/pvr-CD1","movieName":"Makkal Kaavalan","theatreName":"PVR Sathyam","showtime":"09:00 AM","seatMapSupported":true,"totalSeats":2,"availableSeatsCount":1,"seats":[{"row":"L","seatNumber":"L3","column":3,"category":"Executive","price":183,"status":"AVAILABLE"},{"row":"L","seatNumber":"L5","column":5,"category":"Executive","price":183,"status":"OCCUPIED"}],"screenshotBase64":"ZmFrZS1zaG90","screenshotMime":"image/jpeg"}}}"""
+        )
+        assertTrue(outcome is NashaAiApiService.ApiOutcome.Success)
+        val success = outcome as NashaAiApiService.ApiOutcome.Success
+        val seatMap = success.richPayload?.movieSeatMap
+        assertEquals("L3", seatMap?.seats?.firstOrNull()?.seatNumber)
+        assertEquals("ZmFrZS1zaG90", seatMap?.screenshotBase64)
+        val display = Esp32DisplayProtocol.build(success.richPayload, "seats", RobotExpression.HAPPY, "rm1")
+        assertEquals("seat_layout", display.getString("type"))
+        assertEquals("Seat L3", display.getJSONArray("results").getJSONObject(0).getString("name"))
+    }
+
+    @Test
     fun client_postsDisplayJsonToEsp32Endpoint() = runTest {
         val server = MockWebServer()
         server.enqueue(MockResponse().setResponseCode(200).setBody("{\"ok\":true}"))

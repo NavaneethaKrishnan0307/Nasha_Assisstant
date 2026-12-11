@@ -183,6 +183,28 @@ export function buildDisplayFromRichPayload(richPayload, { speech = "", expressi
     });
   }
 
+  if (richPayload.movieSeatMap && Array.isArray(richPayload.movieSeatMap.seats) && richPayload.movieSeatMap.seats.length > 0) {
+    const seatMap = richPayload.movieSeatMap;
+    return buildDisplayMessage({
+      requestId,
+      type: "seat_layout",
+      title: seatMap.movieName ? `Seats • ${seatMap.movieName}` : "Select Seats",
+      expression: "happy",
+      speech,
+      page,
+      results: seatMap.seats
+        .filter((s) => s.status === "AVAILABLE")
+        .slice(0, 12)
+        .map((s) => ({
+          name: `Seat ${s.seatNumber}`,
+          price: s.price ?? null,
+          platform: seatMap.theatreName || "District",
+          availability: s.category || "Available",
+          detail: detailOf(seatMap.showtime, s.category)
+        }))
+    });
+  }
+
   if (
     richPayload.reviews &&
     (Array.isArray(richPayload.reviews.positives) || Array.isArray(richPayload.reviews.negatives))

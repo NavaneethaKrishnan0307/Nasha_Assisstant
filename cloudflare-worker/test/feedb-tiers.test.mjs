@@ -36,6 +36,47 @@ function mockFetch(url, opts = {}) {
       )
     );
   }
+  if (u.includes("feed.test/showtimes")) {
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          theatres: [
+            {
+              theatre: "PVR Sathyam, Royapettah, Chennai",
+              theatreUrl: "https://www.district.in/movies/pvr-sathyam-CD1",
+              shows: [
+                { movie: "Makkal Kaavalan", language: "Tamil", format: "2D", times: ["09:00 AM", "12:50 PM"] }
+              ]
+            }
+          ],
+          collectedAt: "2026-12-11T10:00:00.000Z"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+  }
+  if (u.includes("feed.test/movie-seatmap")) {
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          seats: [
+            { row: "L", seatNumber: "L3", column: 3, category: "Executive", price: 183, status: "AVAILABLE" },
+            { row: "L", seatNumber: "L5", column: 5, category: "Executive", price: 183, status: "OCCUPIED" }
+          ],
+          screenshotBase64: "ZmFrZS1zaG90",
+          screenshotMime: "image/jpeg",
+          theatreName: "PVR Sathyam, Royapettah, Chennai",
+          movieName: "Makkal Kaavalan",
+          showtime: "09:00 AM",
+          url: "https://www.district.in/movies/seat-layout/x",
+          collectedAt: "2026-12-11T10:00:00.000Z"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+  }
   if (u.includes("feed.test/seatmap")) {
     return Promise.resolve(
       new Response(
@@ -193,18 +234,17 @@ test("swiggy menu search uses Feed-B dish prices", async () => {
   assert.equal(res.menuItems[0].reportedPrice, 330);
 });
 
-test("composed movie tool lists theatres/showtimes honestly without partner feed", async () => {
+test("composed movie tool lists District theatres/showtimes via Feed-B tier", async () => {
   const byName = buildTools();
   const res = await byName.get("listMovieTheatresAndShowtimes").function({
     movieName: "Pushpa 2",
     city: "Chennai",
-    date: "2026-12-12"
+    date: "2026-12-13"
   });
   assert.equal(res.ok, true);
-  // No partner feed configured: district listings, showtimes honestly unavailable.
-  assert.equal(res.liveShowtimesSupported, false);
-  assert.deepEqual(res.theatres, []);
-  assert.equal(res.movies[0].title, "Pushpa 2");
+  // No partner feed configured: live District tier supplies real showtimes.
+  assert.equal(res.liveShowtimesSupported, true);
+  assert.equal(res.theatres[0].name, "PVR Sathyam, Royapettah, Chennai");
 
   assert.deepEqual(detectClearTier2ToolNames("Book two tickets for Pushpa 2 in Chennai today"), [
     "listMovieTheatresAndShowtimes"
@@ -300,6 +340,44 @@ test("seat-layout direct args extract the full operator name", () => {
   assert.equal(routed.operator, "ATS Travels");
   assert.equal(routed.fromCity, "Chennai");
   assert.equal(routed.toCity, "Salem");
+});
+
+test("District showtimes tier lists theatres with encoded showIds", async () => {
+  const byName = buildTools();
+  const res = await byName.get("listMovieTheatresAndShowtimes").function({
+    city: "Chennai",
+    movieName: "Makkal Kaavalan",
+    date: "2026-12-13"
+  });
+  assert.equal(res.ok, true);
+  assert.match(res.source, /Feed-B/);
+  assert.equal(res.liveShowtimesSupported, true);
+  assert.equal(res.theatres[0].name, "PVR Sathyam, Royapettah, Chennai");
+  assert.deepEqual(res.theatres[0].showtimes, ["09:00 AM", "12:50 PM"]);
+  assert.match(res.showtimes[0].showId, /district\|09:00 AM\|Makkal Kaavalan\|https:\/\/www\.district\.in/);
+});
+
+test("District movie seatmap tier loads live seats + screenshot from encoded showId", async () => {
+  const byName = buildTools();
+  const res = await byName.get("getMovieSeatAvailability").function({
+    showId: "district|09:00 AM|Makkal Kaavalan|https://www.district.in/movies/pvr-sathyam-CD1"
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.seatMapSupported, true);
+  assert.equal(res.seatMap.seats[0].seatNumber, "L3");
+  assert.equal(res.seatMap.availableSeatsCount, 1);
+  assert.equal(res.seatMap.screenshotBase64, "ZmFrZS1zaG90");
+  assert.equal(res.richPayload.movieSeatMap.seats.length, 2);
+});
+
+test("router direct args decode District showId from app seat-check message", () => {
+  const args = buildFallbackToolArgs(
+    "getMovieSeatAvailability",
+    "Check seats for show district|09:00 AM|Makkal Kaavalan|https://www.district.in/movies/pvr-sathyam-CD1 at 09:00 AM"
+  );
+  assert.equal(args.showtime, "09:00 AM");
+  assert.equal(args.movieName, "Makkal Kaavalan");
+  assert.equal(args.theatreUrl, "https://www.district.in/movies/pvr-sathyam-CD1");
 });
 
 test("router routes seat-layout requests to the seat tools", () => {

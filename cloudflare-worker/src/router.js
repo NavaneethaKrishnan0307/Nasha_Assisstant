@@ -2428,6 +2428,32 @@ export function buildFallbackToolArgs(toolName, message) {
     };
   }
   if (
+    toolName === "getMovieSeatAvailability" ||
+    toolName === "validateMovieSeatSelection" ||
+    toolName === "getMovieShowtimes"
+  ) {
+    // App sends: "Check seats for show <showId> at <time>"; District
+    // showIds encode district|<time>|<movie>|<theatreUrl>.
+    const districtMatch = String(message || "").match(
+      /district\|(\d{1,2}:\d{2}\s*(?:AM|PM))\|([^|]+)\|(https?:\/\/\S+)/i
+    );
+    const timeMatch = String(message || "").match(/\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b/i);
+    const showMatch = String(message || "").match(/\bshow\s+(district\|\S+|\S+)/i);
+    return {
+      ...(districtMatch
+        ? {
+            showId: `district|${districtMatch[1]}|${districtMatch[2].trim()}|${districtMatch[3]}`,
+            showtime: districtMatch[1],
+            movieName: districtMatch[2].trim(),
+            bookingUrl: districtMatch[3],
+            theatreUrl: districtMatch[3]
+          }
+        : {}),
+      ...(!districtMatch && showMatch ? { showId: showMatch[1] } : {}),
+      ...(!districtMatch && timeMatch ? { showtime: timeMatch[1] } : {})
+    };
+  }
+  if (
     toolName === "searchMovies" ||
     toolName === "searchTheatres" ||
     toolName === "listMovieTheatresAndShowtimes"

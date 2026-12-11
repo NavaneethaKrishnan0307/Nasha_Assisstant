@@ -120,6 +120,8 @@ data class MovieSeatMapData(
     val reclinerAvailable: Boolean = false,
     val adjacentOptions: List<AdjacentSeatOption> = emptyList(),
     val seats: List<MovieSeatItem> = emptyList(),
+    val screenshotBase64: String? = null,
+    val screenshotMime: String? = null,
     val bookingUrl: String? = null
 )
 
@@ -622,6 +624,8 @@ private fun parseMovieSeatMap(obj: JSONObject?): MovieSeatMapData? {
         reclinerAvailable = obj.optBoolean("reclinerAvailable", false),
         adjacentOptions = adjacentOptions,
         seats = seats,
+        screenshotBase64 = obj.optStringOrNull("screenshotBase64"),
+        screenshotMime = obj.optStringOrNull("screenshotMime"),
         bookingUrl = obj.optStringOrNull("bookingUrl")
     )
 }

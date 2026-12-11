@@ -132,6 +132,29 @@ object Esp32DisplayProtocol {
             }
         }
 
+        payload.movieSeatMap?.let { seatMap ->
+            val available = seatMap.seats.filter { it.isAvailable }
+            if (available.isNotEmpty()) {
+                return buildMessage(
+                    type = "seat_layout",
+                    title = listOfNotNull("Seats", seatMap.movieName).joinToString(" • "),
+                    results = available.map { s ->
+                        DisplayResult(
+                            name = "Seat ${s.seatNumber}",
+                            price = formatPrice(s.price),
+                            platform = seatMap.theatreName ?: "District",
+                            availability = s.category,
+                            detail = detailOf(seatMap.showtime, s.category)
+                        )
+                    },
+                    speech = speech,
+                    expression = "happy",
+                    requestId = requestId,
+                    present = true
+                )
+            }
+        }
+
         payload.reviews?.let { reviews ->
             val all = reviews.positives.map { it to "Positive" } + reviews.negatives.map { it to "Negative" }
             if (all.isNotEmpty()) {
