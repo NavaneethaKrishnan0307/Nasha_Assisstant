@@ -362,7 +362,7 @@ export function normalizeQuickCommerceActorItems(
       effectivePlatform === "Blinkit"
         ? `https://blinkit.com/s/?q=${encodeURIComponent(itemName)}`
         : effectivePlatform === "Zepto"
-          ? `https://www.zeptonow.com/search?query=${encodeURIComponent(itemName)}`
+          ? `https://zepto.com/search?query=${encodeURIComponent(itemName)}`
           : effectivePlatform === "Swiggy Instamart"
             ? `https://instamart.in/search?query=${encodeURIComponent(itemName)}`
             : fallbackSearchUrl;

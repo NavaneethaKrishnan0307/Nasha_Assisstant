@@ -219,12 +219,12 @@ class NashaAiApiService(
 
                     when (ev) {
                         "delta" -> {
-                            val deltaText = try {
+                            val deltaText = cleanReplyText(try {
                                 val j = JSONObject(rawData)
                                 j.optString("delta", "").ifEmpty { j.optString("text", "") }
                             } catch (_: JSONException) {
                                 rawData
-                            }
+                            })
                             if (deltaText.isNotEmpty()) {
                                 accumulated.append(deltaText)
                                 trySend(StreamEvent.Delta(deltaText))
@@ -234,9 +234,9 @@ class NashaAiApiService(
                             terminalSent = true
                             try {
                                 val json = JSONObject(rawData)
-                                val reply = json.optString("reply", "")
+                                val reply = cleanReplyText(json.optString("reply", "")
                                     .ifBlank { accumulated.toString() }
-                                    .trim()
+                                    .trim())
                                 if (reply.isEmpty()) {
                                     trySend(StreamEvent.Error(ApiError.EmptyReply))
                                 } else {
@@ -277,13 +277,13 @@ class NashaAiApiService(
                             // Fallback if a default SSE block carries {"delta": ...}, {"text": ...}, or {"reply": ...}
                             try {
                                 val j = JSONObject(rawData)
-                                val delta = j.optString("delta", "").ifEmpty { j.optString("text", "") }
+                                val delta = cleanReplyText(j.optString("delta", "").ifEmpty { j.optString("text", "") })
                                 if (delta.isNotEmpty()) {
                                     accumulated.append(delta)
                                     trySend(StreamEvent.Delta(delta))
                                 } else if (j.has("reply")) {
                                     terminalSent = true
-                                    val reply = j.optString("reply", "").trim()
+                                    val reply = cleanReplyText(j.optString("reply", "").trim())
                                     if (reply.isNotEmpty()) {
                                         trySend(
                                             StreamEvent.Completed(
@@ -434,6 +434,22 @@ class NashaAiApiService(
         }
     }
 
+    /**
+     * Strip internal model tokens (`<|channel|>thought`, `<channel|>`) and raw
+     * HTML (`<br>`, tags) from user-facing replies. Mirrors the Worker's
+     * cleanReplyText so neither UI nor speech ever shows them.
+     */
+    internal fun cleanReplyText(text: String): String {
+        return text
+            .replace(Regex("<\\|channel\\|>\\s*thought", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("<\\|[^|]*\\|?>"), " ")
+            .replace(Regex("</?channel[^>]*>", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("[ \\t]+"), " ")
+            .trim()
+    }
+
     internal fun parseSuccessBody(rawBody: String): ApiOutcome {
         if (rawBody.isBlank()) {
             return ApiOutcome.Failure(ApiError.InvalidJson)
@@ -443,7 +459,7 @@ class NashaAiApiService(
             if (!json.has("reply") || json.isNull("reply")) {
                 ApiOutcome.Failure(ApiError.EmptyReply)
             } else {
-                val reply = json.optString("reply", "").trim()
+                val reply = cleanReplyText(json.optString("reply", "").trim())
                 if (reply.isEmpty()) {
                     ApiOutcome.Failure(ApiError.EmptyReply)
                 } else {

@@ -51,8 +51,8 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
     # --- Groceries / quick commerce ---
     "zepto": {
         "name": "Zepto",
-        "search_url": "https://www.zeptonow.com/search?query={q}",
-        "login_url": "https://www.zeptonow.com/",
+        "search_url": "https://zepto.com/search?query={q}",
+        "login_url": "https://zepto.com/",
     },
     "blinkit": {
         "name": "Blinkit",
@@ -488,6 +488,7 @@ def _train_card_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
                 "price": min(amounts) if amounts else None,
                 "mrp": None,
                 "quantity": _card_quantity(card_text),
+                "variant": _card_time_range(card_text),
                 "brand": None,
                 "variant": time_line,
                 "url": fallback_url,
@@ -530,6 +531,14 @@ def _collect_json_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
             if len(merged) >= 12:
                 return merged
     return merged
+
+
+_TIME_RANGE_RE = re.compile(r"\b(\d{1,2}:\d{2})\s*(?:—|–|-)\s*(\d{1,2}:\d{2})\b")
+
+
+def _card_time_range(card_text: str) -> Optional[str]:
+    match = _TIME_RANGE_RE.search(card_text)
+    return f"{match.group(1)} - {match.group(2)}" if match else None
 
 
 def _card_quantity(card_text: str) -> Optional[str]:
@@ -601,6 +610,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 "price": price,
                 "mrp": mrp,
                 "quantity": _card_quantity(card_text),
+                "variant": _card_time_range(card_text),
                 "brand": None,
                 "url": url,
                 "inStock": "out of stock" not in card_text.lower(),
@@ -677,6 +687,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
                 "price": price,
                 "mrp": mrp,
                 "quantity": _card_quantity(card_text),
+                "variant": _card_time_range(card_text),
                 "brand": None,
                 "url": url,
                 "inStock": "out of stock" not in card_text.lower(),

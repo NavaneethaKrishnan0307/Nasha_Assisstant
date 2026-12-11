@@ -7,6 +7,15 @@ import {
   formatDisplayPrice,
   paginateResults
 } from "../src/services/esp32Protocol.js";
+import { cleanReplyText } from "../src/utils.js";
+
+test("cleanReplyText strips channel tokens and HTML from replies", () => {
+  assert.equal(
+    cleanReplyText("<|channel|>thought <channel|>The price is 800 rupees.<br>Enjoy!"),
+    "The price is 800 rupees. Enjoy!"
+  );
+  assert.equal(cleanReplyText("Hello <b>world</b>"), "Hello world");
+});
 
 test("formatDisplayPrice normalizes numbers and strings", () => {
   assert.equal(formatDisplayPrice(499), "₹499");

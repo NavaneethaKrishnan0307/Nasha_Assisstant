@@ -780,6 +780,7 @@ export function createAdvancedTools({
         "amazon.in": "amazon",
         "flipkart.com": "flipkart",
         "zeptonow.com": "zepto",
+        "zepto.com": "zepto",
         "blinkit.com": "blinkit",
         "swiggy.com": "swiggy",
         "bookmyshow.com": "bookmyshow",

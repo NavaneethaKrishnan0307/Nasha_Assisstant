@@ -49,7 +49,7 @@ import { createAdvancedTools } from "./tools/advancedTools.js";
 import { createBasicTools } from "./tools/basicTools.js";
 import { handleAudioRelayRequest } from "./audioRelayApi.js";
 import { AudioRelay } from "./audioRelayDO.js";
-import { redactSecrets } from "./utils.js";
+import { cleanReplyText, redactSecrets } from "./utils.js";
 
 export { AudioRelay };
 
@@ -292,7 +292,7 @@ export function createWorkerHandler({
             ],
             max_tokens: 180
           });
-          const replyText = String(aiResp?.response || aiResp?.text || "").trim();
+          const replyText = cleanReplyText(String(aiResp?.response || aiResp?.text || "").trim());
           if (!replyText) {
             return Response.json(
               { ok: false, error: "EMPTY_AI_REPLY", detail: "AI model returned empty reply." },
@@ -1258,15 +1258,16 @@ export function createWorkerHandler({
         }) => {
           const displayRequestId =
             request.headers.get("X-Request-Id") || crypto.randomUUID().slice(0, 12);
+          const cleanReply = cleanReplyText(reply);
           const responsePayload = {
-            reply,
+            reply: cleanReply,
             requestId: displayRequestId,
             ...(deviceAction ? { deviceAction, deviceActions } : {}),
             ...(richPayload ? { richPayload } : {}),
             // Standard ESP32 display protocol (additive; Android ignores unknown fields).
             display:
               buildDisplayFromRichPayload(richPayload, {
-                speech: reply,
+                speech: cleanReply,
                 expression: "speaking",
                 requestId: displayRequestId
               }) ||
@@ -1275,7 +1276,7 @@ export function createWorkerHandler({
                 type: "general",
                 title: "LoveBot",
                 results: [],
-                speech: reply,
+                speech: cleanReply,
                 expression: "speaking"
               })
           };

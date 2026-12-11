@@ -524,18 +524,32 @@ export function createBusService({
         requirePriced: true
       });
       if (feed?.items?.length) {
-        const rawTrips = feed.items.map((it, idx) => ({
+        const toMinutes = (hhmm) => {
+          const m = String(hhmm || "").match(/^(\d{1,2}):(\d{2})$/);
+          return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+        };
+        const rawTrips = feed.items.map((it, idx) => {
+          const timeParts = String(it.variant || "").split(/\s*-\s*|\s*—\s*/);
+          const depMin = toMinutes(timeParts[0]);
+          const arrMin = toMinutes(timeParts[1]);
+          let duration = null;
+          if (depMin !== null && arrMin !== null) {
+            let diff = arrMin - depMin;
+            if (diff <= 0) diff += 24 * 60;
+            duration = `${Math.floor(diff / 60)}h ${diff % 60}m`;
+          }
+          return {
           tripId: `feedb-${idx + 1}`,
           operator: it.name,
-          busName: it.variant || null,
-          busType: it.variant || null,
+          busName: null,
+          busType: null,
           fromCity,
           toCity,
           dateIso: dateRes.isoDate,
           dateReadable: dateRes.readableDate,
-          departureTime: null,
-          arrivalTime: null,
-          duration: null,
+          departureTime: depMin !== null ? timeParts[0] : null,
+          arrivalTime: arrMin !== null ? timeParts[1] : null,
+          duration,
           boardingPoint: fromCity,
           droppingPoint: toCity,
           baseFare: it.price,
@@ -553,7 +567,8 @@ export function createBusService({
           bookingUrl: it.url || redBusUrl,
           priceType: PRICE_TYPES.VERIFIED_LIVE,
           verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED
-        }));
+          };
+        });
         const compared = compareBusRoutes(rawTrips, {
           fromCity,
           toCity,

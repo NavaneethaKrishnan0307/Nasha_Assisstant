@@ -2,6 +2,7 @@ package com.lovebot.connect
 
 import com.lovebot.connect.assistant.display.Esp32DisplayClient
 import com.lovebot.connect.assistant.display.Esp32DisplayProtocol
+import com.lovebot.connect.assistant.network.NashaAiApiService
 import com.lovebot.connect.assistant.model.BusCardItem
 import com.lovebot.connect.assistant.model.PriceComparisonData
 import com.lovebot.connect.assistant.model.PriceComparisonItem
@@ -123,6 +124,18 @@ class Esp32DisplayProtocolTest {
         assertEquals("error", error.getString("type"))
         assertEquals("sad", error.getString("expression"))
         assertEquals("network down", error.getString("error"))
+    }
+
+    @Test
+    fun parseSuccessBody_stripsInternalTokensAndHtml() {
+        val outcome = NashaAiApiService().parseSuccessBody(
+            """{"reply":"<|channel|>thought <channel|>The price is 800 rupees.<br>Enjoy!"}"""
+        )
+        assertTrue(outcome is NashaAiApiService.ApiOutcome.Success)
+        assertEquals(
+            "The price is 800 rupees. Enjoy!",
+            (outcome as NashaAiApiService.ApiOutcome.Success).reply
+        )
     }
 
     @Test

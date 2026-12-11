@@ -20,7 +20,7 @@ const PLATFORM_DEFS = Object.freeze({
     // Android consumer app package (Google Play: com.zeptoconsumerapp). Used only to
     // open the installed Zepto app at its search page; null means generic VIEW intent.
     packageName: "com.zeptoconsumerapp",
-    buildSearchUrl: (q) => `https://www.zeptonow.com/search?query=${encodeURIComponent(q)}`,
+    buildSearchUrl: (q) => `https://zepto.com/search?query=${encodeURIComponent(q)}`,
     envUrlKey: "ZEPTO_API_URL",
     envApiKey: "ZEPTO_API_KEY",
     envActorIdKey: "ZEPTO_APIFY_ACTOR_ID",

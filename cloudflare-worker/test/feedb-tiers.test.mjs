@@ -12,7 +12,7 @@ const FEED_ITEMS = {
   meesho: [{ name: "Test Kurti", price: 249, mrp: 499, url: "https://www.meesho.com/p/x", inStock: true }],
   myntra: [{ name: "Test Brand T-shirt", price: 592, mrp: 1799, url: "https://www.myntra.com/p/x", inStock: true }],
   zomato: [{ name: "As Is Cafe", price: 1100, variant: "Cafe, Continental", url: "https://www.zomato.com/x", inStock: true }],
-  redbus: [{ name: "zingbus plus", price: 855, url: "https://www.redbus.in/x", inStock: true }],
+  redbus: [{ name: "zingbus plus", price: 855, variant: "21:40 - 06:30", url: "https://www.redbus.in/x", inStock: true }],
   irctc: [{ name: "VAIGAI SF EXP (12635)", price: null, variant: "13:15 | CHENNAI EGMORE", url: "https://www.irctc.co.in/nget/train-search", inStock: true }],
   district: [{ name: "Pushpa 2", price: null, url: "https://www.district.in/movies/pushpa-2", inStock: true }]
 };
@@ -106,6 +106,9 @@ test("bus and train searches use Feed-B live results", async () => {
   assert.match(bus.source, /Feed-B/);
   assert.equal(bus.buses[0].operator, "zingbus plus");
   assert.equal(bus.buses[0].fare, 855);
+  assert.equal(bus.buses[0].departureTime, "21:40");
+  assert.equal(bus.buses[0].arrivalTime, "06:30");
+  assert.equal(bus.buses[0].duration, "8h 50m");
 
   const train = await byName.get("searchTrains").function({
     source: "Chennai Egmore",

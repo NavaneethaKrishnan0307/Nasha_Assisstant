@@ -739,7 +739,7 @@ export const APIFY_PLATFORM_ACTORS = Object.freeze({
     platformKey: "zepto",
     platformName: "Zepto",
     category: "quick_commerce",
-    officialUrl: "https://www.zeptonow.com/",
+    officialUrl: "https://zepto.com/",
     disabled: true,
     missingCapabilityReason:
       "Zepto live grocery pricing requires a dedicated Zepto partner API or user-approved quick-commerce Actor (not supported by e-commerce/food-delivery-scraper).",

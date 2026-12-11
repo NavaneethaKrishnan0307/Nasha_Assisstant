@@ -196,6 +196,23 @@ export function decodeHtmlEntities(input) {
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
+/**
+ * Strip internal model tokens and raw HTML from user-facing replies.
+ * Handles Gemma channel tokens like `<|channel|>thought <channel|>`
+ * and stray markup such as `<br>` so neither UI nor speech ever shows them.
+ */
+export function cleanReplyText(text) {
+  return String(text || "")
+    .replace(/<\|channel\|>\s*thought/gi, " ")
+    .replace(/<\|[^|]*\|?>/g, " ")
+    .replace(/<\/?channel[^>]*>/gi, " ")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export function stripMarkdownForVoice(text) {
   if (!text) return "";
   return String(text)
