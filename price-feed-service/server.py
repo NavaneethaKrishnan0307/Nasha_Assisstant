@@ -1430,9 +1430,54 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
                     except Exception:
                         continue
                 if not clicked:
+                    # Flipkart renders its CTA in a sticky bar that only
+                    # mounts after scrolling, as plain clickable elements:
+                    # scroll first, then real-click by exact visible text.
                     try:
-                        await page.get_by_role("button", name=re.compile(r"add to cart", re.I)).first.click(timeout=8_000)
+                        await page.evaluate("() => window.scrollBy(0, document.body.scrollHeight)")
+                        await page.wait_for_timeout(1_500)
+                        for sel in (
+                            'button:text-is("Add to cart")',
+                            ':text-is("Add to cart")',
+                            'button:has-text("Add to cart")',
+                        ):
+                            try:
+                                loc = page.locator(sel).first
+                                await loc.scroll_into_view_if_needed(timeout=3_000)
+                                await loc.click(timeout=8_000)
+                                clicked = True
+                                break
+                            except Exception:
+                                continue
+                    except Exception:
+                        clicked = False
+                if not clicked and platform == "flipkart":
+                    # Flipkart's new PDP renders "Add to cart" outside the
+                    # DOM text tree (no text node exists for it — verified
+                    # live), in a sticky bottom bar left of "Buy now".
+                    # At this impl's fixed 1280x800 viewport its centre is
+                    # ~(0.69 * width, height - 36) — coordinate-click there
+                    # (verified live -> /viewcart). Never clicks Buy now.
+                    try:
+                        vs = page.viewport_size or {"width": 1280, "height": 800}
+                        await page.mouse.click(vs["width"] * 0.6875, vs["height"] - 36)
                         clicked = True
+                    except Exception:
+                        clicked = False
+                if not clicked:
+                    # Last resort: any element whose visible text is exactly
+                    # "Add to cart" (Flipkart uses plain divs/buttons).
+                    try:
+                        clicked = await page.evaluate(
+                            """() => {
+                                const els = Array.from(document.querySelectorAll('button, a, div, span'));
+                                const el = els.find(e => /^add to cart$/i.test((e.textContent || '').trim()));
+                                if (!el) return false;
+                                el.scrollIntoView({block: 'center'});
+                                el.click();
+                                return true;
+                            }"""
+                        )
                     except Exception:
                         clicked = False
                 if not clicked:
@@ -1444,7 +1489,13 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
                     }
                 await page.wait_for_timeout(4_000)
                 body_text = await page.locator("body").inner_text()
-                confirmed = "added to cart" in body_text.lower() or "cart subtotal" in body_text.lower()
+                body_low = body_text.lower()
+                confirmed = (
+                    "added to cart" in body_low
+                    or "cart subtotal" in body_low
+                    or bool(re.search(r"(viewcart|/cart)", page.url))
+                    or "my cart" in body_low[:3000]
+                )
                 total_text = None
                 m = re.search(r"(cart subtotal|price \( indian rupees|subtotal|total)[^₹]{0,40}?(?:₹|Rs\.?)\s*([\d,]+(?:\.\d+)?)", body_text, re.I | re.S)
                 if m:
