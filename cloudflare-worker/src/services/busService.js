@@ -1,6 +1,7 @@
 import { coerceOptionalNumber, coerceOptionalString, fetchJsonWithTimeout } from "../utils.js";
 import { PRIMARY_EIGHT_ACTORS } from "./apifyActorRegistry.js";
 import { createApifyClient } from "./apifyClient.js";
+import { fetchFeedBItems } from "./feedBClient.js";
 import { compareBusRoutes } from "./comparisonService.js";
 import { formatBusComparisonMarkdown } from "./responseFormatter.js";
 import {
@@ -508,6 +509,96 @@ export function createBusService({
         }
       } catch {
         // Fall through cleanly
+      }
+
+      // 1b. Free local Feed-B tier (headed redBus browser on home PC, live fares)
+      const feed = await fetchFeedBItems({
+        env,
+        fetchImpl,
+        platform: "redbus",
+        query: `${fromCity} to ${toCity}`,
+        fromStation: fromCity,
+        toStation: toCity,
+        date: dateRes.isoDate,
+        timeoutMs,
+        requirePriced: true
+      });
+      if (feed?.items?.length) {
+        const rawTrips = feed.items.map((it, idx) => ({
+          tripId: `feedb-${idx + 1}`,
+          operator: it.name,
+          busName: it.variant || null,
+          busType: it.variant || null,
+          fromCity,
+          toCity,
+          dateIso: dateRes.isoDate,
+          dateReadable: dateRes.readableDate,
+          departureTime: null,
+          arrivalTime: null,
+          duration: null,
+          boardingPoint: fromCity,
+          droppingPoint: toCity,
+          baseFare: it.price,
+          taxes: 0,
+          fees: 0,
+          discounts: 0,
+          finalPayableFare: it.price,
+          fare: it.price,
+          cancellationPolicy: "See provider policy",
+          availableSeats: null,
+          ac: false,
+          sleeper: false,
+          seater: false,
+          tripBookingUrl: it.url || redBusUrl,
+          bookingUrl: it.url || redBusUrl,
+          priceType: PRICE_TYPES.VERIFIED_LIVE,
+          verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED
+        }));
+        const compared = compareBusRoutes(rawTrips, {
+          fromCity,
+          toCity,
+          dateReadable: dateRes.readableDate,
+          busType,
+          operator,
+          departureWindow,
+          maxPrice,
+          sortBy
+        });
+        const finalBuses = (compared.buses.length > 0 ? compared.buses : rawTrips).sort(
+          (a, b) =>
+            (a.finalPayableFare ?? Number.POSITIVE_INFINITY) -
+            (b.finalPayableFare ?? Number.POSITIVE_INFINITY)
+        );
+        return {
+          ok: true,
+          source: "Feed-B (redBus local browser)",
+          verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+          liveInventorySupported: false,
+          lastCheckedAt: feed.collectedAt || timestamp.iso,
+          fromCity,
+          toCity,
+          dateIso: dateRes.isoDate,
+          dateReadable: dateRes.readableDate,
+          passengers,
+          cheapestBus: finalBuses[0] || compared.cheapestBus,
+          buses: finalBuses.slice(0, 12),
+          officialBookingUrl: redBusUrl,
+          formattedMarkdown: formatBusComparisonMarkdown(
+            { fromCity, toCity, buses: finalBuses.slice(0, 10) },
+            { source: "Feed-B (redBus local browser)", collectedAt: feed.collectedAt || timestamp.iso }
+          ),
+          richPayload: {
+            bookingState: BOOKING_STATES.RESULTS_AVAILABLE,
+            verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+            lastCheckedAt: timestamp.istLabel,
+            buses: finalBuses.slice(0, 12),
+            providerAction: {
+              label: "Open on redBus",
+              url: redBusUrl,
+              provider: "redBus"
+            }
+          }
+        };
       }
 
       // 2. Without SeatSeller credentials: use Google Places (bus terminals) and/or Google Search (booking portals)

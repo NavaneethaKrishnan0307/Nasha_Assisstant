@@ -5,6 +5,7 @@ import {
   validateActorInput
 } from "./apifyActorRegistry.js";
 import { createApifyClient } from "./apifyClient.js";
+import { fetchFeedBItems } from "./feedBClient.js";
 import { inspectTopCandidateUrls } from "./pageInspector.js";
 import { normalizeFoodDeliveryActorItems } from "./resultNormalizer.js";
 import { createSearchStorageStore, STORAGE_AREAS } from "./searchStorageStore.js";
@@ -187,6 +188,55 @@ export function createFoodDeliveryService({
           // Fall through cleanly
         }
       }
+    }
+
+    // 1b. Free local Feed-B tier (headed browser on home PC, live Zomato listings)
+    const feed = await fetchFeedBItems({
+      env,
+      fetchImpl,
+      platform: "zomato",
+      query: query || "restaurants",
+      location: loc.locality,
+      timeoutMs,
+      requirePriced: false
+    });
+    if (feed?.items?.length) {
+      const restaurants = feed.items.slice(0, 8).map((it) => ({
+        restaurantId: slugify(it.name),
+        name: it.name,
+        locality: loc.locality,
+        cuisines: it.variant || null,
+        rating: null,
+        matchingDish: query || null,
+        dishPrice: null,
+        costForTwo: it.price ?? null,
+        deliveryCharge: null,
+        deliveryEta: null,
+        availability: it.inStock === false ? "Closed" : "Open",
+        zomatoUrl: it.url || officialUrl,
+        verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED
+      }));
+      return {
+        ok: true,
+        source: "Feed-B (Zomato local browser)",
+        verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+        lastCheckedAt: feed.collectedAt || timestamp.iso,
+        location: loc.locality,
+        query: query || null,
+        restaurants,
+        officialUrl,
+        richPayload: {
+          bookingState: BOOKING_STATES.RESULTS_AVAILABLE,
+          verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+          lastCheckedAt: timestamp.istLabel,
+          restaurants,
+          providerAction: {
+            label: "Open on Zomato",
+            url: officialUrl,
+            provider: "Zomato"
+          }
+        }
+      };
     }
 
     // 2. Confirmed Primary Actor 4 (`e-commerce/food-delivery-scraper`) for supported restaurant marketplaces ONLY

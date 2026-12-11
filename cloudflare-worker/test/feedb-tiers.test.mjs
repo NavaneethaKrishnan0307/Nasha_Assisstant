@@ -1,0 +1,132 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createPreferenceStore } from "../src/preferenceStore.js";
+import { fetchFeedBItems, getFeedBConfig } from "../src/services/feedBClient.js";
+import { createCommerceTravelTools } from "../src/tools/commerceTravelTools.js";
+
+const nowProvider = () => new Date("2026-12-11T10:00:00.000Z");
+
+const FEED_ITEMS = {
+  amazon: [{ name: "Test Earbuds Pro", price: 1099, mrp: 1999, url: "https://www.amazon.in/dp/x", inStock: true }],
+  flipkart: [{ name: "Test Earbuds Pro", price: 999, mrp: 1999, url: "https://www.flipkart.com/p/x", inStock: true }],
+  meesho: [{ name: "Test Kurti", price: 249, mrp: 499, url: "https://www.meesho.com/p/x", inStock: true }],
+  myntra: [{ name: "Test Brand T-shirt", price: 592, mrp: 1799, url: "https://www.myntra.com/p/x", inStock: true }],
+  zomato: [{ name: "As Is Cafe", price: 1100, variant: "Cafe, Continental", url: "https://www.zomato.com/x", inStock: true }],
+  redbus: [{ name: "zingbus plus", price: 855, url: "https://www.redbus.in/x", inStock: true }],
+  irctc: [{ name: "VAIGAI SF EXP (12635)", price: null, variant: "13:15 | CHENNAI EGMORE", url: "https://www.irctc.co.in/nget/train-search", inStock: true }],
+  district: [{ name: "Pushpa 2", price: null, url: "https://www.district.in/movies/pushpa-2", inStock: true }]
+};
+
+function mockFetch(url) {
+  const u = String(url);
+  if (u.includes("feed.test/search")) {
+    const platform = new URL(u).searchParams.get("platform");
+    const items = FEED_ITEMS[platform] || [];
+    return Promise.resolve(
+      new Response(JSON.stringify({ ok: true, items, collectedAt: "2026-12-11T10:00:00.000Z" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      })
+    );
+  }
+  return Promise.reject(new Error(`Unexpected URL: ${u}`));
+}
+
+function buildTools() {
+  const tools = createCommerceTravelTools({
+    fetchImpl: mockFetch,
+    env: {
+      FEED_B_URL: "https://feed.test/search",
+      FEED_B_API_KEY: "test-feed-key"
+    },
+    nowProvider,
+    preferenceStore: createPreferenceStore({ nowProvider })
+  });
+  return new Map(tools.map((t) => [t.name, t]));
+}
+
+test("Feed-B client is inert without config", async () => {
+  assert.equal(getFeedBConfig({}).configured, false);
+  let calls = 0;
+  const res = await fetchFeedBItems({
+    env: {},
+    fetchImpl: async () => {
+      calls++;
+      throw new Error("must not be called");
+    },
+    platform: "zepto",
+    query: "milk"
+  });
+  assert.equal(res, null);
+  assert.equal(calls, 0);
+});
+
+test("shopping searches fall through to Feed-B live prices when no partner/Apify configured", async () => {
+  const byName = buildTools();
+
+  const amazon = await byName.get("searchAmazonProducts").function({ query: "wireless earbuds" });
+  assert.equal(amazon.ok, true);
+  assert.match(amazon.source, /Feed-B/);
+  assert.equal(amazon.items[0].productPrice, 1099);
+
+  const flipkart = await byName.get("searchFlipkartProducts").function({ query: "wireless earbuds" });
+  assert.equal(flipkart.ok, true);
+  assert.match(flipkart.source, /Feed-B/);
+  assert.equal(flipkart.items[0].productPrice, 999);
+
+  const meesho = await byName.get("searchMeeshoProducts").function({ query: "kurti" });
+  assert.equal(meesho.items[0].productPrice, 249);
+
+  const myntra = await byName.get("searchMyntraProducts").function({ query: "tshirt" });
+  assert.equal(myntra.items[0].productPrice, 592);
+});
+
+test("zomato search uses Feed-B listings with cost-for-two kept honest", async () => {
+  const byName = buildTools();
+  const res = await byName.get("searchZomatoRestaurants").function({
+    query: "chicken biryani",
+    location: "Adyar"
+  });
+  assert.equal(res.ok, true);
+  assert.match(res.source, /Feed-B/);
+  assert.equal(res.restaurants[0].name, "As Is Cafe");
+  assert.equal(res.restaurants[0].costForTwo, 1100);
+  assert.equal(res.restaurants[0].dishPrice, null);
+});
+
+test("bus and train searches use Feed-B live results", async () => {
+  const byName = buildTools();
+
+  const bus = await byName.get("searchBuses").function({
+    fromCity: "Chennai",
+    toCity: "Madurai",
+    date: "2026-12-12"
+  });
+  assert.equal(bus.ok, true);
+  assert.match(bus.source, /Feed-B/);
+  assert.equal(bus.buses[0].operator, "zingbus plus");
+  assert.equal(bus.buses[0].fare, 855);
+
+  const train = await byName.get("searchTrains").function({
+    source: "Chennai Egmore",
+    destination: "Madurai",
+    date: "2026-12-12"
+  });
+  assert.equal(train.ok, true);
+  assert.match(train.source, /Feed-B/);
+  assert.equal(train.trains[0].trainNumber, "12635");
+  assert.match(train.trains[0].trainName, /Vaigai/i);
+});
+
+test("movie search uses Feed-B District listings", async () => {
+  const byName = buildTools();
+  const res = await byName.get("searchMovies").function({
+    movieName: "Pushpa 2",
+    city: "Chennai",
+    date: "2026-12-12"
+  });
+  assert.equal(res.ok, true);
+  assert.match(res.source, /Feed-B/);
+  assert.equal(res.movies[0].title, "Pushpa 2");
+  assert.equal(res.liveShowtimesSupported, false);
+});

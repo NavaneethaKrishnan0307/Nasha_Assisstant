@@ -1,6 +1,7 @@
 import { coerceOptionalNumber, coerceOptionalString, fetchJsonWithTimeout } from "../utils.js";
 import { PRIMARY_EIGHT_ACTORS } from "./apifyActorRegistry.js";
 import { createApifyClient } from "./apifyClient.js";
+import { fetchFeedBItems } from "./feedBClient.js";
 import { inspectTopCandidateUrls } from "./pageInspector.js";
 import { normalizeGoogleSearchItems, PRICE_TYPES } from "./resultNormalizer.js";
 import { createSearchStorageStore, STORAGE_AREAS } from "./searchStorageStore.js";
@@ -289,6 +290,77 @@ export function createTrainService({
         }
       } catch {
         // Fall through cleanly
+      }
+
+      // 1b. Free local Feed-B tier (headed IRCTC browser on home PC, live trains)
+      const feed = await fetchFeedBItems({
+        env,
+        fetchImpl,
+        platform: "irctc",
+        query: `${source} to ${destination}`,
+        fromStation: source,
+        toStation: destination,
+        date: dateRes.isoDate,
+        timeoutMs,
+        requirePriced: false
+      });
+      if (feed?.items?.length) {
+        const trains = feed.items
+          .map((it) => {
+            const numMatch = String(it.name).match(/\b\d{5}\b/);
+            const trainNumber = numMatch ? numMatch[0] : "";
+            const trainName =
+              String(it.name).replace(/\(\d{5}\)/, "").replace(/\s+/g, " ").trim() || it.name;
+            const depTime =
+              (String(it.variant || "").match(/\b\d{1,2}:\d{2}\b/) || [])[0] || null;
+            return {
+              trainNumber,
+              trainName,
+              sourceStation: fromCode,
+              destinationStation: toCode,
+              departureTime: depTime,
+              arrivalTime: null,
+              duration: null,
+              operatingDays: null,
+              availableClasses: [],
+              fareRange: it.price !== null ? `₹${it.price}` : null,
+              availabilityStatus: "Provider Reported (Feed-B)",
+              bookingUrl: urls.irctcUrl,
+              verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED
+            };
+          })
+          .filter((t) => t.trainNumber || t.trainName);
+        if (trains.length > 0) {
+          return {
+            ok: true,
+            source: "Feed-B (IRCTC local browser)",
+            verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+            timetableDiscoveryOnly: true,
+            liveInventorySupported: false,
+            missingLiveInventory: true,
+            lastCheckedAt: feed.collectedAt || timestamp.iso,
+            fromStation: fromCode,
+            toStation: toCode,
+            dateIso: dateRes.isoDate,
+            dateReadable: dateRes.readableDate,
+            passengers,
+            travelClass: travelClass || null,
+            trains,
+            officialUrls: urls,
+            note: "Live train list from IRCTC via Feed-B. Exact fares and seat availability are shown on IRCTC after class selection/login.",
+            richPayload: {
+              bookingState: BOOKING_STATES.RESULTS_AVAILABLE,
+              verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+              lastCheckedAt: timestamp.istLabel,
+              trains,
+              providerAction: {
+                label: "Check Live Availability on IRCTC",
+                url: urls.irctcUrl,
+                provider: "IRCTC"
+              }
+            }
+          };
+        }
       }
 
       // 2. Primary Apify Google Search (`apify/google-search-scraper`) strictly for scheduled timetable discovery

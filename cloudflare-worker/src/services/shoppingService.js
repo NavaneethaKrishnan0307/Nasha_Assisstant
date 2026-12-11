@@ -4,6 +4,7 @@ import { createApifyClient } from "./apifyClient.js";
 import { areVariantsCompatible, comparePrices, parseProductVariantAttributes } from "./comparisonService.js";
 import { inspectPublicPage, inspectTopCandidateUrls } from "./pageInspector.js";
 import { createPriceHistoryStore } from "./priceHistoryStore.js";
+import { fetchFeedBItems } from "./feedBClient.js";
 import {
   normalizeAmazonJungleeItems,
   normalizeEcommerceActorItems,
@@ -274,6 +275,49 @@ export function createShoppingService({
     };
   }
 
+  // Free local Feed-B tier (home-PC headed browser, live page prices).
+  // Runs after partner/Apify tiers, before web-discovery fallbacks.
+  async function runFeedBShoppingSearch(platformKey, platformName, args = {}, fallbackSearchUrl) {
+    const feed = await fetchFeedBItems({
+      env,
+      fetchImpl,
+      platform: platformKey,
+      query: args.query,
+      timeoutMs,
+      requirePriced: true
+    });
+    if (!feed?.items?.length) return { attempted: false, ok: false, items: [] };
+    const normalized = normalizeEcommerceActorItems(
+      feed.items.map((it) => ({
+        name: it.name,
+        price: it.price,
+        mrp: it.mrp,
+        url: it.url,
+        inStock: it.inStock,
+        brand: it.brand
+      })),
+      {
+        platformName,
+        fallbackSearchUrl,
+        retrievedAt: feed.collectedAt || nowProvider().toISOString(),
+        dataFreshness: "LIVE",
+        verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED
+      }
+    );
+    if (normalized.length === 0) return { attempted: true, ok: false, items: [] };
+    for (const item of normalized.slice(0, 10)) {
+      if (item.productSchema) {
+        await activeStorage
+          .saveRecord(STORAGE_AREAS.PRODUCT_CATALOGUE, {
+            id: item.asin || item.productId || undefined,
+            ...item.productSchema
+          })
+          .catch(() => null);
+      }
+    }
+    return { attempted: true, ok: true, source: feed.source, items: normalized };
+  }
+
   async function searchAmazonProducts(args = {}) {
     const query = coerceOptionalString(args.query || args.product);
     if (!query) {
@@ -376,6 +420,18 @@ export function createShoppingService({
           actorId: apifyRes.actorId,
           dataFreshness: apifyRes.dataFreshness
         }
+      });
+    }
+
+    // 2b. Free local Feed-B tier (headed browser on home PC, live Amazon prices)
+    const feedRes = await runFeedBShoppingSearch("amazon", "Amazon India", { ...args, query }, directSearchUrl);
+    if (feedRes.ok && feedRes.items.length > 0) {
+      return buildSinglePlatformResponse({
+        query,
+        items: feedRes.items.slice(0, 8),
+        source: feedRes.source,
+        officialSearchUrl: directSearchUrl,
+        extras: { dataFreshness: "LIVE" }
       });
     }
 
@@ -593,6 +649,18 @@ export function createShoppingService({
       });
     }
 
+    // 2b. Free local Feed-B tier (headed browser on home PC, live Flipkart prices)
+    const feedRes = await runFeedBShoppingSearch("flipkart", "Flipkart", { ...args, query }, directSearchUrl);
+    if (feedRes.ok && feedRes.items.length > 0) {
+      return buildSinglePlatformResponse({
+        query,
+        items: feedRes.items.slice(0, 8),
+        source: feedRes.source,
+        officialSearchUrl: directSearchUrl,
+        extras: { dataFreshness: "LIVE" }
+      });
+    }
+
     // 3. Disabled provider interface — NEVER return Amazon data as Flipkart data
     const disabledProduct = normalizeToCommonProductSchema({
       platform: "Flipkart",
@@ -660,7 +728,7 @@ export function createShoppingService({
     }
 
     const timestamp = buildVerifiedTimestamp(nowProvider);
-    const directSearchUrl = `https://www.myntra.com/${encodeURIComponent(query.replace(/\s+/g, "-"))}`;
+    const directSearchUrl = `https://www.myntra.com/search?text=${encodeURIComponent(query)}`;
 
     const apifyRes = await runApifyEcommerceSearch("myntra", { ...args, query }, directSearchUrl);
     if (apifyRes.ok && apifyRes.items.length > 0) {
@@ -673,6 +741,18 @@ export function createShoppingService({
           actorId: apifyRes.actorId,
           dataFreshness: apifyRes.dataFreshness
         }
+      });
+    }
+
+    // Free local Feed-B tier (headed browser, live Myntra JSON product prices)
+    const feedRes = await runFeedBShoppingSearch("myntra", "Myntra", { ...args, query }, directSearchUrl);
+    if (feedRes.ok && feedRes.items.length > 0) {
+      return buildSinglePlatformResponse({
+        query,
+        items: feedRes.items.slice(0, 8),
+        source: feedRes.source,
+        officialSearchUrl: directSearchUrl,
+        extras: { dataFreshness: "LIVE" }
       });
     }
 
@@ -758,6 +838,18 @@ export function createShoppingService({
           actorId: apifyRes.actorId,
           dataFreshness: apifyRes.dataFreshness
         }
+      });
+    }
+
+    // Free local Feed-B tier (headed browser, live Meesho prices)
+    const feedRes = await runFeedBShoppingSearch("meesho", "Meesho", { ...args, query }, directSearchUrl);
+    if (feedRes.ok && feedRes.items.length > 0) {
+      return buildSinglePlatformResponse({
+        query,
+        items: feedRes.items.slice(0, 8),
+        source: feedRes.source,
+        officialSearchUrl: directSearchUrl,
+        extras: { dataFreshness: "LIVE" }
       });
     }
 

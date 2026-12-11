@@ -1,6 +1,7 @@
 import { coerceOptionalNumber, coerceOptionalString, fetchJsonWithTimeout } from "../utils.js";
 import { PRIMARY_EIGHT_ACTORS } from "./apifyActorRegistry.js";
 import { createApifyClient } from "./apifyClient.js";
+import { fetchFeedBItems } from "./feedBClient.js";
 import { inspectTopCandidateUrls } from "./pageInspector.js";
 import {
   normalizeGooglePlacesItems,
@@ -344,6 +345,61 @@ export function createMovieService({
         }
       } catch {
         // Fall through
+      }
+
+      // 1b. Free local Feed-B tier (District search via headed home-PC browser)
+      if (movieName) {
+        const feed = await fetchFeedBItems({
+          env,
+          fetchImpl,
+          platform: "district",
+          query: movieName,
+          location: city,
+          timeoutMs,
+          requirePriced: false
+        });
+        if (feed?.items?.length) {
+          const movies = feed.items.slice(0, 10).map((it) => ({
+            movieId: it.name,
+            title: it.name,
+            language: language || null,
+            format: format || null,
+            ageRating: null,
+            duration: null,
+            city,
+            theatreChain: theatreChain || null,
+            showDate: dateRes.readableDate,
+            snippet: it.variant || null,
+            bookingUrl: it.url || urls.preferredUrl,
+            verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED
+          }));
+          return {
+            ok: true,
+            source: "Feed-B (District local browser)",
+            verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+            liveShowtimesSupported: false,
+            liveTicketInventorySupported: false,
+            lastCheckedAt: feed.collectedAt || timestamp.iso,
+            city,
+            dateIso: dateRes.isoDate,
+            dateReadable: dateRes.readableDate,
+            theatreChain: theatreChain || null,
+            ticketCount,
+            movies,
+            officialUrls: urls,
+            richPayload: {
+              bookingState: BOOKING_STATES.RESULTS_AVAILABLE,
+              verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+              lastCheckedAt: timestamp.istLabel,
+              movies,
+              providerAction: {
+                label: "Browse on Official Provider",
+                url: urls.preferredUrl,
+                provider: theatreChain || "BookMyShow / PVR"
+              }
+            }
+          };
+        }
       }
 
       // 2. Primary Apify Google Search (`apify/google-search-scraper`) for movie/booking page discovery

@@ -206,7 +206,9 @@ test("Test 2 & 4: Cloudflare 4006 quota exceeded triggers Google AI Studio backu
   assert.equal(res.headers.get("X-Nasha-Fallback-Reason"), "quota_exceeded");
 
   const json = await res.json();
-  assert.deepEqual(Object.keys(json), ["reply"]);
+  // Additive ESP32 display fields (requestId/display) are intentionally
+  // present; the Android parser reads known keys and ignores the rest.
+  assert.deepEqual(Object.keys(json), ["reply", "requestId", "display"]);
   assert.equal(json.reply, "Monsoon Rain: Silver clouds drift across the warm evening sky.");
   assert.equal(logs.some((l) => l.text.includes("AIzaFakeSecretKeyForTestingOnly12345")), false);
   assert.equal(logs.some((l) => l.text.includes('"backupActivated":true')), true);
