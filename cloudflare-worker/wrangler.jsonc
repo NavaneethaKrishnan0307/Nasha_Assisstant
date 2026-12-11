@@ -11,10 +11,20 @@
       "id": "c300a4a1f8dc46fe90bd84a146e227b5"
     }
   ],
-  "vars": {
-    "CF_ACCOUNT_ID": "2348131cd5415ad61ecbeb8b40793d0f",
-    "GEMINI_MODEL": "gemini-3.5-flash-lite"
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AUDIO_RELAY",
+        "class_name": "AudioRelay"
+      }
+    ]
   },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AudioRelay"]
+    }
+  ],
   "triggers": {
     "crons": ["0 */6 * * *"]
   }

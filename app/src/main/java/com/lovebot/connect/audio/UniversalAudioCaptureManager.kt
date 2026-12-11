@@ -1,0 +1,538 @@
+package com.lovebot.connect.audio
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class AudioTransportMode(val label: String) {
+    CLOUDFLARE_RELAY("Cloudflare Internet Relay"),
+    LOCAL_WIFI_UDP("Local Wi-Fi Direct")
+}
+
+enum class StreamingStatus(val label: String) {
+    IDLE("Idle"),
+    STARTING("Connecting Relay..."),
+    STREAMING("Streaming Audio"),
+    RECONNECTING("Reconnecting Relay..."),
+    UNSUPPORTED_APP("Source Silent / Restricted"),
+    ERROR("Error"),
+    STOPPED("Stopped")
+}
+
+data class AudioStreamingState(
+    val transportMode: AudioTransportMode = AudioTransportMode.CLOUDFLARE_RELAY,
+    val relayEndpointUrl: String = CloudflareAudioRelayClient.DEFAULT_BASE_URL,
+    val pairedDevices: List<PairedLoveBotDevice> = emptyList(),
+    val selectedDeviceId: String = "",
+    val pairingCodeInput: String = "",
+    val isPairingBusy: Boolean = false,
+    val relayConnected: Boolean = false,
+    val receiverConnected: Boolean = false,
+    val activeSessionId: String? = null,
+    val packetDurationMs: Int = AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS,
+    val espHost: String = "192.168.4.1",
+    val sampleRateHz: Int = AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE,
+    val recordAudioGranted: Boolean = false,
+    val projectionConsentGranted: Boolean = false,
+    val isPlaybackCaptureSupportedOs: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+    val streamingStatus: StreamingStatus = StreamingStatus.IDLE,
+    val wifiStatus: WifiConnectionStatus = WifiConnectionStatus.DISCONNECTED,
+    val activeSourceApp: String = "Any compatible Android app",
+    val isExternalPlaybackActive: Boolean = false,
+    val loveBotReceiving: Boolean = false,
+    val loveBotPlaying: Boolean = false,
+    val bufferFillPct: Int = 0,
+    val packetsSent: Long = 0L,
+    val packetsDropped: Long = 0L,
+    val espUnderruns: Long = 0L,
+    val sessionElapsedSec: Long = 0L,
+    val maxDurationSec: Int = 1800,
+    val dailyRemainingSec: Int = 14400,
+    val reconnectAttempt: Int = 0,
+    val quotaExceeded: Boolean = false,
+    val audioLevelNorm: Float = 0f,
+    val statusMessage: String = "Pair LoveBot once using its 6-character code, then stream from any network over Cloudflare.",
+    val errorMessage: String? = null,
+    val unsupportedWarning: String? = null
+) {
+    val selectedDevice: PairedLoveBotDevice?
+        get() = pairedDevices.firstOrNull { it.deviceId == selectedDeviceId } ?: pairedDevices.firstOrNull()
+
+    val isStreamingActive: Boolean
+        get() = streamingStatus == StreamingStatus.STARTING ||
+            streamingStatus == StreamingStatus.STREAMING ||
+            streamingStatus == StreamingStatus.RECONNECTING ||
+            streamingStatus == StreamingStatus.UNSUPPORTED_APP
+}
+
+/**
+ * Shared state & lifecycle coordinator for universal Android AudioPlaybackCapture streaming
+ * via Cloudflare Internet Relay (primary cross-network WSS) or optional Local Wi-Fi Direct UDP.
+ */
+object UniversalAudioCaptureManager {
+
+    private const val PREF_SELECTED_DEVICE_ID = "cloudflare_relay_selected_device_id"
+    private const val PREF_PAIRED_DEVICES_JSON = "cloudflare_relay_paired_devices"
+    private const val PREF_PACKET_DURATION_MS = "cloudflare_relay_packet_ms"
+    private const val PREF_RELAY_SAMPLE_RATE = "cloudflare_relay_sample_rate"
+    private const val PREF_TRANSPORT_MODE = "audio_stream_transport_mode"
+
+    private val _state = MutableStateFlow(AudioStreamingState())
+    val state: StateFlow<AudioStreamingState> = _state.asStateFlow()
+
+    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var pendingResultCode: Int? = null
+
+    @Volatile
+    private var pendingProjectionData: Intent? = null
+
+    private fun getAuthCredentials(context: Context): Pair<String, String> {
+        val voicePrefs = context.getSharedPreferences(
+            SharedPrefsVoiceSettingsProvider.PREFS_NAME,
+            Context.MODE_PRIVATE
+        )
+        val provider = SharedPrefsVoiceSettingsProvider(voicePrefs)
+        return provider.getOrCreateProfileId() to provider.getOrCreateDeviceSecret()
+    }
+
+    private fun getRelayEndpoint(context: Context): String {
+        val voicePrefs = context.getSharedPreferences(
+            SharedPrefsVoiceSettingsProvider.PREFS_NAME,
+            Context.MODE_PRIVATE
+        )
+        val configured = voicePrefs.getString(
+            SharedPrefsVoiceSettingsProvider.KEY_TTS_SERVER_URL,
+            CloudflareAudioRelayClient.DEFAULT_BASE_URL
+        )?.trim()?.trimEnd('/')
+        return if (configured.isNullOrBlank()) CloudflareAudioRelayClient.DEFAULT_BASE_URL else configured
+    }
+
+    fun syncPreferencesAndPermissions(context: Context) {
+        val prefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+        val savedHost = prefs.getString("esp_ip_address", null)
+            ?: context.getSharedPreferences(
+                SharedPrefsVoiceSettingsProvider.PREFS_NAME,
+                Context.MODE_PRIVATE
+            ).getString("esp32_host", "192.168.4.1")
+            ?: "192.168.4.1"
+
+        val modeName = prefs.getString(PREF_TRANSPORT_MODE, AudioTransportMode.CLOUDFLARE_RELAY.name)
+        val transportMode = AudioTransportMode.entries.firstOrNull { it.name == modeName }
+            ?: AudioTransportMode.CLOUDFLARE_RELAY
+
+        val savedRate = prefs.getInt(
+            PREF_RELAY_SAMPLE_RATE,
+            AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE
+        )
+        val savedPacketMs = prefs.getInt(
+            PREF_PACKET_DURATION_MS,
+            AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS
+        ).coerceIn(AudioStreamProtocol.MIN_RELAY_PACKET_MS, AudioStreamProtocol.MAX_RELAY_PACKET_MS)
+        val savedSelectedId = prefs.getString(PREF_SELECTED_DEVICE_ID, "") ?: ""
+        val cachedDevices = loadCachedPairedDevices(prefs.getString(PREF_PAIRED_DEVICES_JSON, null))
+
+        val hasRecordPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val endpoint = getRelayEndpoint(context)
+        val effectiveSelectedId = when {
+            savedSelectedId.isNotBlank() && cachedDevices.any { it.deviceId == savedSelectedId } -> savedSelectedId
+            cachedDevices.isNotEmpty() -> cachedDevices.first().deviceId
+            else -> savedSelectedId
+        }
+
+        _state.update {
+            it.copy(
+                transportMode = transportMode,
+                relayEndpointUrl = endpoint,
+                pairedDevices = cachedDevices,
+                selectedDeviceId = effectiveSelectedId,
+                packetDurationMs = savedPacketMs,
+                espHost = savedHost,
+                sampleRateHz = savedRate,
+                recordAudioGranted = hasRecordPerm,
+                isPlaybackCaptureSupportedOs = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            )
+        }
+
+        if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
+            refreshPairedDevices(context, silent = true)
+        }
+    }
+
+    fun updatePairingCodeInput(rawCode: String) {
+        val clean = rawCode.uppercase().replace(Regex("[^A-Z0-9]"), "").take(6)
+        _state.update { it.copy(pairingCodeInput = clean) }
+    }
+
+    fun updateTransportMode(context: Context, mode: AudioTransportMode) {
+        context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_TRANSPORT_MODE, mode.name)
+            .apply()
+        _state.update { it.copy(transportMode = mode, errorMessage = null) }
+        if (mode == AudioTransportMode.CLOUDFLARE_RELAY) {
+            refreshPairedDevices(context, silent = true)
+        }
+    }
+
+    fun updateEspHost(context: Context, host: String) {
+        context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString("esp_ip_address", host)
+            .apply()
+        context.getSharedPreferences(SharedPrefsVoiceSettingsProvider.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString("esp32_host", host)
+            .apply()
+        _state.update { it.copy(espHost = host) }
+    }
+
+    fun updateSampleRate(context: Context, sampleRateHz: Int) {
+        context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putInt(PREF_RELAY_SAMPLE_RATE, sampleRateHz)
+            .apply()
+        _state.update { it.copy(sampleRateHz = sampleRateHz) }
+    }
+
+    fun updatePacketDurationMs(context: Context, packetMs: Int) {
+        val clamped = packetMs.coerceIn(
+            AudioStreamProtocol.MIN_RELAY_PACKET_MS,
+            AudioStreamProtocol.MAX_RELAY_PACKET_MS
+        )
+        context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putInt(PREF_PACKET_DURATION_MS, clamped)
+            .apply()
+        _state.update { it.copy(packetDurationMs = clamped) }
+    }
+
+    fun selectDevice(context: Context, deviceId: String) {
+        context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_SELECTED_DEVICE_ID, deviceId)
+            .apply()
+        _state.update { it.copy(selectedDeviceId = deviceId, errorMessage = null) }
+    }
+
+    fun pairDevice(context: Context, code: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        val cleanCode = code.uppercase().replace(Regex("[^A-Z0-9]"), "").trim()
+        if (cleanCode.length != 6) {
+            val msg = "Enter the 6-character pairing code displayed on LoveBot."
+            _state.update { it.copy(errorMessage = msg) }
+            onDone(false, msg)
+            return
+        }
+
+        _state.update { it.copy(isPairingBusy = true, errorMessage = null) }
+        val (profileId, deviceSecret) = getAuthCredentials(context)
+        val endpoint = getRelayEndpoint(context)
+        val client = CloudflareAudioRelayClient(baseUrl = endpoint)
+
+        managerScope.launch {
+            when (val res = client.pairWithCode(profileId, deviceSecret, cleanCode)) {
+                is RelayApiResult.Success -> {
+                    val paired = res.data
+                    val updatedList = buildList {
+                        add(paired)
+                        addAll(_state.value.pairedDevices.filterNot { it.deviceId == paired.deviceId })
+                    }
+                    persistPairedDevices(context, updatedList, paired.deviceId)
+                    _state.update {
+                        it.copy(
+                            isPairingBusy = false,
+                            pairedDevices = updatedList,
+                            selectedDeviceId = paired.deviceId,
+                            pairingCodeInput = "",
+                            receiverConnected = paired.receiverOnline,
+                            statusMessage = "Paired with ${paired.deviceName}! Ready to stream from any network.",
+                            errorMessage = null
+                        )
+                    }
+                    onDone(true, "Paired with ${paired.deviceName}")
+                }
+                is RelayApiResult.Error -> {
+                    _state.update {
+                        it.copy(
+                            isPairingBusy = false,
+                            errorMessage = res.message
+                        )
+                    }
+                    onDone(false, res.message)
+                }
+            }
+        }
+    }
+
+    fun refreshPairedDevices(context: Context, silent: Boolean = false) {
+        if (!silent) {
+            _state.update { it.copy(isPairingBusy = true, errorMessage = null) }
+        }
+        val (profileId, deviceSecret) = getAuthCredentials(context)
+        val endpoint = getRelayEndpoint(context)
+        val client = CloudflareAudioRelayClient(baseUrl = endpoint)
+
+        managerScope.launch {
+            when (val res = client.listPairedDevices(profileId, deviceSecret)) {
+                is RelayApiResult.Success -> {
+                    val devices = res.data
+                    val currentSelected = _state.value.selectedDeviceId
+                    val nextSelected = when {
+                        currentSelected.isNotBlank() && devices.any { it.deviceId == currentSelected } -> currentSelected
+                        devices.isNotEmpty() -> devices.first().deviceId
+                        else -> ""
+                    }
+                    persistPairedDevices(context, devices, nextSelected)
+                    _state.update {
+                        val selectedDev = devices.firstOrNull { d -> d.deviceId == nextSelected }
+                        it.copy(
+                            isPairingBusy = false,
+                            pairedDevices = devices,
+                            selectedDeviceId = nextSelected,
+                            receiverConnected = if (it.isStreamingActive) it.receiverConnected else (selectedDev?.receiverOnline == true),
+                            errorMessage = if (silent) it.errorMessage else null
+                        )
+                    }
+                }
+                is RelayApiResult.Error -> {
+                    if (!silent) {
+                        _state.update {
+                            it.copy(
+                                isPairingBusy = false,
+                                errorMessage = res.message
+                            )
+                        }
+                    } else {
+                        _state.update { it.copy(isPairingBusy = false) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun unpairSelectedDevice(context: Context) {
+        val targetId = _state.value.selectedDevice?.deviceId ?: return
+        if (_state.value.isStreamingActive) {
+            stopStreaming(context)
+        }
+        _state.update { it.copy(isPairingBusy = true, errorMessage = null) }
+        val (profileId, deviceSecret) = getAuthCredentials(context)
+        val endpoint = getRelayEndpoint(context)
+        val client = CloudflareAudioRelayClient(baseUrl = endpoint)
+
+        managerScope.launch {
+            when (val res = client.unpairDevice(profileId, deviceSecret, targetId)) {
+                is RelayApiResult.Success -> {
+                    val remaining = _state.value.pairedDevices.filterNot { it.deviceId == targetId }
+                    val nextId = remaining.firstOrNull()?.deviceId ?: ""
+                    persistPairedDevices(context, remaining, nextId)
+                    _state.update {
+                        it.copy(
+                            isPairingBusy = false,
+                            pairedDevices = remaining,
+                            selectedDeviceId = nextId,
+                            receiverConnected = false,
+                            statusMessage = "Unpaired LoveBot device."
+                        )
+                    }
+                }
+                is RelayApiResult.Error -> {
+                    _state.update { it.copy(isPairingBusy = false, errorMessage = res.message) }
+                }
+            }
+        }
+    }
+
+    fun setRecordAudioGranted(granted: Boolean) {
+        _state.update { it.copy(recordAudioGranted = granted) }
+    }
+
+    fun startStreamingWithProjection(context: Context, resultCode: Int, data: Intent) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            _state.update {
+                it.copy(
+                    streamingStatus = StreamingStatus.ERROR,
+                    errorMessage = "Android AudioPlaybackCapture requires Android 10 (API 29) or higher.",
+                    statusMessage = "Unsupported Android version for system audio capture."
+                )
+            }
+            return
+        }
+
+        val current = _state.value
+        val deviceId = current.selectedDevice?.deviceId ?: current.selectedDeviceId
+        if (current.transportMode == AudioTransportMode.CLOUDFLARE_RELAY && deviceId.isBlank()) {
+            _state.update {
+                it.copy(
+                    streamingStatus = StreamingStatus.ERROR,
+                    errorMessage = "Pair your LoveBot ESP32-S3 with its 6-character code before streaming.",
+                    statusMessage = "No paired LoveBot device selected."
+                )
+            }
+            return
+        }
+
+        pendingResultCode = resultCode
+        pendingProjectionData = data
+
+        val (profileId, deviceSecret) = getAuthCredentials(context)
+        val endpoint = getRelayEndpoint(context)
+
+        _state.update {
+            it.copy(
+                projectionConsentGranted = true,
+                streamingStatus = StreamingStatus.STARTING,
+                wifiStatus = WifiConnectionStatus.CONNECTING,
+                relayConnected = false,
+                quotaExceeded = false,
+                errorMessage = null,
+                unsupportedWarning = null,
+                statusMessage = if (current.transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
+                    "Connecting to Cloudflare Audio Relay..."
+                } else {
+                    "Initializing Android audio capture & Local Wi-Fi stream..."
+                }
+            )
+        }
+
+        val serviceIntent = Intent(context, UniversalAudioCaptureService::class.java).apply {
+            action = UniversalAudioCaptureService.ACTION_START
+            putExtra(UniversalAudioCaptureService.EXTRA_TRANSPORT_MODE, current.transportMode.name)
+            putExtra(UniversalAudioCaptureService.EXTRA_RELAY_URL, endpoint)
+            putExtra(UniversalAudioCaptureService.EXTRA_PROFILE_ID, profileId)
+            putExtra(UniversalAudioCaptureService.EXTRA_DEVICE_SECRET, deviceSecret)
+            putExtra(UniversalAudioCaptureService.EXTRA_DEVICE_ID, deviceId)
+            putExtra(UniversalAudioCaptureService.EXTRA_PACKET_MS, current.packetDurationMs)
+            putExtra(UniversalAudioCaptureService.EXTRA_HOST, current.espHost)
+            putExtra(UniversalAudioCaptureService.EXTRA_SAMPLE_RATE, current.sampleRateHz)
+        }
+        ContextCompat.startForegroundService(context, serviceIntent)
+    }
+
+    fun consumePendingProjection(): Pair<Int, Intent>? {
+        val code = pendingResultCode ?: return null
+        val intent = pendingProjectionData ?: return null
+        pendingResultCode = null
+        pendingProjectionData = null
+        return code to intent
+    }
+
+    fun clearPendingProjection() {
+        pendingResultCode = null
+        pendingProjectionData = null
+    }
+
+    fun stopStreaming(context: Context) {
+        clearPendingProjection()
+        val cur = _state.value
+        val stopIntent = Intent(context, UniversalAudioCaptureService::class.java).apply {
+            action = UniversalAudioCaptureService.ACTION_STOP
+        }
+        try {
+            context.startService(stopIntent)
+        } catch (_: Exception) {
+            // Service may not be running
+        }
+
+        if (cur.transportMode == AudioTransportMode.CLOUDFLARE_RELAY && !cur.activeSessionId.isNullOrBlank()) {
+            val (profileId, deviceSecret) = getAuthCredentials(context)
+            val endpoint = getRelayEndpoint(context)
+            val sid = cur.activeSessionId
+            managerScope.launch {
+                CloudflareAudioRelayClient(baseUrl = endpoint)
+                    .stopSessionRemote(profileId, deviceSecret, sid)
+            }
+        } else if (cur.transportMode == AudioTransportMode.LOCAL_WIFI_UDP) {
+            managerScope.launch {
+                WifiAudioStreamer().sendStopControlSync(cur.espHost, AudioStreamProtocol.DEFAULT_HTTP_PORT)
+            }
+        }
+
+        _state.update {
+            it.copy(
+                projectionConsentGranted = false,
+                streamingStatus = StreamingStatus.STOPPED,
+                wifiStatus = WifiConnectionStatus.DISCONNECTED,
+                relayConnected = false,
+                activeSessionId = null,
+                loveBotReceiving = false,
+                loveBotPlaying = false,
+                bufferFillPct = 0,
+                audioLevelNorm = 0f,
+                statusMessage = "Streaming stopped. Buffers cleared and LoveBot speaker silenced.",
+                errorMessage = null,
+                unsupportedWarning = null
+            )
+        }
+    }
+
+    private fun persistPairedDevices(
+        context: Context,
+        devices: List<PairedLoveBotDevice>,
+        selectedId: String
+    ) {
+        val arr = JSONArray()
+        for (d in devices) {
+            arr.put(JSONObject().apply {
+                put("deviceId", d.deviceId)
+                put("deviceName", d.deviceName)
+                put("pairedAtMs", d.pairedAtMs)
+                put("lastSeenAtMs", d.lastSeenAtMs)
+                put("receiverOnline", d.receiverOnline)
+            })
+        }
+        context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_PAIRED_DEVICES_JSON, arr.toString())
+            .putString(PREF_SELECTED_DEVICE_ID, selectedId)
+            .apply()
+    }
+
+    private fun loadCachedPairedDevices(rawJson: String?): List<PairedLoveBotDevice> {
+        if (rawJson.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(rawJson)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("deviceId")
+                    if (id.isBlank()) continue
+                    add(
+                        PairedLoveBotDevice(
+                            deviceId = id,
+                            deviceName = obj.optString("deviceName", "LoveBot ESP32-S3"),
+                            pairedAtMs = obj.optLong("pairedAtMs", 0L),
+                            lastSeenAtMs = obj.optLong("lastSeenAtMs", 0L),
+                            receiverOnline = obj.optBoolean("receiverOnline", false)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    internal fun updateState(transform: (AudioStreamingState) -> AudioStreamingState) {
+        _state.update(transform)
+    }
+}

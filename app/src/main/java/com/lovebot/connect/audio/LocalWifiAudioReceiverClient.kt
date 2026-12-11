@@ -1,0 +1,611 @@
+package com.lovebot.connect.audio
+
+import android.os.Process
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+data class LocalWifiReceiverState(
+    val localIpAddresses: List<String> = emptyList(),
+    val primaryEndpoint: String = "",
+    val httpPort: Int = LocalWifiAudioReceiverClient.DEFAULT_HTTP_PORT,
+    val udpPort: Int = LocalWifiAudioReceiverClient.DEFAULT_UDP_PORT,
+    val isListening: Boolean = false,
+    val receivingAudio: Boolean = false,
+    val playingAudio: Boolean = false,
+    val sampleRateHz: Int = AudioStreamProtocol.DEFAULT_STREAM_SAMPLE_RATE,
+    val bufferFillPct: Int = 0,
+    val packetsRx: Long = 0L,
+    val packetsDropped: Long = 0L,
+    val underruns: Long = 0L,
+    val status: ReceiverStatus = ReceiverStatus.IDLE,
+    val statusMessage: String = "Connect both phones to the same Wi-Fi (or Mobile 1 to Mobile 2's hotspot), then tap Start Listening.",
+    val errorMessage: String? = null
+)
+
+/**
+ * Local Wi-Fi Direct (HTTP control + UDP LBAU PCM) Phone Receiver for Mobile 2 testing.
+ * Mirrors the ESP32-S3 receiver protocol on non-privileged port 8889 (HTTP) + 8888 (UDP)
+ * so Mobile 1 can stream directly to Mobile 2 on the same Wi-Fi or Hotspot without Cloudflare.
+ */
+class LocalWifiAudioReceiverClient(
+    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink() }
+) {
+    private val active = AtomicBoolean(false)
+    private val receiving = AtomicBoolean(false)
+    private val playing = AtomicBoolean(false)
+    private val packetsRx = AtomicLong(0L)
+    private val packetsDropped = AtomicLong(0L)
+    private val underruns = AtomicLong(0L)
+    private val actualHttpPort = AtomicInteger(0)
+    private val actualUdpPort = AtomicInteger(0)
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var udpSocket: DatagramSocket? = null
+
+    @Volatile
+    private var httpJob: Job? = null
+
+    @Volatile
+    private var udpJob: Job? = null
+
+    @Volatile
+    private var playbackJob: Job? = null
+
+    @Volatile
+    private var telemetryJob: Job? = null
+
+    @Volatile
+    private var lastSeq: Long = -1L
+
+    @Volatile
+    private var lastPacketMs: Long = 0L
+
+    @Volatile
+    private var currentSampleRateHz: Int = AudioStreamProtocol.DEFAULT_STREAM_SAMPLE_RATE
+
+    @Volatile
+    private var currentChannels: Int = AudioStreamProtocol.DEFAULT_STREAM_CHANNELS
+
+    fun startListening(
+        scope: CoroutineScope,
+        httpPort: Int = DEFAULT_HTTP_PORT,
+        udpPort: Int = DEFAULT_UDP_PORT,
+        prebufferChunks: Int = 3,
+        onStateUpdate: (LocalWifiReceiverState) -> Unit
+    ) {
+        stopListening()
+
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 24)
+        val sink = sinkFactory()
+        val prebuffering = AtomicBoolean(true)
+
+        active.set(true)
+        receiving.set(false)
+        playing.set(false)
+        packetsRx.set(0L)
+        packetsDropped.set(0L)
+        underruns.set(0L)
+        lastSeq = -1L
+        lastPacketMs = 0L
+        currentSampleRateHz = AudioStreamProtocol.DEFAULT_STREAM_SAMPLE_RATE
+        currentChannels = AudioStreamProtocol.DEFAULT_STREAM_CHANNELS
+
+        val ips = detectLocalIpv4Addresses()
+        var latestStatus = ReceiverStatus.WAITING_FOR_STREAM
+        var latestMessage = if (ips.isNotEmpty()) {
+            "Listening on ${ips.first()}:$httpPort (UDP $udpPort). Waiting for Mobile 1..."
+        } else {
+            "Listening on port $httpPort (UDP $udpPort). Connect to Wi-Fi or enable Hotspot."
+        }
+        var latestError: String? = null
+
+        val boundHttp = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(httpPort))
+            }.also { serverSocket = it }
+        } catch (e: Exception) {
+            active.set(false)
+            sink.release()
+            onStateUpdate(
+                LocalWifiReceiverState(
+                    localIpAddresses = ips,
+                    primaryEndpoint = ips.firstOrNull()?.let { "$it:$httpPort" }.orEmpty(),
+                    httpPort = httpPort,
+                    udpPort = udpPort,
+                    isListening = false,
+                    status = ReceiverStatus.ERROR,
+                    statusMessage = "Failed to bind local HTTP port $httpPort: ${e.message}",
+                    errorMessage = e.message ?: "Port $httpPort bind failed"
+                )
+            )
+            return
+        }
+
+        val boundUdp = try {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(udpPort))
+                soTimeout = 1000
+            }.also { udpSocket = it }
+        } catch (e: Exception) {
+            try { boundHttp.close() } catch (_: Exception) {}
+            serverSocket = null
+            active.set(false)
+            sink.release()
+            onStateUpdate(
+                LocalWifiReceiverState(
+                    localIpAddresses = ips,
+                    primaryEndpoint = ips.firstOrNull()?.let { "$it:$httpPort" }.orEmpty(),
+                    httpPort = boundHttp.localPort,
+                    udpPort = udpPort,
+                    isListening = false,
+                    status = ReceiverStatus.ERROR,
+                    statusMessage = "Failed to bind local UDP port $udpPort: ${e.message}",
+                    errorMessage = e.message ?: "Port $udpPort bind failed"
+                )
+            )
+            return
+        }
+
+        actualHttpPort.set(boundHttp.localPort)
+        actualUdpPort.set(boundUdp.localPort)
+
+        fun emitState() {
+            val hPort = actualHttpPort.get()
+            val uPort = actualUdpPort.get()
+            val currentIps = detectLocalIpv4Addresses().ifEmpty { ips }
+            onStateUpdate(
+                LocalWifiReceiverState(
+                    localIpAddresses = currentIps,
+                    primaryEndpoint = currentIps.firstOrNull()?.let { "$it:$hPort" }.orEmpty(),
+                    httpPort = hPort,
+                    udpPort = uPort,
+                    isListening = active.get(),
+                    receivingAudio = receiving.get(),
+                    playingAudio = playing.get(),
+                    sampleRateHz = currentSampleRateHz,
+                    bufferFillPct = jitterQueue.fillPercent(),
+                    packetsRx = packetsRx.get(),
+                    packetsDropped = packetsDropped.get() + jitterQueue.droppedCount(),
+                    underruns = underruns.get(),
+                    status = latestStatus,
+                    statusMessage = latestMessage,
+                    errorMessage = latestError
+                )
+            )
+        }
+
+        emitState()
+
+        // HTTP control plane (/audio/stream/start, /audio/stream/stop, /audio/stream/status)
+        httpJob = scope.launch(Dispatchers.IO) {
+            try {
+                while (isActive && active.get() && !boundHttp.isClosed) {
+                    val client = try {
+                        boundHttp.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    launch(Dispatchers.IO) {
+                        handleHttpRequest(
+                            socket = client,
+                            udpPort = actualUdpPort.get(),
+                            jitterQueue = jitterQueue,
+                            sink = sink,
+                            prebuffering = prebuffering,
+                            onStatusUpdate = { status, msg ->
+                                latestStatus = status
+                                latestMessage = msg
+                                latestError = null
+                                emitState()
+                            }
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+            }
+        }
+
+        // UDP LBAU PCM receiver loop
+        udpJob = scope.launch(Dispatchers.IO) {
+            val buf = ByteArray(4096)
+            try {
+                while (isActive && active.get() && !boundUdp.isClosed) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    try {
+                        boundUdp.receive(pkt)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        continue
+                    } catch (_: Exception) {
+                        break
+                    }
+
+                    val parsed = AudioStreamProtocol.parseAndValidateAudioPacket(pkt.data, pkt.length)
+                    if (parsed == null) {
+                        packetsDropped.incrementAndGet()
+                        continue
+                    }
+
+                    if (parsed.isSyncMarker) {
+                        jitterQueue.clear()
+                        prebuffering.set(true)
+                        lastSeq = -1L
+                    }
+                    if (lastSeq >= 0L && parsed.sequenceNumber < lastSeq && (lastSeq - parsed.sequenceNumber) < 1000L) {
+                        packetsDropped.incrementAndGet()
+                        continue
+                    }
+                    if (lastSeq >= 0L && parsed.sequenceNumber > lastSeq + 1L) {
+                        packetsDropped.addAndGet(parsed.sequenceNumber - lastSeq - 1L)
+                    }
+
+                    lastSeq = parsed.sequenceNumber
+                    currentSampleRateHz = parsed.sampleRateHz
+                    currentChannels = parsed.channels
+                    receiving.set(true)
+                    lastPacketMs = System.currentTimeMillis()
+                    packetsRx.incrementAndGet()
+
+                    if (parsed.payload.isNotEmpty()) {
+                        jitterQueue.offer(
+                            AudioStreamProtocol.PcmChunk(
+                                pcmBytes = parsed.payload,
+                                sampleRateHz = parsed.sampleRateHz,
+                                channels = parsed.channels,
+                                timestampMs = parsed.timestampMs,
+                                isSilent = !parsed.isNonSilent,
+                                isSyncMarker = parsed.isSyncMarker
+                            )
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+            }
+        }
+
+        // Speaker AudioTrack playback loop
+        playbackJob = scope.launch(Dispatchers.IO) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            } catch (_: Throwable) {}
+
+            try {
+                while (isActive && active.get()) {
+                    if (receiving.get() && lastPacketMs > 0L && (System.currentTimeMillis() - lastPacketMs > 4000L)) {
+                        receiving.set(false)
+                        playing.set(false)
+                        prebuffering.set(true)
+                        jitterQueue.clear()
+                        sink.flushSilence()
+                        latestStatus = ReceiverStatus.WAITING_FOR_STREAM
+                        latestMessage = "Stream paused/timed out. Waiting for Mobile 1 UDP packets..."
+                        emitState()
+                        delay(40L)
+                        continue
+                    }
+
+                    if (!receiving.get()) {
+                        playing.set(false)
+                        delay(30L)
+                        continue
+                    }
+
+                    if (prebuffering.get()) {
+                        if (jitterQueue.size() >= prebufferChunks.coerceAtLeast(1)) {
+                            prebuffering.set(false)
+                        } else {
+                            playing.set(false)
+                            delay(15L)
+                            continue
+                        }
+                    }
+
+                    val chunk = jitterQueue.poll(timeoutMs = 80L)
+                    if (chunk != null) {
+                        if (chunk.pcmBytes.isNotEmpty()) {
+                            sink.configure(chunk.sampleRateHz, chunk.channels)
+                            sink.writePcm(chunk.pcmBytes)
+                            playing.set(true)
+                            if (latestStatus != ReceiverStatus.PLAYING) {
+                                latestStatus = ReceiverStatus.PLAYING
+                                latestMessage = "Playing Local Wi-Fi audio from Mobile 1 (${chunk.sampleRateHz / 1000} kHz PCM)"
+                                emitState()
+                            }
+                        }
+                    } else if (receiving.get()) {
+                        if (playing.get()) {
+                            underruns.incrementAndGet()
+                        }
+                        playing.set(false)
+                        prebuffering.set(true)
+                        latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                        emitState()
+                    }
+                }
+            } catch (_: CancellationException) {
+            } finally {
+                playing.set(false)
+                sink.release()
+            }
+        }
+
+        // Periodic UI state refresh while receiving
+        telemetryJob = scope.launch(Dispatchers.IO) {
+            try {
+                while (isActive && active.get()) {
+                    delay(1000L)
+                    if (active.get()) {
+                        emitState()
+                    }
+                }
+            } catch (_: CancellationException) {
+            }
+        }
+    }
+
+    private fun handleHttpRequest(
+        socket: Socket,
+        udpPort: Int,
+        jitterQueue: AudioStreamProtocol.BufferedAudioQueue,
+        sink: ReceiverPcmSink,
+        prebuffering: AtomicBoolean,
+        onStatusUpdate: (ReceiverStatus, String) -> Unit
+    ) {
+        try {
+            socket.soTimeout = 3000
+            val input = BufferedInputStream(socket.getInputStream())
+            val requestLine = readLineAscii(input) ?: return
+            val parts = requestLine.split(' ')
+            if (parts.size < 2) return
+            val method = parts[0].uppercase()
+            val path = parts[1].substringBefore('?')
+
+            var contentLength = 0
+            while (true) {
+                val line = readLineAscii(input) ?: break
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    val key = line.substring(0, colon).trim().lowercase()
+                    val value = line.substring(colon + 1).trim()
+                    if (key == "content-length") {
+                        contentLength = value.toIntOrNull()?.coerceIn(0, 16384) ?: 0
+                    }
+                }
+            }
+
+            val bodyBytes = ByteArray(contentLength)
+            var totalRead = 0
+            while (totalRead < contentLength) {
+                val read = input.read(bodyBytes, totalRead, contentLength - totalRead)
+                if (read <= 0) break
+                totalRead += read
+            }
+            val bodyStr = String(bodyBytes, 0, totalRead, StandardCharsets.UTF_8)
+
+            val (statusCode, statusText, jsonResp) = when {
+                method == "POST" && path == "/audio/stream/start" -> {
+                    val reqJson = try {
+                        if (bodyStr.startsWith("{")) JSONObject(bodyStr) else JSONObject()
+                    } catch (_: Exception) {
+                        JSONObject()
+                    }
+                    val sr = reqJson.optInt("sampleRate", AudioStreamProtocol.DEFAULT_STREAM_SAMPLE_RATE)
+                        .coerceIn(8000, 48000)
+                    val ch = if (reqJson.optInt("channels", 1) == 2) 2 else 1
+                    currentSampleRateHz = sr
+                    currentChannels = ch
+                    receiving.set(false)
+                    playing.set(false)
+                    prebuffering.set(true)
+                    jitterQueue.clear()
+                    packetsRx.set(0L)
+                    packetsDropped.set(0L)
+                    underruns.set(0L)
+                    lastSeq = -1L
+                    lastPacketMs = System.currentTimeMillis()
+                    sink.configure(sr, ch)
+                    onStatusUpdate(
+                        ReceiverStatus.CONNECTED_BUFFERING,
+                        "Mobile 1 connected over Local Wi-Fi! Buffering ${sr / 1000} kHz PCM..."
+                    )
+                    Triple(
+                        200,
+                        "OK",
+                        """{"ok":true,"udpPort":$udpPort,"sampleRate":$sr}"""
+                    )
+                }
+
+                method == "POST" && path == "/audio/stream/stop" -> {
+                    receiving.set(false)
+                    playing.set(false)
+                    prebuffering.set(true)
+                    jitterQueue.clear()
+                    sink.flushSilence()
+                    onStatusUpdate(
+                        ReceiverStatus.WAITING_FOR_STREAM,
+                        "Mobile 1 stopped Local Wi-Fi stream. Listening for next stream..."
+                    )
+                    Triple(200, "OK", """{"stopped":true}""")
+                }
+
+                method == "GET" && path == "/audio/stream/status" -> {
+                    val json = JSONObject().apply {
+                        put("connected", true)
+                        put("receiving", receiving.get())
+                        put("playing", playing.get())
+                        put("bufferFillPct", jitterQueue.fillPercent())
+                        put("underruns", underruns.get())
+                        put("packetsRx", packetsRx.get())
+                        put("packetsDropped", packetsDropped.get() + jitterQueue.droppedCount())
+                        put("sampleRate", currentSampleRateHz)
+                    }.toString()
+                    Triple(200, "OK", json)
+                }
+
+                else -> Triple(404, "Not Found", """{"error":"NOT_FOUND"}""")
+            }
+
+            val payloadBytes = jsonResp.toByteArray(StandardCharsets.UTF_8)
+            val header = buildString {
+                append("HTTP/1.1 ").append(statusCode).append(' ').append(statusText).append("\r\n")
+                append("Content-Type: application/json\r\n")
+                append("Content-Length: ").append(payloadBytes.size).append("\r\n")
+                append("Connection: close\r\n\r\n")
+            }.toByteArray(StandardCharsets.US_ASCII)
+
+            socket.getOutputStream().apply {
+                write(header)
+                write(payloadBytes)
+                flush()
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun readLineAscii(input: BufferedInputStream): String? {
+        val sb = StringBuilder()
+        var sawAny = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (sawAny) sb.toString() else null
+            }
+            sawAny = true
+            if (b == '\n'.code) {
+                val len = sb.length
+                if (len > 0 && sb[len - 1] == '\r') {
+                    sb.setLength(len - 1)
+                }
+                return sb.toString()
+            }
+            if (sb.length < 4096) {
+                sb.append(b.toChar())
+            }
+        }
+    }
+
+    fun stopListening() {
+        active.set(false)
+        receiving.set(false)
+        playing.set(false)
+        try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
+        try { udpSocket?.close() } catch (_: Exception) {}
+        udpSocket = null
+        httpJob?.cancel()
+        httpJob = null
+        udpJob?.cancel()
+        udpJob = null
+        playbackJob?.cancel()
+        playbackJob = null
+        telemetryJob?.cancel()
+        telemetryJob = null
+    }
+
+    companion object {
+        const val DEFAULT_HTTP_PORT = 8889
+        const val DEFAULT_UDP_PORT = AudioStreamProtocol.DEFAULT_UDP_PORT
+
+        fun detectLocalIpv4Addresses(): List<String> {
+            val results = mutableListOf<String>()
+            try {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+                for (iface in ifaces) {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    val addrs = iface.inetAddresses ?: continue
+                    for (addr in addrs) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                                results.add(0, ip)
+                            } else {
+                                results.add(ip)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            return results.distinct()
+        }
+    }
+}
+
+/**
+ * UI-facing coordinator for Local Wi-Fi Direct Phone Receiver Test Mode (Mobile 2).
+ */
+object LocalWifiPhoneReceiverManager {
+
+    private val _state = MutableStateFlow(LocalWifiReceiverState())
+    val state: StateFlow<LocalWifiReceiverState> = _state.asStateFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activeClient: LocalWifiAudioReceiverClient? = null
+
+    fun refreshLocalIp() {
+        val ips = LocalWifiAudioReceiverClient.detectLocalIpv4Addresses()
+        val port = _state.value.httpPort
+        _state.update {
+            it.copy(
+                localIpAddresses = ips,
+                primaryEndpoint = ips.firstOrNull()?.let { ip -> "$ip:$port" }.orEmpty()
+            )
+        }
+    }
+
+    fun startListening() {
+        activeClient?.stopListening()
+        val client = LocalWifiAudioReceiverClient().also { activeClient = it }
+        client.startListening(scope = scope) { nextState ->
+            _state.value = nextState
+        }
+    }
+
+    fun stopListening() {
+        activeClient?.stopListening()
+        activeClient = null
+        val ips = LocalWifiAudioReceiverClient.detectLocalIpv4Addresses()
+        val port = _state.value.httpPort
+        _state.update {
+            it.copy(
+                localIpAddresses = ips,
+                primaryEndpoint = ips.firstOrNull()?.let { ip -> "$ip:$port" }.orEmpty(),
+                isListening = false,
+                receivingAudio = false,
+                playingAudio = false,
+                bufferFillPct = 0,
+                status = ReceiverStatus.STOPPED,
+                statusMessage = "Local Wi-Fi receiver stopped and phone speaker silenced."
+            )
+        }
+    }
+}
