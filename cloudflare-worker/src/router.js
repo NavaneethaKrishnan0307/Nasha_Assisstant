@@ -323,6 +323,18 @@ const BUS_INTENT_PATTERN =
 const SHOPPING_COMPARE_PATTERN =
   /\b(?:amazon(?:\.in)?|flipkart|myntra|meesho)\b|\b(?:which\s+(?:platform|site|app|store)\s+(?:has\s+)?(?:the\s+)?(?:lowest|cheapest|best)\s+price|lowest\s+price\s+(?:for|of|on|between)|compare\s+(?:online\s+)?prices?(?:\s+(?:of|for|on|between))?|price\s+comparison\s+(?:for|of))\b|\bcompare\s+(?!two\b|three\b|these\b|those\b)(?:[\w.+\-]+\s+){1,6}prices?\b/i;
 
+// "What is the price of Pintola protein oats" / "how much is X" — a live
+// price lookup for ONE product, independent of platform. This is distinct
+// from a grocery comparison ("compare milk prices on Zepto and Blinkit"),
+// which keeps routing to compareGroceryPrices.
+const PRODUCT_PRICE_PATTERN =
+  /\b(?:what(?:'s|\s+is)?\s+the\s+)?(?:price|cost|mrp|rate)\s+(?:of|for|on)\s+\S|\bhow\s+much\s+(?:is|does|do|for)\s+\S|\bwhat\s+does\s+\S[^.?!]{0,40}\bcost\b/i;
+
+// Explicit "I chose the item, now order it" phrasing. The product itself
+// comes from the last search selection, so no product name is required.
+const PLACE_ORDER_PATTERN =
+  /\b(?:place|confirm)\s+(?:the\s+|my\s+)?order\b|\b(?:add\s+(?:it|this|that)\s+to\s+(?:the\s+|my\s+)?cart)\b|\bbuy\s+(?:it|this|that)\b|\bproceed\s+to\s+(?:payment|checkout)\b/i;
+
 const PRICE_HISTORY_INTENT_PATTERN =
   /\b(?:price\s+history|price\s+trend|historical\s+prices?|track\s+(?:the\s+)?price(?:\s+(?:of|for))?|price\s+drop\s+(?:history|alert))\b/i;
 
@@ -860,6 +872,31 @@ function matchDirectAdvancedToolNames(
     if (hasMyntra) matched.add("searchMyntraProducts");
     if (hasMeesho) matched.add("searchMeeshoProducts");
     if (matched.size === 0) matched.add("compareProductPrices");
+    return [...matched];
+  }
+
+  // 1b. Single-product live price lookup. "What is the price of Pintola
+  // protein oats" is a product question, not a generic web search. No
+  // platform named -> all five product platforms (Blinkit/Instamart/Zepto/
+  // Amazon/Flipkart); a named platform is passed through so only that site
+  // is searched. Placed before the grocery comparison so a named platform
+  // still uses the unified exact-match search.
+  if (
+    PRODUCT_PRICE_PATTERN.test(text) &&
+    !/\b(?:compare|comparison|cheapest|lowest\s+price)\b/i.test(text) &&
+    !MOVIE_INTENT_PATTERN.test(text) &&
+    !TRAIN_INTENT_PATTERN.test(text) &&
+    !BUS_INTENT_PATTERN.test(text) &&
+    !ZOMATO_DELIVERY_PATTERN.test(text) &&
+    !/\b(?:recipes?|calories?|doctor|petrol|diesel|gold\s+rate|flight|hotel|cab)\b/i.test(text)
+  ) {
+    matched.add("searchProductPrices");
+    return [...matched];
+  }
+
+  // 1c. Order the product the user just selected (cart add + confirmation)
+  if (PLACE_ORDER_PATTERN.test(text) && !/\b(?:ticket|bus|train|movie|cinema)\b/i.test(text)) {
+    matched.add("prepareProductPurchase");
     return [...matched];
   }
 
@@ -2377,6 +2414,54 @@ export function buildFallbackToolArgs(toolName, message) {
     return {
       query: cleaned || String(message || "").trim().slice(0, 120),
       track: /\btrack\b/i.test(lower)
+    };
+  }
+  if (toolName === "searchProductPrices") {
+    const explicitPlatforms = [];
+    if (/\bblinkit\b/i.test(lower)) explicitPlatforms.push("blinkit");
+    if (/\b(?:instamart|swiggy\s+instamart)\b/i.test(lower)) explicitPlatforms.push("instamart");
+    if (/\bzepto\b/i.test(lower)) explicitPlatforms.push("zepto");
+    if (/\bamazon(?:\.in)?\b/i.test(lower)) explicitPlatforms.push("amazon");
+    if (/\bflipkart\b/i.test(lower)) explicitPlatforms.push("flipkart");
+    const cleaned = String(message || "")
+      .replace(/^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:tell\s+me\s+)?/i, "")
+      .replace(
+        /^(?:what(?:'s|\s+is)?\s+the\s+|what(?:'s|\s+is)?\s+)?(?:price|cost|mrp|rate)\s+(?:of|for|on)\s+/i,
+        ""
+      )
+      .replace(/^how\s+much\s+(?:is|does|do|for)\s+/i, "")
+      .replace(
+        /\b(?:on|in|at|across|from)\s+(?:blinkit|instamart|swiggy(?:\s+instamart)?|zepto|amazon(?:\.in)?|flipkart)\b/gi,
+        ""
+      )
+      .replace(/\bprices?\b\s*$/i, "")
+      .replace(/[?!.]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const pincodeMatch = String(message || "").match(/\b(\d{6})\b/);
+    return {
+      query: cleaned || String(message || "").trim().slice(0, 120),
+      ...(explicitPlatforms.length === 1 ? { platform: explicitPlatforms[0] } : {}),
+      ...(explicitPlatforms.length > 1 ? { platforms: explicitPlatforms } : {}),
+      ...(pincodeMatch ? { pincode: pincodeMatch[1] } : {})
+    };
+  }
+  if (toolName === "prepareProductPurchase") {
+    const platform = /\bblinkit\b/i.test(lower)
+      ? "blinkit"
+      : /\binstamart\b/i.test(lower)
+        ? "instamart"
+        : /\bzepto\b/i.test(lower)
+          ? "zepto"
+          : /\bamazon(?:\.in)?\b/i.test(lower)
+            ? "amazon"
+            : /\bflipkart\b/i.test(lower)
+              ? "flipkart"
+              : "";
+    const urlMatch = String(message || "").match(/https?:\/\/\S+/);
+    return {
+      ...(platform ? { platform } : {}),
+      ...(urlMatch ? { url: urlMatch[0] } : {})
     };
   }
   if (toolName === "prepareQuickCommercePurchase") {

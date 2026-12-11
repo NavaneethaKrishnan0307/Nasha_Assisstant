@@ -48,7 +48,7 @@ test("Apify tier-2 returns live Zepto price when no partner feed is configured (
   assert.equal(apifyClient.calls.length, 1);
   // Freshness contract: actor dataset cache disabled, bounded result count.
   assert.equal(apifyClient.calls[0].cacheTtlMs, 0);
-  assert.ok(apifyClient.calls[0].maxItems <= 6);
+  assert.ok(apifyClient.calls[0].maxItems <= 100);
   assert.equal(apifyClient.calls[0].input.pincode, "600020");
 });
 

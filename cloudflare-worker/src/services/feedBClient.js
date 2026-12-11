@@ -40,41 +40,102 @@ export async function fetchFeedBCartAdd({
   pincode = "",
   location = "",
   url = "",
+  expectPrice = null,
   timeoutMs = 8000
 } = {}) {
   const cfg = getFeedBConfig(env);
   if (!cfg.configured || !platform || !(query || url)) return null;
   try {
-    const endpointUrl = new URL(cfg.baseUrl);
-    // FEED_B_URL conventionally ends with /search; cart endpoint sits beside it.
-    endpointUrl.pathname = endpointUrl.pathname.endsWith("/search")
-      ? `${endpointUrl.pathname.slice(0, -"/search".length)}/cart/add`
-      : `${endpointUrl.pathname.replace(/\/$/, "")}/cart/add`;
-    endpointUrl.search = "";
     const data = await fetchJsonWithTimeout(
-      endpointUrl.toString(),
+      feedBEndpoint(cfg, "cart/add").toString(),
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${cfg.apiKey}`,
-          "x-api-key": cfg.apiKey,
-          "Content-Type": "application/json",
-          Accept: "application/json"
-        },
-        body: JSON.stringify({ platform, query, pincode, location, url })
+        headers: feedBHeaders(cfg),
+        body: JSON.stringify({ platform, query, pincode, location, url, expectPrice })
       },
       Math.max(timeoutMs, 240000),
       fetchImpl
     );
-    if (!data?.ok) return null;
+    if (!data) return null;
+    if (data.ok === false) {
+      // The cart add was attempted and refused (wrong variant, price change,
+      // login wall). Surface the reason instead of pretending it worked.
+      return {
+        ok: false,
+        error: coerceOptionalString(data.error) || "CART_ADD_FAILED",
+        message: coerceOptionalString(data.message) || null,
+        expectedPrice: coerceOptionalNumber(data.expectedPrice),
+        actualPrice: coerceOptionalNumber(data.actualPrice),
+        actualName: coerceOptionalString(data.actualName) || null,
+        productUrl: coerceOptionalString(data.productUrl) || null
+      };
+    }
     return {
+      ok: true,
       added: {
         name: coerceOptionalString(data?.added?.name) || query,
-        price: coerceOptionalNumber(data?.added?.price)
+        price: coerceOptionalNumber(data?.added?.price),
+        imageUrl: coerceOptionalString(data?.added?.imageUrl) || null,
+        productUrl: coerceOptionalString(data?.added?.productUrl) || null
       },
+      items: Array.isArray(data?.items) ? data.items : [],
+      alreadyInCart: data?.alreadyInCart === true,
       totalText: coerceOptionalString(data?.totalText) || null,
       cartUrl: coerceOptionalString(data?.cartUrl) || null,
       collectedAt: coerceOptionalString(data?.collectedAt) || null
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Unified live product search across the Feed-B platforms.
+ *
+ * A named platform searches only that site; otherwise Feed-B fans out to
+ * Blinkit, Instamart, Zepto, Amazon and Flipkart in parallel. Each platform
+ * reports its own status so one login wall cannot hide the other results.
+ * Returns the raw Feed-B item shape (imageUrl/discount/discountPercent/url
+ * included) or null when Feed-B is not configured/unreachable.
+ */
+export async function fetchFeedBSearchAll({
+  env = {},
+  fetchImpl = fetch,
+  query,
+  platforms = [],
+  pincode = "",
+  location = "",
+  maxPerPlatform = 0,
+  timeoutMs = 8000
+} = {}) {
+  const cfg = getFeedBConfig(env);
+  if (!cfg.configured || !query) return null;
+  try {
+    const data = await fetchJsonWithTimeout(
+      feedBEndpoint(cfg, "search-all").toString(),
+      {
+        method: "POST",
+        headers: feedBHeaders(cfg),
+        body: JSON.stringify({
+          query,
+          platforms,
+          pincode,
+          location,
+          maxPerPlatform
+        })
+      },
+      // A full five-platform browser fan-out is slower than a single search.
+      Math.max(timeoutMs, 180000),
+      fetchImpl
+    );
+    if (!data?.ok) return null;
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      platforms: Array.isArray(data.platforms) ? data.platforms : [],
+      total: coerceOptionalNumber(data.total) || 0,
+      hasMore: data.hasMore === true,
+      collectedAt: coerceOptionalString(data.collectedAt) || null,
+      source: coerceOptionalString(data.source) || "Feed-B (live local browser)"
     };
   } catch {
     return null;
@@ -428,11 +489,15 @@ export async function fetchFeedBItems({
           name,
           price,
           mrp: coerceOptionalNumber(item.mrp),
+          discount: coerceOptionalString(item.discount) || null,
+          discountPercent: coerceOptionalNumber(item.discountPercent),
           quantity: coerceOptionalString(item.quantity) || null,
           brand: coerceOptionalString(item.brand) || null,
           variant: coerceOptionalString(item.variant) || null,
           url: coerceOptionalString(item.url) || null,
+          urlConfidence: coerceOptionalString(item.urlConfidence) || null,
           imageUrl: coerceOptionalString(item.imageUrl) || null,
+          matchConfidence: coerceOptionalString(item.matchConfidence) || null,
           inStock: item.inStock !== false
         };
       })

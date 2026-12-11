@@ -267,7 +267,7 @@ test("movie, train, bus, and zomato tools enforce confirmation gate and partner 
   });
 
   const byName = new Map(tools.map((t) => [t.name, t]));
-  assert.equal(tools.length, 53);
+  assert.equal(tools.length, 56);
 
   // Movie seat availability + validation + confirmation gate
   const seatRes = await byName.get("getMovieSeatAvailability").function({ showId: "show-1", ticketCount: 2 });
@@ -1063,8 +1063,9 @@ test("router routes general price-comparison phrases and preserves richPayload i
     "compareProducts",
     "webSearch"
   ]);
+  // A concrete product price is a live product lookup now, not a web guess.
   assert.deepEqual(detectClearTier2ToolNames("Find the latest price of Samsung Galaxy S25 in India."), [
-    "webSearch"
+    "searchProductPrices"
   ]);
 
   // Quota fallback step 2 preserves richPayload + exact aligned price

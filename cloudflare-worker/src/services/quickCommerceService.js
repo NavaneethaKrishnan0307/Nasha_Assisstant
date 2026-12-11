@@ -191,7 +191,7 @@ export async function searchQuickCommerce(
             : [];
 
         if (rawItems.length > 0) {
-          const items = rawItems.slice(0, 6).map((item) => {
+          const items = rawItems.slice(0, 100).map((item) => {
             const price = coerceOptionalNumber(item.price ?? item.sellingPrice ?? item.selling_price);
             const mrp = coerceOptionalNumber(item.mrp);
             const deliveryFee = coerceOptionalNumber(item.deliveryFee ?? item.delivery_charge);
@@ -302,13 +302,13 @@ export async function searchQuickCommerce(
           keyword: cleanQuery,
           pincode: loc.pincode || undefined,
           location: loc.label,
-          maxResults: 5,
-          results_wanted: 5,
-          resultsWanted: 5,
-          maxItems: 5
+          maxResults: 100,
+          results_wanted: 100,
+          resultsWanted: 100,
+          maxItems: 100
         },
         query: cleanQuery,
-        maxItems: 6,
+        maxItems: 100,
         cacheTtlMs: 0
       });
       const rawItems = runRes?.ok && Array.isArray(runRes.items) ? runRes.items : [];
@@ -371,7 +371,7 @@ export async function searchQuickCommerce(
           };
         })
         .filter(Boolean)
-        .slice(0, 6);
+        .slice(0, 100);
 
       if (items.length > 0) {
         const lead = items[0];

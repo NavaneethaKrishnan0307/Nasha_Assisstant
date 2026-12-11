@@ -10,6 +10,7 @@ import { createEightActorsService } from "../services/eightActorsService.js";
 import { createFoodDeliveryService } from "../services/foodDeliveryService.js";
 import { createMovieService } from "../services/movieService.js";
 import { createPriceHistoryStore } from "../services/priceHistoryStore.js";
+import { createProductSearchService } from "../services/productSearchService.js";
 import { createSelectionStateStore } from "../services/selectionStateStore.js";
 import { getAllProviderDefinitions, getProviderDefinition } from "../services/providerRegistry.js";
 import { createQuickCommerceService } from "../services/quickCommerceService.js";
@@ -160,6 +161,13 @@ export function createCommerceTravelTools({
     cache,
     waitUntil
   });
+  const productSearchService = createProductSearchService({
+    env,
+    fetchImpl,
+    timeoutMs: Math.max(timeoutMs, 20_000),
+    nowProvider,
+    profileId
+  });
   const foodDeliveryService = createFoodDeliveryService({
     fetchImpl,
     env,
@@ -188,6 +196,8 @@ export function createCommerceTravelTools({
     "searchZeptoProducts",
     "searchBlinkitProducts",
     "searchInstamartProducts",
+    "searchProductPrices",
+    "prepareProductPurchase",
     "getPriceHistory"
   ]);
   const wrap = (fn, toolName = "") => async (rawArgs) => {
@@ -854,6 +864,69 @@ export function createCommerceTravelTools({
         required: ["query"]
       },
       function: wrap(quickCommerceService.compareGroceryPrices, "compareGroceryPrices")
+    },
+    {
+      name: "searchProductPrices",
+      description:
+        "Use for any 'what is the price of <product>' / 'cost of <product>' question. Returns EVERY live exact product match with product image, price, MRP, discount and a direct product link. If the user names a platform (blinkit, instamart, zepto, amazon, flipkart) only that site is searched; otherwise all five are searched in parallel. Only products matching the requested brand/product are returned — never substitutes a similar item.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Exact product name, e.g. Pintola protein oats" },
+          platform: {
+            type: "string",
+            description: "Optional single platform: blinkit, instamart, zepto, amazon, flipkart"
+          },
+          platforms: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional platform filter list"
+          },
+          location: { type: "string", description: "Delivery locality or city" },
+          pincode: { type: "string", description: "6-digit Indian pincode" },
+          sortBy: {
+            type: "string",
+            description: "Optional price_asc (default), price_desc, discount_desc"
+          },
+          maxPrice: { type: "number", description: "Optional max price in INR" },
+          inStockOnly: { type: "boolean", description: "Only show in-stock matches" }
+        },
+        required: ["query"]
+      },
+      function: wrap(productSearchService.searchProductPrices, "searchProductPrices")
+    },
+    {
+      name: "prepareProductPurchase",
+      description:
+        "Use when the user has chosen a product and says 'place the order', 'add it to cart' or 'buy it'. Adds that exact product (productUrl + price from the live search) to the real provider cart and returns a short cart summary (image, price, discount, total) plus a purchaseConfirmation prompt. It does NOT pay and does NOT return a payment page yet — the user must explicitly confirm first.",
+      parameters: {
+        type: "object",
+        properties: {
+          platform: { type: "string", description: "blinkit, instamart, zepto, amazon, flipkart" },
+          url: { type: "string", description: "Exact product page URL from the search results" },
+          query: { type: "string", description: "Product name when no URL is available" },
+          productName: { type: "string", description: "Selected productName from the search results" },
+          price: { type: "number", description: "Price the user saw and approved" },
+          selectionIndex: { type: "number", description: "0-based index from the last search results" },
+          location: { type: "string" },
+          pincode: { type: "string" }
+        }
+      },
+      function: wrap(productSearchService.prepareProductPurchase, "prepareProductPurchase")
+    },
+    {
+      name: "confirmProductPurchase",
+      description:
+        "Second and final step after prepareProductPurchase. Call ONLY when the user explicitly says Yes/confirm to the cart summary. Returns the official provider cart/checkout URL where the USER completes payment. Never claims payment succeeded; the bot never pays.",
+      parameters: {
+        type: "object",
+        properties: {
+          purchaseId: { type: "string", description: "purchaseId from the prepared cart summary" },
+          confirmed: { type: "boolean", description: "Must be true only after explicit user confirmation" }
+        },
+        required: ["confirmed"]
+      },
+      function: wrap(productSearchService.confirmProductPurchase, "confirmProductPurchase")
     },
     {
       name: "prepareQuickCommercePurchase",

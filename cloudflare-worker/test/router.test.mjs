@@ -193,12 +193,12 @@ test("createHybridTrimFunction skips autoTrimTools for clear Tier 2 intents and 
     }
   });
 
-  // Ambiguous query invokes autoTrimTools with all 67 ADVANCED_TOOLS (14 base + 53 commerce/travel/accounts/chennai-suburban/8-actors)
+  // Ambiguous query invokes autoTrimTools with all 70 ADVANCED_TOOLS (14 base + 56 commerce/travel/accounts/chennai-suburban/8-actors)
   const ambiguousSelected = await trimFunction([...basicTools, ...advancedTools], {}, "model", [
     { role: "user", content: "Tell me something interesting about space exploration" }
   ]);
   assert.equal(autoTrimCalls, 1);
-  assert.equal(receivedTools.length, 67);
+  assert.equal(receivedTools.length, 70);
   assert.deepEqual(
     ambiguousSelected.map((t) => t.name),
     ["getWikiSummary"]
@@ -543,7 +543,7 @@ test("VOICE_SYSTEM_PROMPT, sanitizeConversationHistory, tool schemas, and isQuot
 
   // Tool schemas remain intact after description tightening
   assert.equal(basicTools.length, 5);
-  assert.equal(advancedTools.length, 67);
+  assert.equal(advancedTools.length, 70);
   const managePref = advancedTools.find((t) => t.name === "managePreferences");
   assert.equal(managePref.parameters.properties.action.type, "string");
   assert.equal(managePref.parameters.properties.confirmed.type, "boolean");
@@ -597,8 +597,7 @@ test("Live information detection routes live affairs/tech/sports/finance questio
     "What are the latest developments in artificial intelligence?",
     "Who won the latest IPL?",
     "What are the latest cricket match results?",
-    "What is the latest FIFA World Cup news?",
-    "Find the latest price of Samsung Galaxy S25 in India."
+    "What is the latest FIFA World Cup news?"
   ];
 
   for (const query of liveSearchQueries) {
@@ -608,6 +607,18 @@ test("Live information detection routes live affairs/tech/sports/finance questio
       `Expected live query to route directly to webSearch: "${query}"`
     );
   }
+
+  // Product prices are live product lookups (Feed-B), not web guesses.
+  assert.deepEqual(detectClearTier2ToolNames("Find the latest price of Samsung Galaxy S25 in India."), [
+    "searchProductPrices"
+  ]);
+  assert.deepEqual(detectClearTier2ToolNames("What is the price of Pintola protein oats?"), [
+    "searchProductPrices"
+  ]);
+  // A named platform still searches only that platform.
+  assert.deepEqual(detectClearTier2ToolNames("What is the price of Pintola protein oats on Blinkit?"), [
+    "searchProductPrices"
+  ]);
 
   assert.deepEqual(
     detectClearTier2ToolNames("What is the current USD to INR exchange rate?"),

@@ -31,6 +31,7 @@ import { createChennaiSuburbanService } from "./services/chennaiSuburbanService.
 import { createEightActorsService } from "./services/eightActorsService.js";
 import { createMovieService } from "./services/movieService.js";
 import { createPriceHistoryStore, runScheduledPriceTracking } from "./services/priceHistoryStore.js";
+import { createProductSearchService } from "./services/productSearchService.js";
 import { createQuickCommerceService } from "./services/quickCommerceService.js";
 import {
   ALL_STORAGE_AREAS,
@@ -358,6 +359,77 @@ export function createWorkerHandler({
           { ok: false, error: "Not found or method not allowed" },
           { status: 404, headers: CORS_HEADERS }
         );
+      }
+
+      // Live product search + the two-step cart/checkout flow used by the
+      // Android rich cards. Authenticated because cart changes are real side
+      // effects and selection memory is per profile.
+      if (pathname.startsWith("/purchase/")) {
+        const activeAccountStore =
+          accountStore ||
+          createAccountConnectionStore({
+            kv: env?.USER_PREFERENCES_KV || null,
+            env,
+            nowProvider
+          });
+
+        if (request.method !== "POST") {
+          return Response.json(
+            { ok: false, error: "Method not allowed" },
+            { status: 405, headers: CORS_HEADERS }
+          );
+        }
+
+        let body = null;
+        try {
+          body = await request.json();
+        } catch {
+          return Response.json(
+            { ok: false, error: "Invalid JSON request body" },
+            { status: 400, headers: CORS_HEADERS }
+          );
+        }
+
+        const profileId =
+          body?.profileId ||
+          url.searchParams.get("profileId") ||
+          request.headers.get("X-LoveBot-Profile-Id") ||
+          "";
+        const secret =
+          request.headers.get("X-LoveBot-Device-Secret") || body?.deviceSecret || "";
+        const auth = await activeAccountStore.authenticateUser(profileId, secret);
+        if (!auth.ok) {
+          return Response.json(
+            { ok: false, error: auth.error, message: auth.message },
+            { status: auth.status || 401, headers: CORS_HEADERS }
+          );
+        }
+
+        const productService = createProductSearchService({
+          env,
+          fetchImpl,
+          timeoutMs: Math.max(timeoutMs, 20_000),
+          nowProvider,
+          profileId: auth.profileId
+        });
+
+        let result;
+        if (pathname === "/purchase/search") {
+          result = await productService.searchProductPrices(body || {});
+        } else if (pathname === "/purchase/prepare") {
+          result = await productService.prepareProductPurchase(body || {});
+        } else if (pathname === "/purchase/confirm") {
+          result = await productService.confirmProductPurchase(body || {});
+        } else {
+          return Response.json(
+            { ok: false, error: "Not found" },
+            { status: 404, headers: CORS_HEADERS }
+          );
+        }
+        return Response.json(result, {
+          status: result?.ok ? 200 : result?.status || 400,
+          headers: CORS_HEADERS
+        });
       }
 
       if (pathname.startsWith("/accounts")) {
