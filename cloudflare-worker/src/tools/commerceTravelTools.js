@@ -765,7 +765,11 @@ export function createCommerceTravelTools({
         },
         required: ["platform", "query"]
       },
-      function: wrap(quickCommerceService.prepareQuickCommercePurchase)
+      // Explicit buy/order intent defaults to adding to the cart (payment
+      // still happens in the platform app; explicit addToCart:false opts out).
+      function: wrap(async (args) =>
+        quickCommerceService.prepareQuickCommercePurchase({ addToCart: true, ...args })
+      )
     },
 
     // -------- Module 6: Zomato Restaurant & Menu Search (4 tools) --------
