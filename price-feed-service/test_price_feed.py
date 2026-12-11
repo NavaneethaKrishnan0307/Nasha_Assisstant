@@ -766,6 +766,9 @@ class OrdersHelperTests(unittest.TestCase):
         self.assertEqual(parsed["ref"], "402-1234567-8901234")
         self.assertEqual(parsed["status"], "Upcoming")
         self.assertIn("ATS Travels", parsed["title"])
+        # Prose ("order placed on…") must not become a ref (TC-22 junk).
+        prose = server.parse_booking_card_text("Your order placed on 10 December 2026\nTrack package")
+        self.assertIsNone(prose["ref"])
 
     def test_cancel_endpoint_requires_confirm(self):
         client = TestClient(server.app)

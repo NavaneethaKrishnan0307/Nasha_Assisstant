@@ -1394,7 +1394,9 @@ def parse_booking_card_text(text: str) -> Dict[str, Any]:
     lines = [l for l in lines if l]
     ref = None
     m = _BOOKING_REF_RE.search(" ".join(lines))
-    if m:
+    if m and re.search(r"\d", m.group(1)):
+        # Real order/booking refs contain digits (402-…, TB…); words like
+        # "PLACED" matched from prose ("order placed on…") are not refs.
         ref = m.group(1).strip()
     status = None
     for line in lines:
@@ -2131,26 +2133,97 @@ class ShowtimesRequest(BaseModel):
     date: str = ""
 
 
+async def _district_theatres_for(movie_title: str, city: str, cap: int) -> List[Dict[str, Any]]:
+    found = await fetch_platform_items("district", f"{movie_title} {city}".strip(), "", "")
+    return [
+        it for it in (found or [])
+        if str(it.get("variant") or "").startswith("Theatre") and it.get("url")
+    ][:cap]
+
+
 async def _district_showtimes_impl(city: str, movie_name: str, date_iso: str) -> Dict[str, Any]:
     """Live District showtimes: search theatres for the city, open each
     theatre page, parse per-movie showtime blocks from the real page.
+    With no movie name, discover now-playing titles from the city movies
+    page first. Date chips are clicked best-effort; `dateApplied=false`
+    tells the caller the times are today's (never silently mislabelled).
     BookMyShow is Cloudflare-blocked from this PC (honest empty there);
     District is the supported working source."""
     from playwright.async_api import async_playwright
 
-    query = f"{movie_name} {city}".strip()
-    found = await fetch_platform_items("district", query, "", "")
-    theatres = [
-        it for it in (found or [])
-        if str(it.get("variant") or "").startswith("Theatre") and it.get("url")
-    ][:6]
-    if not theatres:
-        return {"ok": True, "theatres": [], "collectedAt": datetime.now(timezone.utc).isoformat()}
-
-    wanted_tokens = [t for t in re.findall(r"[a-z]{3,}", (movie_name or "").lower())]
     profile_dir = PROFILE_ROOT / "district"
     profile_dir.mkdir(parents=True, exist_ok=True)
+
+    # Resolve (movie -> theatres) targets.
+    targets: List[Dict[str, Any]] = []
+    if movie_name:
+        theatres = await _district_theatres_for(movie_name, city, 6)
+        if theatres:
+            targets.append({"movie": movie_name, "theatres": theatres})
+    else:
+        # Discovery phase: top titles from the city movies listing page.
+        discovered: List[str] = []
+        async with _lock_for("district"):
+            async with async_playwright() as pw:
+                context = await pw.chromium.launch_persistent_context(
+                    user_data_dir=str(profile_dir),
+                    headless=HEADLESS,
+                    viewport={"width": 1280, "height": 800},
+                    locale="en-IN",
+                )
+                try:
+                    page = context.pages[0] if context.pages else await context.new_page()
+                    slug = re.sub(r"[^a-z0-9]+", "-", city.strip().lower()).strip("-")
+                    await page.goto(
+                        f"https://www.district.in/movies?city={slug}",
+                        wait_until="domcontentloaded",
+                        timeout=30_000,
+                    )
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=8_000)
+                    except Exception:
+                        pass
+                    await page.wait_for_timeout(2_500)
+                    discovered = await page.evaluate(
+                        """() => {
+                            const seen = new Set();
+                            const out = [];
+                            for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+                                const href = a.getAttribute('href') || '';
+                                if (!href.includes('-movie-tickets-')) continue;
+                                const title = (a.innerText || '').trim().split('\\n')[0].trim();
+                                if (title.length < 3 || seen.has(href)) continue;
+                                seen.add(href);
+                                out.push(title);
+                                if (out.length >= 2) break;
+                            }
+                            return out;
+                        }"""
+                    ) or []
+                finally:
+                    await context.close()
+        for title in discovered:
+            theatres = await _district_theatres_for(title, city, 3)
+            if theatres:
+                targets.append({"movie": title, "theatres": theatres})
+
+    if not targets:
+        return {"ok": True, "theatres": [], "collectedAt": datetime.now(timezone.utc).isoformat()}
+
+    # Date chip parameters (best-effort click on the theatre page strip).
+    mon_abbrev = ""
+    day_num = ""
+    try:
+        from datetime import datetime as _dt
+
+        parsed_date = _dt.strptime(date_iso, "%Y-%m-%d")
+        mon_abbrev = parsed_date.strftime("%b").upper()
+        day_num = str(parsed_date.day)
+    except (ValueError, TypeError):
+        pass
+
     results: List[Dict[str, Any]] = []
+    date_applied = not date_iso
     async with _lock_for("district"):
         async with async_playwright() as pw:
             context = await pw.chromium.launch_persistent_context(
@@ -2161,39 +2234,66 @@ async def _district_showtimes_impl(city: str, movie_name: str, date_iso: str) ->
             )
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
-                for theatre in theatres:
-                    try:
-                        await page.goto(theatre["url"], wait_until="domcontentloaded", timeout=30_000)
+                for target in targets:
+                    wanted_tokens = [
+                        t for t in re.findall(r"[a-z]{3,}", (target["movie"] or "").lower())
+                    ]
+                    for theatre in target["theatres"]:
                         try:
-                            await page.wait_for_load_state("networkidle", timeout=8_000)
-                        except Exception:
-                            pass
-                        await page.wait_for_timeout(2_500)
-                        lines = await page.evaluate(
-                            "() => (document.body.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean)"
-                        )
-                        shows = parse_district_showtime_lines(lines or [])
-                        if wanted_tokens:
-                            shows = [
-                                s for s in shows
-                                if _matches_tokens(s["movie"], wanted_tokens)
-                            ]
-                        if shows:
-                            results.append(
-                                {
-                                    "theatre": theatre.get("name") or "",
-                                    "theatreUrl": theatre.get("url") or "",
-                                    "shows": shows,
-                                }
+                            await page.goto(theatre["url"], wait_until="domcontentloaded", timeout=30_000)
+                            try:
+                                await page.wait_for_load_state("networkidle", timeout=8_000)
+                            except Exception:
+                                pass
+                            await page.wait_for_timeout(2_500)
+                            if mon_abbrev and day_num:
+                                try:
+                                    clicked = await page.evaluate(
+                                        """({mon, day}) => {
+                                            const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
+                                            const els = Array.from(document.querySelectorAll('button, a, div')).filter(e => {
+                                                const t = norm(e.innerText || '');
+                                                return t.length <= 24 && (t.startsWith(mon + ' ' + day) || t === mon + ' ' + day || t.startsWith(day + ' ' + mon));
+                                            });
+                                            const el = els[0];
+                                            if (!el) return false;
+                                            el.scrollIntoView({block: 'center'});
+                                            el.click();
+                                            return true;
+                                        }""",
+                                        {"mon": mon_abbrev, "day": day_num},
+                                    )
+                                    if clicked:
+                                        date_applied = True
+                                        await page.wait_for_timeout(2_500)
+                                except Exception:
+                                    pass
+                            lines = await page.evaluate(
+                                "() => (document.body.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean)"
                             )
-                    except Exception:
-                        continue
+                            shows = parse_district_showtime_lines(lines or [])
+                            if wanted_tokens:
+                                shows = [
+                                    s for s in shows
+                                    if _matches_tokens(s["movie"], wanted_tokens)
+                                ]
+                            if shows:
+                                results.append(
+                                    {
+                                        "theatre": theatre.get("name") or "",
+                                        "theatreUrl": theatre.get("url") or "",
+                                        "shows": shows,
+                                    }
+                                )
+                        except Exception:
+                            continue
             finally:
                 await context.close()
     return {
         "ok": True,
         "city": city,
         "movieName": movie_name or None,
+        "dateApplied": date_applied,
         "theatres": results,
         "collectedAt": datetime.now(timezone.utc).isoformat(),
     }
@@ -2396,6 +2496,8 @@ async def _orders_impl(platform: str) -> Dict[str, Any]:
                     # Logged-out account pages render marketing/footer blocks;
                     # a real booking has a reference or a substantive title.
                     if _is_junk_name(title):
+                        continue
+                    if any(p in title.lower() for p in ("browsing history", "track package", "view or edit")):
                         continue
                     if not ref and (len(title) < 10 or title.lower() in ("redbus", "about", "consumer policy")):
                         continue

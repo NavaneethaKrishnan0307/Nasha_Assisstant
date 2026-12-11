@@ -231,7 +231,11 @@ export async function fetchFeedBShowtimes({
       fetchImpl
     );
     if (!data?.ok || !Array.isArray(data?.theatres)) return null;
-    return { theatres: data.theatres, collectedAt: coerceOptionalString(data.collectedAt) || null };
+    return {
+      theatres: data.theatres,
+      dateApplied: data.dateApplied !== false,
+      collectedAt: coerceOptionalString(data.collectedAt) || null
+    };
   } catch {
     return null;
   }

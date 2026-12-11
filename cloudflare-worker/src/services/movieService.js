@@ -1141,6 +1141,18 @@ export function createMovieService({
           }
           if (theatresOut.length > 0) {
             for (const t of theatresOut) t.showtimes.sort();
+            // Honest date labelling: if District's date chip didn't switch,
+            // these are today's shows — say so instead of misdating them.
+            const dateNotApplied = feed.dateApplied === false && !isToday;
+            const effectiveDateIso = dateNotApplied ? todayIstIso : dateRes.isoDate;
+            const effectiveReadable = dateNotApplied
+              ? new Date(nowProvider().getTime()).toLocaleDateString("en-IN", {
+                  timeZone: "Asia/Kolkata",
+                  day: "numeric",
+                  month: "long",
+                  year: "numeric"
+                })
+              : dateRes.readableDate;
             return {
               ok: true,
               source: "Feed-B (District local browser)",
@@ -1149,14 +1161,17 @@ export function createMovieService({
               liveTicketInventorySupported: true,
               lastCheckedAt: timestamp.iso,
               city,
-              dateIso: dateRes.isoDate,
-              dateReadable: dateRes.readableDate,
+              dateIso: effectiveDateIso,
+              dateReadable: effectiveReadable,
+              requestedDateIso: dateRes.isoDate,
+              dateApplied: !dateNotApplied,
               movieName: movieName || null,
               theatres: theatresOut,
               showtimes: flatShowtimes,
               officialUrls: urls,
-              message:
-                "Here are live District showtimes. Tap a showtime to see its real seat layout; BookMyShow currently blocks automated access, so District is the live source.",
+              message: dateNotApplied
+                ? `District's date picker didn't switch, so these are today's (${effectiveReadable}) live showtimes — open District to pick ${dateRes.readableDate}. Tap a showtime to see its real seat layout.`
+                : "Here are live District showtimes. Tap a showtime to see its real seat layout; BookMyShow currently blocks automated access, so District is the live source.",
               richPayload: {
                 bookingState: BOOKING_STATES.RESULTS_AVAILABLE,
                 verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
