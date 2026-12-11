@@ -244,6 +244,9 @@ def _card_name(card_text: str) -> Optional[str]:
         # Journey/label lines that sit next to prices are not product names.
         if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return"):
             continue
+        # Promo banners are not products (e.g. Instamart "FREE DELIVERY" strip).
+        if "free delivery" in cleaned.lower() or cleaned.lower().startswith(("offer", "sale ends")):
+            continue
         if "₹" in cleaned or "%" in cleaned or re.search(r"\b(off|discount|added|add)\b", cleaned, re.I):
             continue
         if not re.search(r"[A-Za-z]{3,}", cleaned):
@@ -507,15 +510,16 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         if len(items) >= 6:
             break
 
-    # Prefer items that actually match the query tokens. For priced passes,
-    # no token match means unrelated promos (e.g. "FREE DELIVERY ₹99") —
-    # return nothing rather than presenting them as product prices.
+    # Prefer items that actually match the query tokens (promo-labeled cards
+    # are already excluded as names, so an unmatched list here is genuine
+    # results whose titles use different words than the query).
     tokens = [t for t in re.findall(r"[a-z]{3,}", query.lower()) if t not in ("the", "and", "for")]
     if tokens:
         matched = [
             it for it in items if any(token in it["name"].lower() for token in tokens)
         ]
-        items = matched if matched else []
+        if matched:
+            items = matched
     if items:
         return items
 
@@ -574,7 +578,8 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         matched_numeric = [
             it for it in numeric_items if any(token in it["name"].lower() for token in tokens)
         ]
-        numeric_items = matched_numeric if matched_numeric else []
+        if matched_numeric:
+            numeric_items = matched_numeric
     if numeric_items:
         return numeric_items
 
