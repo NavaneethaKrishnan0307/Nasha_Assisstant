@@ -621,7 +621,7 @@ def _is_junk_name(name: Any) -> bool:
         return True
     if "स्वागत" in low or "welcome to irctc" in low:
         return True
-    if low in ("live tracking", "global sites", "our partners"):
+    if low in ("live tracking", "global sites", "our partners", "book"):
         return True
     return any(
         low == p or low.startswith(p + " ") or low.startswith(p + "·") or low.startswith(p + ":")
@@ -2498,6 +2498,10 @@ async def _orders_impl(platform: str) -> Dict[str, Any]:
                     if _is_junk_name(title):
                         continue
                     if any(p in title.lower() for p in ("browsing history", "track package", "view or edit")):
+                        continue
+                    # Date-only fragments ("10 December 2026") are card
+                    # sub-lines, not bookings (TC-22 retest junk).
+                    if not ref and re.fullmatch(r"\d{1,2}\s+[A-Za-z]+\s+\d{4}", title.strip()):
                         continue
                     if not ref and (len(title) < 10 or title.lower() in ("redbus", "about", "consumer policy")):
                         continue
