@@ -110,12 +110,14 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
         "name": "Amazon India",
         "search_url": "https://www.amazon.in/s?k={q}",
         "login_url": "https://www.amazon.in/ap/signin",
+        "cart_url": "https://www.amazon.in/gp/cart/view.html",
         "orders_url": "https://www.amazon.in/gp/your-account/order-history",
     },
     "flipkart": {
         "name": "Flipkart",
         "search_url": "https://www.flipkart.com/search?q={q}",
         "login_url": "https://www.flipkart.com/account/login",
+        "cart_url": "https://www.flipkart.com/viewcart",
         "orders_url": "https://www.flipkart.com/account/orders",
     },
     # --- Fashion ---
@@ -1084,6 +1086,69 @@ def _card_discount(card_text: str, price: Optional[float], mrp: Optional[float])
     if not label and percent:
         label = f"{percent}% off"
     return label, percent
+
+
+def parse_cart_snapshot(
+    html: str, base_url: str, platform: str = ""
+) -> List[Dict[str, Any]]:
+    """Best-effort cart line items from a rendered cart page.
+
+    Every provider renders its cart differently, so this looks for the
+    smallest container that has both a product image and a rupee amount,
+    which is true of the cart rows on all five supported platforms. It never
+    invents values: a row without a readable price is skipped.
+    """
+    soup = BeautifulSoup(html or "", "html.parser")
+    rows: List[Dict[str, Any]] = []
+    seen = set()
+    candidates = list(soup.find_all(["div", "li", "article", "tr"]))
+    candidates.sort(key=lambda el: len(el.get_text(" ", strip=True)))
+    for card in candidates:
+        text = card.get_text(" ", strip=True)
+        if not text or not (15 <= len(text) <= 600):
+            continue
+        if "₹" not in text and not re.search(r"\brs\.?\s*\d", text, re.I):
+            continue
+        if card.find("img") is None:
+            continue
+        if "you may also" in text.lower() or "similar products" in text.lower():
+            continue
+        # Both helpers expect one rendered line per element: with space-joined
+        # text the "25% off" badge shares a line with the price and the whole
+        # line is discarded as a discount.
+        lines_text = card.get_text("\n", strip=True)
+        amounts = _card_amounts(lines_text)
+        if not amounts:
+            continue
+        name = _card_name(lines_text)
+        if not name or len(name) < 5 or _is_junk_name(name):
+            continue
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        price = min(amounts)
+        mrp = max(amounts) if len(amounts) > 1 and max(amounts) > price else None
+        discount, discount_percent = _card_discount(text, price, mrp)
+        url = _best_product_url(card, base_url, platform)
+        rows.append(
+            {
+                "name": name,
+                "price": price,
+                "mrp": mrp,
+                "discount": discount,
+                "discountPercent": discount_percent,
+                "quantity": _card_quantity(text),
+                "imageUrl": _card_image_url(card, base_url),
+                "url": url,
+                "urlConfidence": "product" if _valid_product_url(platform, url) else "search",
+            }
+        )
+        if len(rows) >= 50:
+            break
+    # Smallest (innermost) containers are the real rows; larger wrappers
+    # contain every row and would otherwise win.
+    return rows
 
 
 def _card_quantity(card_text: str) -> Optional[str]:
@@ -2168,9 +2233,78 @@ class CartAddRequest(BaseModel):
     pincode: str = ""
     location: str = ""
     url: str = ""
+    # The price the user saw in the search results. When supplied, the cart
+    # add aborts with PRICE_CHANGED rather than silently adding a variant at
+    # a different price.
+    expectPrice: float = 0
+    quantity: int = 1
 
 
-async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[str, Any]:
+def _price_matches(actual: Optional[float], expected: float, tolerance_pct: float = 3.0) -> bool:
+    """Cart adds are only safe when the product page still shows the price the
+    user approved. Small drift (<3%) is normal; a different variant is not."""
+    if not expected or not actual:
+        return True
+    return abs(actual - expected) <= max(1.0, expected * tolerance_pct / 100.0)
+
+
+_CART_URL_HINTS = ("/cart", "viewcart", "cart/view", "/gp/cart")
+
+
+def _looks_like_cart_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(hint in low for hint in _CART_URL_HINTS)
+
+
+async def _collect_cart_snapshot(
+    page, cart_url: str, platform: str
+) -> Dict[str, Any]:
+    """Open the provider's real cart page in this session and read its lines.
+
+    Returns images/prices/discounts only for what the page actually shows, plus
+    the total line. Never fabricates totals or line items.
+    """
+    try:
+        if cart_url and not _looks_like_cart_url(page.url):
+            await page.goto(cart_url, wait_until="domcontentloaded", timeout=30_000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=8_000)
+            except Exception:
+                pass
+        await page.wait_for_timeout(2_000)
+        html = await page.content()
+        try:
+            body_text = await page.locator("body").inner_text()
+        except Exception:
+            body_text = ""
+        items = parse_cart_snapshot(html, page.url, platform)
+        total_text = None
+        for line in (body_text or "").splitlines():
+            if (
+                re.search(r"(to pay|grand total|bill total|total amount|subtotal|order total|cart subtotal)", line, re.I)
+                and "₹" in line
+            ):
+                total_text = re.sub(r"\s+", " ", line).strip()[:160]
+                break
+        if not total_text:
+            match = re.search(
+                r"(?:to pay|grand total|bill total|total amount|subtotal|order total|cart subtotal)[^₹]{0,40}?(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)",
+                body_text or "",
+                re.I | re.S,
+            )
+            if match:
+                total_text = re.sub(r"\s+", " ", match.group(0)).strip()[:160]
+        return {"items": items, "totalText": total_text, "cartUrl": page.url}
+    except Exception:
+        return {"items": [], "totalText": None, "cartUrl": page.url}
+
+
+async def _shopping_cart_add_impl(
+    platform: str,
+    query: str,
+    url: str,
+    expect_price: float = 0.0,
+) -> Dict[str, Any]:
     """Amazon/Flipkart: resolve a direct product page, click its real
     Add-to-Cart button in the logged-in/guest profile, verify the cart
     confirmation, and report the cart subtotal when shown. Never pays."""
@@ -2252,6 +2386,33 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
                         return '';
                     }"""
                 )
+                page_price = parse_money(price_text)
+                page_title = str(title or "").strip()
+                # Never add a different variant than the one the user picked.
+                if query.strip() and page_title and not _strict_product_matches(page_title, query):
+                    return {
+                        "ok": False,
+                        "error": "PRODUCT_MISMATCH",
+                        "message": (
+                            f"The {platform} product page is not the requested product "
+                            f"('{query}'). Nothing was added to the cart."
+                        ),
+                        "actualName": page_title[:200],
+                        "productUrl": page.url,
+                    }
+                if expect_price and page_price and not _price_matches(page_price, expect_price):
+                    return {
+                        "ok": False,
+                        "error": "PRICE_CHANGED",
+                        "message": (
+                            f"The live {platform} price is ₹{page_price:g}, not the "
+                            f"₹{expect_price:g} shown earlier. Nothing was added to the cart."
+                        ),
+                        "expectedPrice": expect_price,
+                        "actualPrice": page_price,
+                        "productUrl": page.url,
+                    }
+                product_page_url = page.url
                 clicked = False
                 for selector in ("#add-to-cart-button",):
                     try:
@@ -2338,21 +2499,147 @@ async def _shopping_cart_add_impl(platform: str, query: str, url: str) -> Dict[s
                         "message": f"The {platform} page did not confirm the item was added. Open the product page to check your cart.",
                         "productUrl": page.url,
                     }
+                snapshot = await _collect_cart_snapshot(
+                    page, PLATFORMS[platform].get("cart_url") or "", platform
+                )
                 return {
                     "ok": True,
-                    "added": {"name": title or query, "price": parse_money(price_text)},
-                    "totalText": total_text,
-                    "cartUrl": page.url,
+                    "added": {
+                        "name": title or query,
+                        "price": page_price or parse_money(price_text),
+                        "imageUrl": None,
+                        "productUrl": product_page_url,
+                    },
+                    "items": snapshot["items"],
+                    "totalText": snapshot["totalText"] or total_text,
+                    "cartUrl": snapshot["cartUrl"],
                     "collectedAt": datetime.now(timezone.utc).isoformat(),
                 }
             finally:
                 await context.close()
 
 
-async def _cart_add_impl(platform: str, query: str, pincode: str, location: str) -> Dict[str, Any]:
-    """Add the first exact-match product to the cart in the logged-in
-    persistent browser profile, then read the cart drawer total.
-    Payment itself is NEVER touched — the user completes it in the app."""
+async def _cart_add_from_product_url(
+    page,
+    platform: str,
+    product_url: str,
+    query: str,
+    expect_price: float,
+    cart_url: str,
+) -> Dict[str, Any]:
+    """Add an exact product the user selected, from its own PDP.
+
+    Verification order matters: the PDP must still be the requested product
+    and still show the approved price *before* the ADD button is clicked.
+    """
+    await page.goto(product_url, wait_until="domcontentloaded", timeout=30_000)
+    try:
+        await page.wait_for_load_state("networkidle", timeout=8_000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(2_000)
+    details = await page.evaluate(
+        """() => {
+            const h = document.querySelector('h1');
+            const og = document.querySelector('meta[property="og:image"]');
+            return {
+                title: (h ? (h.innerText || h.textContent || '') : document.title || '').trim().slice(0, 220),
+                imageUrl: og ? (og.content || '') : ''
+            };
+        }"""
+    )
+    page_title = str((details or {}).get("title") or "").strip()
+    if query.strip() and page_title and not _strict_product_matches(page_title, query):
+        return {
+            "ok": False,
+            "error": "PRODUCT_MISMATCH",
+            "message": (
+                f"The {PLATFORMS[platform]['name']} page is not the requested product "
+                f"('{query}'). Nothing was added to the cart."
+            ),
+            "actualName": page_title,
+            "productUrl": page.url,
+        }
+    try:
+        body_text = await page.locator("body").inner_text()
+    except Exception:
+        body_text = ""
+    amounts = _card_amounts(body_text[:30_000])
+    page_price = min(amounts) if amounts else None
+    if expect_price and amounts and not any(_price_matches(a, expect_price) for a in amounts):
+        return {
+            "ok": False,
+            "error": "PRICE_CHANGED",
+            "message": (
+                f"The live {PLATFORMS[platform]['name']} page does not show the approved "
+                f"₹{expect_price:g} price. Nothing was added to the cart."
+            ),
+            "expectedPrice": expect_price,
+            "actualPrice": page_price,
+            "productUrl": page.url,
+        }
+    clicked = await page.evaluate(
+        """() => {
+            const norm = s => (s || '').trim().toUpperCase();
+            const ok = el => {
+                const t = norm(el.innerText || el.textContent);
+                const a = (el.getAttribute('aria-label') || '').toLowerCase();
+                return (
+                    (t === 'ADD' || t === 'ADD TO CART' || t === 'ADD ITEM' || t === '+'
+                     || a.includes('add to cart') || a.includes('add item'))
+                    && (t.length <= 16 || el.tagName === 'BUTTON')
+                );
+            };
+            const btns = Array.from(document.querySelectorAll('button, [role="button"], a, div'))
+                .filter(ok);
+            if (!btns.length) return false;
+            btns[0].scrollIntoView({block: 'center'});
+            btns[0].click();
+            return true;
+        }"""
+    )
+    if not clicked:
+        return {
+            "ok": False,
+            "error": "ADD_BUTTON_NOT_FOUND",
+            "message": (
+                f"Could not find an Add to Cart button on the {PLATFORMS[platform]['name']} "
+                "product page (login may be required)."
+            ),
+            "productUrl": page.url,
+        }
+    await page.wait_for_timeout(3_000)
+    snapshot = await _collect_cart_snapshot(page, cart_url, platform)
+    return {
+        "ok": True,
+        "added": {
+            "name": page_title or query,
+            "price": page_price,
+            "imageUrl": _resolve_asset_url((details or {}).get("imageUrl"), page.url),
+            "productUrl": product_url,
+        },
+        "items": snapshot["items"],
+        "totalText": snapshot["totalText"],
+        "cartUrl": snapshot["cartUrl"],
+        "collectedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def _cart_add_impl(
+    platform: str,
+    query: str,
+    pincode: str,
+    location: str,
+    url: str = "",
+    expect_price: float = 0.0,
+) -> Dict[str, Any]:
+    """Add the requested product to the cart in the logged-in persistent
+    browser profile, then read the real cart lines.
+
+    When `url` is supplied the exact product page is opened (no "first
+    match" guessing). `expect_price` aborts the add when the live price no
+    longer matches what the user approved. Payment itself is NEVER touched —
+    the user completes it on the provider's page."""
     from playwright.async_api import async_playwright
     from urllib.parse import quote_plus
 
@@ -2371,7 +2658,8 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
     cart_url = PLATFORMS[platform].get("cart_url") or search_url
     profile_dir = PROFILE_ROOT / platform
     profile_dir.mkdir(parents=True, exist_ok=True)
-    tokens = [t for t in re.findall(r"[a-z]{3,}", search_query.lower())]
+    tokens = _query_tokens(search_query)
+    direct_url = (url or "").strip()
 
     async with _lock_for(platform):
         async with async_playwright() as pw:
@@ -2383,6 +2671,15 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
             )
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
+                if direct_url:
+                    return await _cart_add_from_product_url(
+                        page,
+                        platform,
+                        direct_url,
+                        query,
+                        expect_price,
+                        cart_url,
+                    )
                 await page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
                 try:
                     await page.wait_for_load_state("networkidle", timeout=6_000)
@@ -2397,7 +2694,7 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                     # then loose smallest-match (Zepto-style cards).
                     strict = _attempt < 3
                     click_result = await page.evaluate(
-                    """({ tokens, qty, strict }) => {
+                    """({ tokens, qty, strict, expected }) => {
                         const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
                         const btns = Array.from(document.querySelectorAll('button, a, [role="button"], div')).filter(b => {
                             const t = (b.innerText || '').trim().toUpperCase();
@@ -2425,7 +2722,12 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                                 const hay = norm(txt);
                                 const allTokens = tokens.every(tok => hay.includes(norm(tok)));
                                 const qtyOk = !qty || hay.includes(norm(qty));
-                                if (!allTokens || !qtyOk) continue;
+                                const amts = (txt.match(/(?:₹|rs\\.?)\\s*([\\d,]+(?:\\.\\d+)?)/gi) || [])
+                                    .map(v => parseFloat(v.replace(/[^0-9.]/g, '')))
+                                    .filter(v => !isNaN(v));
+                                const priceOk = !expected || !amts.length
+                                    || amts.some(v => Math.abs(v - expected) <= Math.max(1, expected * 0.03));
+                                if (!allTokens || !qtyOk || !priceOk) continue;
                                 const addMatches = Array.from(n.querySelectorAll('button, a, [role="button"], div')).filter(isAddControl);
                                 const addCount = addMatches.filter(el => !addMatches.some(o => o !== el && o.contains(el))).length;
                                 if ((!strict || addCount === 1) && (!best || txt.length < best.length)) best = txt;
@@ -2455,7 +2757,12 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                         }
                         return { clicked: false, total: btns.length, alreadyInCartCard: fallbackCard.slice(0, 300) };
                     }""",
-                    {"tokens": tokens, "qty": qty_token, "strict": strict},
+                    {
+                        "tokens": tokens,
+                        "qty": qty_token,
+                        "strict": strict,
+                        "expected": expect_price or 0,
+                    },
                 )
                     if click_result and click_result.get("clicked"):
                         break
@@ -2468,15 +2775,19 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                     already_card = (click_result or {}).get("alreadyInCartCard") or ""
                     if already_card:
                         already_amounts = _card_amounts(already_card)
+                        snapshot = await _collect_cart_snapshot(page, cart_url, platform)
                         return {
                             "ok": True,
                             "added": {
                                 "name": _card_name(already_card) or query,
                                 "price": min(already_amounts) if already_amounts else None,
+                                "imageUrl": None,
+                                "productUrl": (url or None),
                             },
+                            "items": snapshot["items"],
                             "alreadyInCart": True,
-                            "totalText": None,
-                            "cartUrl": page.url,
+                            "totalText": snapshot["totalText"],
+                            "cartUrl": snapshot["cartUrl"],
                             "collectedAt": datetime.now(timezone.utc).isoformat(),
                         }
                     return {
@@ -2489,23 +2800,18 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                 amounts = _card_amounts(card_text)
                 added_price = min(amounts) if amounts else None
                 await page.wait_for_timeout(2_500)
-                # Open cart (button preferred; direct cart URL as fallback)
-                try:
-                    await page.get_by_role("button", name="Cart").first.click(timeout=6_000)
-                except Exception:
-                    await page.goto(cart_url, wait_until="domcontentloaded", timeout=30_000)
-                await page.wait_for_timeout(3_500)
-                body_text = await page.locator("body").inner_text()
-                total_text = None
-                for line in body_text.splitlines():
-                    if re.search(r"(to pay|grand total|bill total|total amount)", line, re.I) and "₹" in line:
-                        total_text = re.sub(r"\s+", " ", line).strip()[:160]
-                        break
+                snapshot = await _collect_cart_snapshot(page, cart_url, platform)
                 return {
                     "ok": True,
-                    "added": {"name": added_name, "price": added_price},
-                    "totalText": total_text,
-                    "cartUrl": page.url,
+                    "added": {
+                        "name": added_name,
+                        "price": added_price,
+                        "imageUrl": None,
+                        "productUrl": (url or None),
+                    },
+                    "items": snapshot["items"],
+                    "totalText": snapshot["totalText"],
+                    "cartUrl": snapshot["cartUrl"],
                     "collectedAt": datetime.now(timezone.utc).isoformat(),
                 }
             finally:
@@ -3395,12 +3701,24 @@ async def cart_add(req: CartAddRequest) -> JSONResponse:
     try:
         if platform_key in ("amazon", "flipkart"):
             result = await asyncio.wait_for(
-                _shopping_cart_add_impl(platform_key, req.query.strip(), (req.url or "").strip()),
+                _shopping_cart_add_impl(
+                    platform_key,
+                    req.query.strip(),
+                    (req.url or "").strip(),
+                    float(req.expectPrice or 0),
+                ),
                 timeout=max(SEARCH_TIMEOUT_S, 240),
             )
         else:
             result = await asyncio.wait_for(
-                _cart_add_impl(platform_key, req.query.strip(), req.pincode.strip(), req.location.strip()),
+                _cart_add_impl(
+                    platform_key,
+                    req.query.strip(),
+                    req.pincode.strip(),
+                    req.location.strip(),
+                    (req.url or "").strip(),
+                    float(req.expectPrice or 0),
+                ),
                 timeout=SEARCH_TIMEOUT_S,
             )
     except asyncio.TimeoutError:

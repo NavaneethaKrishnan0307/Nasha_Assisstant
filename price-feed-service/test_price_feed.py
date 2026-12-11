@@ -456,6 +456,55 @@ class CartAddTests(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 400)
 
+    def test_cart_add_forwards_selected_product_url_and_price(self):
+        impl = AsyncMock(return_value={"ok": True, "added": {"name": "x", "price": 449.0}})
+        with patch.object(server, "_cart_add_impl", impl):
+            res = self.client.post(
+                "/cart/add",
+                json={
+                    "platform": "zepto",
+                    "query": "Pintola protein oats",
+                    "url": "https://www.zeptonow.com/product/pintola-oats/p1",
+                    "expectPrice": 449,
+                },
+                headers={"x-api-key": "cart-secret"},
+            )
+        self.assertEqual(res.status_code, 200)
+        args = impl.await_args.args
+        self.assertEqual(args[4], "https://www.zeptonow.com/product/pintola-oats/p1")
+        self.assertEqual(args[5], 449.0)
+
+    def test_price_tolerance_blocks_variant_switch(self):
+        self.assertTrue(server._price_matches(449, 449))
+        self.assertTrue(server._price_matches(455, 449))
+        self.assertFalse(server._price_matches(699, 449))
+        # No expectation or no readable price -> do not block.
+        self.assertTrue(server._price_matches(699, 0))
+        self.assertTrue(server._price_matches(None, 449))
+
+    def test_parse_cart_snapshot_extracts_line_items(self):
+        html = """
+        <html><body>
+          <div class="cart-line">
+            <a href="/product/pintola-oats/p1"><img data-src="/img/p1.jpg"></a>
+            <div>Pintola High Protein Oats 1 kg</div>
+            <div>1 kg</div><div>₹449</div><div>₹599</div><div>25% off</div>
+            <div>Qty: 1</div>
+          </div>
+        </body></html>
+        """
+        items = server.parse_cart_snapshot(
+            html, "https://www.zeptonow.com/cart", "zepto"
+        )
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["name"], "Pintola High Protein Oats 1 kg")
+        self.assertEqual(item["price"], 449.0)
+        self.assertEqual(item["mrp"], 599.0)
+        self.assertEqual(item["discountPercent"], 25)
+        self.assertEqual(item["imageUrl"], "https://www.zeptonow.com/img/p1.jpg")
+        self.assertEqual(item["url"], "https://www.zeptonow.com/product/pintola-oats/p1")
+
 
 class SeatmapTests(unittest.TestCase):
     def setUp(self):
