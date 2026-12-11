@@ -162,6 +162,7 @@ export async function searchQuickCommerce(
     if (rate.allowed) {
       try {
         const url = new URL(partnerUrl);
+        url.searchParams.set("platform", platformDef.platformKey);
         url.searchParams.set("query", cleanQuery);
         if (loc.pincode) url.searchParams.set("pincode", loc.pincode);
         if (loc.locality) url.searchParams.set("location", loc.locality);

@@ -45,8 +45,9 @@ Then tell the Worker (secrets, never committed):
 ```powershell
 cd ..\cloudflare-worker
 npx wrangler secret put ZEPTO_API_KEY      # same key as PRICE_FEED_API_KEY
-npx wrangler secret put ZEPTO_API_URL      # https://<your-tunnel-host>
-# repeat for BLINKIT_* / INSTAMART_* as needed; then:
+npx wrangler secret put ZEPTO_API_URL      # https://<your-tunnel-host>/search
+# repeat for BLINKIT_* / INSTAMART_* as needed (same tunnel URL + key);
+# the Worker sends ?platform=zepto|blinkit|instamart&query=… itself; then:
 npx wrangler deploy
 ```
 
