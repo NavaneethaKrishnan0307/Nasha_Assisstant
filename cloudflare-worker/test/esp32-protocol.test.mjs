@@ -8,6 +8,23 @@ import {
   paginateResults
 } from "../src/services/esp32Protocol.js";
 import { cleanReplyText } from "../src/utils.js";
+import { extractRichPayloadFromToolOutputs } from "../src/services/verification.js";
+
+test("rich payload extractor preserves cartSummary from tool outputs", () => {
+  const extracted = extractRichPayloadFromToolOutputs([
+    {
+      name: "prepareQuickCommercePurchase",
+      output: {
+        richPayload: {
+          cartSummary: { items: [{ name: "Amul Gold", price: 38 }], totalText: "To pay ₹38" },
+          priceComparison: { items: [] }
+        }
+      }
+    }
+  ]);
+  assert.equal(extracted.cartSummary.totalText, "To pay ₹38");
+  assert.equal(extracted.cartSummary.items[0].name, "Amul Gold");
+});
 
 test("cleanReplyText strips channel tokens and HTML from replies", () => {
   assert.equal(

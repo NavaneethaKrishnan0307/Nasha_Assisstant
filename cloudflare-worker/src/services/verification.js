@@ -313,6 +313,10 @@ export function extractRichPayloadFromToolOutputs(executedToolOutputs = []) {
     const out = entry?.output;
     if (!out || typeof out !== "object") continue;
 
+    if (out.cartSummary && typeof out.cartSummary === "object") {
+      payload.cartSummary = out.cartSummary;
+      hasContent = true;
+    }
     if (out.richPayload && typeof out.richPayload === "object") {
       const rp = out.richPayload;
       if (Array.isArray(rp.movies) && rp.movies.length > 0) {
@@ -361,6 +365,10 @@ export function extractRichPayloadFromToolOutputs(executedToolOutputs = []) {
       }
       if (rp.bookingState) {
         payload.bookingState = rp.bookingState;
+        hasContent = true;
+      }
+      if (rp.cartSummary && typeof rp.cartSummary === "object") {
+        payload.cartSummary = rp.cartSummary;
         hasContent = true;
       }
       if (rp.verificationStatus) {
