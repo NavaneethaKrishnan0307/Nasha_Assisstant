@@ -937,6 +937,18 @@ function matchDirectAdvancedToolNames(
       matched.add("searchTheatres");
       return [...matched];
     }
+    // "What movies are playing in <city> on <date>?" — the composed tool
+    // discovers now-playing titles + theatres + showtimes on District;
+    // plain searchMovies returns empty listings for unnamed queries.
+    if (
+      !/\b(pvr|inox|imax|cinepolis|ags|sathyam|escape|devi|rohini)\b/i.test(text) &&
+      (/\b(?:playing|now\s*showing|in\s+cinemas?)\b/i.test(text) ||
+        /\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i.test(text) ||
+        /\b(?:today|tomorrow|tonight)\b/i.test(text))
+    ) {
+      matched.add("listMovieTheatresAndShowtimes");
+      return [...matched];
+    }
     matched.add("searchMovies");
     matched.add("searchTheatres");
     return [...matched];
