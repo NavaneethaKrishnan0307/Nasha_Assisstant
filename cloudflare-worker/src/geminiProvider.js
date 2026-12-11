@@ -518,3 +518,187 @@ export async function callGeminiGenerateContent({
 
   throw lastError;
 }
+
+export async function parseSseEventsFromStream(readableStream, onDataPayload) {
+  if (!readableStream || typeof readableStream.getReader !== "function") {
+    return;
+  }
+  const reader = readableStream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let dataLines = [];
+
+  const flushEvent = async () => {
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join("\n").trim();
+    dataLines = [];
+    if (!rawData || rawData === "[DONE]") return;
+    await onDataPayload(rawData);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx;
+      while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
+        buffer = buffer.slice(newlineIdx + 1);
+        if (line === "") {
+          await flushEvent();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
+    if (buffer.length > 0) {
+      const trailing = buffer.replace(/\r$/, "");
+      if (trailing.startsWith("data:")) {
+        dataLines.push(trailing.slice(5).trimStart());
+      }
+    }
+    await flushEvent();
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release failures
+    }
+  }
+}
+
+export async function callGeminiStreamGenerateContent({
+  apiKey,
+  model = DEFAULT_GEMINI_MODEL,
+  messages = [],
+  tools = [],
+  temperature = undefined,
+  maxTokens = null,
+  fetchImpl = fetch,
+  timeoutMs = GEMINI_REQUEST_TIMEOUT_MS,
+  env = {},
+  onDelta = null
+} = {}) {
+  const trimmedKey = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (!trimmedKey) {
+    throw new UpstreamAiError("Google AI Studio API key is not configured", {
+      status: 500,
+      code: "CONFIG_ERROR",
+      provider: "google_ai_studio"
+    });
+  }
+
+  const endpoint = `${GEMINI_API_BASE_URL}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+  const payload = buildGeminiRequestPayload({
+    messages,
+    tools,
+    temperature,
+    maxTokens
+  });
+
+  let response;
+  try {
+    response = await fetchWithTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": trimmedKey
+        },
+        body: JSON.stringify(payload)
+      },
+      timeoutMs,
+      fetchImpl
+    );
+  } catch (error) {
+    const isTimeout = error?.name === "TimeoutError";
+    throw new UpstreamAiError(
+      `Google AI Studio ${isTimeout ? "request timed out" : "network request failed"}`,
+      {
+        status: 502,
+        code: isTimeout ? "TIMEOUT_ERROR" : "NETWORK_ERROR",
+        provider: "google_ai_studio",
+        details: {
+          provider: "google_ai_studio",
+          model,
+          reason: redactSecrets(error?.message || "Network error", env)
+        }
+      }
+    );
+  }
+
+  if (!response.ok) {
+    const errData = await response.json().catch(() => null);
+    throw classifyGeminiHttpError(response.status, errData, model, env);
+  }
+
+  const contentType = (response.headers?.get("Content-Type") || "").toLowerCase();
+  if (!contentType.includes("text/event-stream") || !response.body) {
+    const data = await response.json().catch(() => null);
+    const normalized = normalizeGeminiResponse(data);
+    if (normalized.tool_calls.length === 0 && normalized.response) {
+      await onDelta?.(normalized.response);
+    }
+    return { normalized, httpStatus: response.status };
+  }
+
+  const textChunks = [];
+  const toolCalls = [];
+  let lastChunk = null;
+
+  await parseSseEventsFromStream(response.body, async (rawData) => {
+    let chunk;
+    try {
+      chunk = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+    lastChunk = chunk;
+    const candidate = Array.isArray(chunk?.candidates) ? chunk.candidates[0] : null;
+    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    for (const part of parts) {
+      if (!part || typeof part !== "object" || part.thought === true) continue;
+      if (typeof part.text === "string" && part.text.length > 0) {
+        textChunks.push(part.text);
+        if (toolCalls.length === 0) {
+          await onDelta?.(part.text);
+        }
+      }
+      if (part.functionCall && typeof part.functionCall.name === "string" && part.functionCall.name.trim()) {
+        toolCalls.push({
+          name: part.functionCall.name.trim(),
+          arguments: sanitizeToolArguments(part.functionCall.args),
+          ...(typeof part.thoughtSignature === "string" && part.thoughtSignature
+            ? { thoughtSignature: part.thoughtSignature }
+            : {}),
+          ...(typeof part.functionCall.id === "string" && part.functionCall.id
+            ? { id: part.functionCall.id }
+            : {})
+        });
+      }
+    }
+  });
+
+  const fullText = textChunks.join("").trim();
+  if (!fullText && toolCalls.length === 0) {
+    throw new UpstreamAiError("Google AI Studio returned an empty response", {
+      status: 502,
+      code: "EMPTY_RESPONSE",
+      provider: "google_ai_studio"
+    });
+  }
+
+  return {
+    normalized: {
+      response: fullText,
+      tool_calls: toolCalls,
+      raw: lastChunk
+    },
+    httpStatus: response.status
+  };
+}

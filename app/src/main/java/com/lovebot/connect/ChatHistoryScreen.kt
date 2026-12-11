@@ -1,7 +1,6 @@
 package com.lovebot.connect
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -16,79 +15,36 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-
-data class ChatHistoryItem(
-    val id: Int,
-    val title: String,
-    val subtitle: String,
-    val date: String,
-    val sampleMessages: List<Pair<String, String>> = emptyList()
-)
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lovebot.connect.assistant.memory.ChatPromptHistoryStore
+import com.lovebot.connect.assistant.memory.UserPromptHistoryEntry
 
 @Composable
 fun ChatHistoryScreen(
     isDarkMode: Boolean,
     onBack: () -> Unit,
-    onChatClick: (ChatHistoryItem) -> Unit = {}
+    historyStore: ChatPromptHistoryStore? = null
 ) {
     BackHandler {
         onBack()
     }
 
-    val chats = remember {
-        mutableStateListOf(
-            ChatHistoryItem(
-                id = 1,
-                title = "Hello LoveBot",
-                subtitle = "Previous conversation",
-                date = "Today",
-                sampleMessages = listOf(
-                    "You" to "Hello LoveBot!",
-                    "LoveBot" to "Hello! I am so happy to see you today  How can I help you?"
-                )
-            ),
-            ChatHistoryItem(
-                id = 2,
-                title = "Tell me a joke",
-                subtitle = "Previous conversation",
-                date = "Today",
-                sampleMessages = listOf(
-                    "You" to "Tell me a joke!",
-                    "LoveBot" to "Why did the robot go to school? To improve its algorithm! 🤖😄"
-                )
-            ),
-            ChatHistoryItem(
-                id = 3,
-                title = "Good morning",
-                subtitle = "Previous conversation",
-                date = "Today",
-                sampleMessages = listOf(
-                    "You" to "Good morning LoveBot",
-                    "LoveBot" to "Good morning! Wishing you a day full of joy, productivity, and love! ☀️"
-                )
-            ),
-            ChatHistoryItem(
-                id = 4,
-                title = "Let's talk about music",
-                subtitle = "Previous conversation",
-                date = "Yesterday",
-                sampleMessages = listOf(
-                    "You" to "What is your favorite kind of music?",
-                    "LoveBot" to "I love electronic synth and acoustic melodies that touch the heart! 🎵"
-                )
-            )
-        )
+    val context = LocalContext.current
+    val store = remember(context, historyStore) {
+        historyStore ?: ChatPromptHistoryStore.getInstance(context)
     }
+    val prompts by store.prompts.collectAsStateWithLifecycle()
 
     var searchText by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
-    var deletingChat by remember { mutableStateOf<ChatHistoryItem?>(null) }
-    var viewingChat by remember { mutableStateOf<ChatHistoryItem?>(null) }
+    var deletingPrompt by remember { mutableStateOf<UserPromptHistoryEntry?>(null) }
 
-    // Dynamic Theme Colors
+    // Dynamic Theme Colors (lavender light & dark mode)
     val backgroundColor = if (isDarkMode) Color(0xFF171221) else Color(0xFFF4EEFF)
     val cardBackgroundColor = if (isDarkMode) Color(0xFF281F36) else Color.White
     val titleColor = if (isDarkMode) Color(0xFFF5EEFF) else Color(0xFF49336F)
@@ -98,12 +54,12 @@ fun ChatHistoryScreen(
     val sectionHeaderColor = if (isDarkMode) Color(0xFF9E8DB8) else Color(0xFF806D9D)
     val dividerColor = if (isDarkMode) Color(0xFF35294A) else Color(0xFFE2D6F3)
 
-    val todayChats = chats.filter {
-        it.date == "Today" && it.title.contains(searchText, ignoreCase = true)
-    }
-
-    val yesterdayChats = chats.filter {
-        it.date == "Yesterday" && it.title.contains(searchText, ignoreCase = true)
+    val filteredPrompts = remember(prompts, searchText) {
+        if (searchText.isBlank()) {
+            prompts
+        } else {
+            prompts.filter { it.prompt.contains(searchText, ignoreCase = true) }
+        }
     }
 
     Surface(
@@ -168,7 +124,7 @@ fun ChatHistoryScreen(
                     onValueChange = { searchText = it },
                     placeholder = {
                         Text(
-                            text = "Search conversations...",
+                            text = "Search your prompts...",
                             color = subtitleColor
                         )
                     },
@@ -191,86 +147,55 @@ fun ChatHistoryScreen(
             Spacer(modifier = Modifier.height(10.dp))
 
             // ------------------------------------------
-            // CONVERSATIONS LIST
+            // USER PROMPTS LIST (NEWEST FIRST)
             // ------------------------------------------
             LazyColumn(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 12.dp)
             ) {
-                if (todayChats.isNotEmpty()) {
-                    item {
-                        Text(
-                            text = "TODAY",
-                            color = sectionHeaderColor,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
-                            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
-                        )
-                    }
-
-                    items(todayChats, key = { it.id }) { chat ->
-                        ChatHistoryCard(
-                            chat = chat,
+                if (filteredPrompts.isNotEmpty()) {
+                    items(filteredPrompts, key = { it.id }) { entry ->
+                        ChatHistoryPromptCard(
+                            entry = entry,
                             cardBackground = cardBackgroundColor,
                             titleColor = titleColor,
                             subtitleColor = subtitleColor,
                             iconTint = iconTint,
-                            onClick = {
-                                viewingChat = chat
-                                onChatClick(chat)
-                            },
-                            onDelete = {
-                                deletingChat = chat
-                            }
+                            onDelete = { deletingPrompt = entry }
                         )
                     }
-                }
-
-                if (yesterdayChats.isNotEmpty()) {
+                } else {
                     item {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "YESTERDAY",
-                            color = sectionHeaderColor,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
-                            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
-                        )
-                    }
-
-                    items(yesterdayChats, key = { it.id }) { chat ->
-                        ChatHistoryCard(
-                            chat = chat,
-                            cardBackground = cardBackgroundColor,
-                            titleColor = titleColor,
-                            subtitleColor = subtitleColor,
-                            iconTint = iconTint,
-                            onClick = {
-                                viewingChat = chat
-                                onChatClick(chat)
-                            },
-                            onDelete = {
-                                deletingChat = chat
-                            }
-                        )
-                    }
-                }
-
-                if (todayChats.isEmpty() && yesterdayChats.isEmpty()) {
-                    item {
-                        Box(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 40.dp),
-                            contentAlignment = Alignment.Center
+                                .padding(vertical = 48.dp, horizontal = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text(
-                                text = "No conversations found",
-                                color = subtitleColor,
-                                fontSize = 14.sp
+                            Icon(
+                                imageVector = Icons.Default.ChatBubbleOutline,
+                                contentDescription = null,
+                                tint = iconTint.copy(alpha = 0.65f),
+                                modifier = Modifier.size(34.dp)
                             )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = if (prompts.isEmpty()) "No prompts yet" else "No matching prompts found",
+                                color = titleColor,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center
+                            )
+                            if (prompts.isEmpty()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Prompts you type or speak to LoveBot will appear here.",
+                                    color = subtitleColor,
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     }
                 }
@@ -298,74 +223,25 @@ fun ChatHistoryScreen(
     }
 
     // ------------------------------------------
-    // VIEW CONVERSATION DIALOG
-    // ------------------------------------------
-    viewingChat?.let { chat ->
-        AlertDialog(
-            onDismissRequest = { viewingChat = null },
-            title = {
-                Text(
-                    text = chat.title,
-                    fontWeight = FontWeight.Bold,
-                    color = titleColor
-                )
-            },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (chat.sampleMessages.isEmpty()) {
-                        Text("No messages in this chat.", color = subtitleColor)
-                    } else {
-                        chat.sampleMessages.forEach { (sender, message) ->
-                            Column {
-                                Text(
-                                    text = sender,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (sender == "LoveBot") headerPurple else sectionHeaderColor
-                                )
-                                Text(
-                                    text = message,
-                                    fontSize = 14.sp,
-                                    color = titleColor
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { viewingChat = null }) {
-                    Text("Close", color = headerPurple, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            containerColor = cardBackgroundColor,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
-
-    // ------------------------------------------
     // DELETE CONFIRMATION DIALOG
     // ------------------------------------------
-    deletingChat?.let { chat ->
+    deletingPrompt?.let { entry ->
         AlertDialog(
-            onDismissRequest = { deletingChat = null },
+            onDismissRequest = { deletingPrompt = null },
             title = {
-                Text("Delete conversation?", fontWeight = FontWeight.Bold, color = titleColor)
+                Text("Delete prompt?", fontWeight = FontWeight.Bold, color = titleColor)
             },
             text = {
                 Text(
-                    "Are you sure you want to delete \"${chat.title}\"?",
+                    "Remove \"${entry.prompt}\" from Chat History?",
                     color = subtitleColor
                 )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        chats.removeAll { it.id == chat.id }
-                        deletingChat = null
+                        store.deletePrompt(entry.id)
+                        deletingPrompt = null
                     }
                 ) {
                     Text(
@@ -376,7 +252,7 @@ fun ChatHistoryScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deletingChat = null }) {
+                TextButton(onClick = { deletingPrompt = null }) {
                     Text("Cancel", color = headerPurple)
                 }
             },
@@ -387,19 +263,20 @@ fun ChatHistoryScreen(
 }
 
 @Composable
-fun ChatHistoryCard(
-    chat: ChatHistoryItem,
+private fun ChatHistoryPromptCard(
+    entry: UserPromptHistoryEntry,
     cardBackground: Color,
     titleColor: Color,
     subtitleColor: Color,
     iconTint: Color,
-    onClick: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val formattedTimestamp = remember(entry.timestampMillis) {
+        ChatPromptHistoryStore.formatPromptTimestamp(entry.timestampMillis)
+    }
+
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onClick() },
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
             containerColor = cardBackground
@@ -411,14 +288,14 @@ fun ChatHistoryCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 18.dp),
+                .padding(horizontal = 16.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 imageVector = Icons.Default.ChatBubbleOutline,
                 contentDescription = null,
                 tint = iconTint,
-                modifier = Modifier.size(24.dp)
+                modifier = Modifier.size(22.dp)
             )
 
             Spacer(modifier = Modifier.width(14.dp))
@@ -427,25 +304,27 @@ fun ChatHistoryCard(
                 modifier = Modifier.weight(1f)
             ) {
                 Text(
-                    text = chat.title,
+                    text = entry.prompt,
                     color = titleColor,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    lineHeight = 20.sp
                 )
 
-                Spacer(modifier = Modifier.height(2.dp))
-
-                Text(
-                    text = chat.subtitle,
-                    color = subtitleColor,
-                    fontSize = 12.sp
-                )
+                if (formattedTimestamp.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = formattedTimestamp,
+                        color = subtitleColor,
+                        fontSize = 12.sp
+                    )
+                }
             }
 
             IconButton(onClick = onDelete) {
                 Icon(
                     imageVector = Icons.Default.DeleteOutline,
-                    contentDescription = "Delete conversation",
+                    contentDescription = "Delete prompt",
                     tint = Color(0xFFA46A83),
                     modifier = Modifier.size(22.dp)
                 )

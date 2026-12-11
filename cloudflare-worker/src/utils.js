@@ -105,6 +105,7 @@ export function redactSecrets(input, env = {}) {
     env?.ZOMATO_PARTNER_API_KEY,
     env?.GOOGLE_PLACES_API_KEY,
     env?.ACCOUNT_TOKEN_ENCRYPTION_KEY,
+    env?.AUDIO_RELAY_TOKEN_SECRET,
     env?.SUPABASE_SECRET_KEY,
     env?.SUPABASE_SERVICE_ROLE_KEY,
     env?.SUPABASE_PUBLISHABLE_KEY,
@@ -125,8 +126,8 @@ export function redactSecrets(input, env = {}) {
     .replace(/sbp_[0-9A-Za-z_-]{16,}/g, "[REDACTED_SUPABASE_TOKEN]")
     .replace(/postgresql:\/\/[^\s"']+/gi, "[REDACTED_DB_URL]")
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[REDACTED]")
-    .replace(/([?&](?:key|token)=)[^&\s"']+/gi, "$1[REDACTED]")
-    .replace(/("(?:access_token|refresh_token|code_verifier|client_secret|deviceSecret|apifyToken|supabaseSecretKey)"\s*:\s*")[^"]+"/gi, '$1[REDACTED]"');
+    .replace(/([?&](?:key|token|ticket|secret)=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/("(?:access_token|refresh_token|code_verifier|client_secret|deviceSecret|deviceToken|wsTicket|receiverToken|transmitterToken|apifyToken|supabaseSecretKey)"\s*:\s*")[^"]+"/gi, '$1[REDACTED]"');
 }
 
 export async function fetchWithTimeout(

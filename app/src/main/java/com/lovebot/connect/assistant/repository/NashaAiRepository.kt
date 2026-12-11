@@ -8,6 +8,9 @@ import com.lovebot.connect.assistant.model.DeviceActionCommand
 import com.lovebot.connect.assistant.model.MessageRole
 import com.lovebot.connect.assistant.model.RichAssistantPayload
 import com.lovebot.connect.assistant.network.NashaAiApiService
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 
 sealed interface NashaAiResult {
     data class Success(
@@ -19,6 +22,19 @@ sealed interface NashaAiResult {
         val userMessage: String,
         val cause: NashaAiApiService.ApiError
     ) : NashaAiResult
+}
+
+sealed interface NashaAiStreamResult {
+    data class Delta(val text: String) : NashaAiStreamResult
+    data class Completed(
+        val reply: String,
+        val deviceAction: DeviceActionCommand? = null,
+        val richPayload: RichAssistantPayload? = null
+    ) : NashaAiStreamResult
+    data class Error(
+        val userMessage: String,
+        val cause: NashaAiApiService.ApiError
+    ) : NashaAiStreamResult
 }
 
 interface AssistantRepository {
@@ -51,6 +67,47 @@ interface AssistantRepository {
         memoryContext: String,
         profileId: String
     ): NashaAiResult = sendMessage(message, sessionHistory, memoryContext)
+
+    /**
+     * Sends the latest spoken message with explicit [languageName] and [languageTag].
+     */
+    suspend fun sendMessage(
+        message: String,
+        sessionHistory: List<AssistantMessage>,
+        memoryContext: String,
+        profileId: String,
+        languageName: String,
+        languageTag: String
+    ): NashaAiResult = sendMessage(message, sessionHistory, memoryContext, profileId)
+
+    /**
+     * Streams AI response deltas incrementally so TTS synthesis can start on the very first
+     * sentence without waiting for the entire response.
+     */
+    fun sendMessageStreaming(
+        message: String,
+        sessionHistory: List<AssistantMessage> = emptyList(),
+        memoryContext: String = "",
+        profileId: String = "",
+        languageName: String = "",
+        languageTag: String = ""
+    ): Flow<NashaAiStreamResult> = flow {
+        when (val result = sendMessage(message, sessionHistory, memoryContext, profileId, languageName, languageTag)) {
+            is NashaAiResult.Success -> emit(
+                NashaAiStreamResult.Completed(
+                    reply = result.reply,
+                    deviceAction = result.deviceAction,
+                    richPayload = result.richPayload
+                )
+            )
+            is NashaAiResult.Error -> emit(
+                NashaAiStreamResult.Error(
+                    userMessage = result.userMessage,
+                    cause = result.cause
+                )
+            )
+        }
+    }
 }
 
 class NashaAiRepository(
@@ -61,19 +118,28 @@ class NashaAiRepository(
     override suspend fun sendMessage(
         message: String,
         sessionHistory: List<AssistantMessage>
-    ): NashaAiResult = sendMessage(message, sessionHistory, "", "")
+    ): NashaAiResult = sendMessage(message, sessionHistory, "", "", "", "")
 
     override suspend fun sendMessage(
         message: String,
         sessionHistory: List<AssistantMessage>,
         memoryContext: String
-    ): NashaAiResult = sendMessage(message, sessionHistory, memoryContext, "")
+    ): NashaAiResult = sendMessage(message, sessionHistory, memoryContext, "", "", "")
 
     override suspend fun sendMessage(
         message: String,
         sessionHistory: List<AssistantMessage>,
         memoryContext: String,
         profileId: String
+    ): NashaAiResult = sendMessage(message, sessionHistory, memoryContext, profileId, "", "")
+
+    override suspend fun sendMessage(
+        message: String,
+        sessionHistory: List<AssistantMessage>,
+        memoryContext: String,
+        profileId: String,
+        languageName: String,
+        languageTag: String
     ): NashaAiResult {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) {
@@ -90,25 +156,17 @@ class NashaAiRepository(
             )
         }
 
-        val priorMessages = if (
-            sessionHistory.lastOrNull()?.role == MessageRole.USER &&
-            sessionHistory.lastOrNull()?.text?.trim() == trimmed
+        val historyTurns = buildHistoryTurns(sessionHistory, trimmed)
+        return when (
+            val outcome = apiService.sendMessage(
+                message = trimmed,
+                history = historyTurns,
+                memory = memoryContext,
+                profileId = profileId,
+                language = languageName,
+                languageTag = languageTag
+            )
         ) {
-            sessionHistory.dropLast(1)
-        } else {
-            sessionHistory
-        }
-
-        val historyTurns = priorMessages
-            .takeLast(MAX_HISTORY_TURNS)
-            .map { msg ->
-                NashaAiApiService.ChatTurn(
-                    role = if (msg.role == MessageRole.ASSISTANT) "assistant" else "user",
-                    content = msg.text
-                )
-            }
-
-        return when (val outcome = apiService.sendMessage(trimmed, historyTurns, memoryContext, profileId)) {
             is NashaAiApiService.ApiOutcome.Success -> NashaAiResult.Success(
                 reply = outcome.reply,
                 deviceAction = outcome.deviceAction,
@@ -119,6 +177,83 @@ class NashaAiRepository(
                 cause = outcome.error
             )
         }
+    }
+
+    override fun sendMessageStreaming(
+        message: String,
+        sessionHistory: List<AssistantMessage>,
+        memoryContext: String,
+        profileId: String,
+        languageName: String,
+        languageTag: String
+    ): Flow<NashaAiStreamResult> {
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) {
+            return flow {
+                emit(
+                    NashaAiStreamResult.Error(
+                        userMessage = "I didn't catch any words. Please try speaking again.",
+                        cause = NashaAiApiService.ApiError.EmptyReply
+                    )
+                )
+            }
+        }
+        if (!isNetworkAvailable()) {
+            return flow {
+                emit(
+                    NashaAiStreamResult.Error(
+                        userMessage = "No internet connection. Check your Wi-Fi or mobile data and try again.",
+                        cause = NashaAiApiService.ApiError.NoInternet
+                    )
+                )
+            }
+        }
+
+        val historyTurns = buildHistoryTurns(sessionHistory, trimmed)
+        return apiService.sendMessageStreaming(
+            message = trimmed,
+            history = historyTurns,
+            memory = memoryContext,
+            profileId = profileId,
+            language = languageName,
+            languageTag = languageTag
+        ).map { event ->
+            when (event) {
+                is NashaAiApiService.StreamEvent.Delta -> NashaAiStreamResult.Delta(event.text)
+                is NashaAiApiService.StreamEvent.Completed -> NashaAiStreamResult.Completed(
+                    reply = event.reply,
+                    deviceAction = event.deviceAction,
+                    richPayload = event.richPayload
+                )
+                is NashaAiApiService.StreamEvent.Error -> NashaAiStreamResult.Error(
+                    userMessage = mapErrorMessage(event.error),
+                    cause = event.error
+                )
+            }
+        }
+    }
+
+    private fun buildHistoryTurns(
+        sessionHistory: List<AssistantMessage>,
+        trimmedPrompt: String
+    ): List<NashaAiApiService.ChatTurn> {
+        val priorMessages = if (
+            sessionHistory.lastOrNull()?.role == MessageRole.USER &&
+            sessionHistory.lastOrNull()?.text?.trim() == trimmedPrompt
+        ) {
+            sessionHistory.dropLast(1)
+        } else {
+            sessionHistory
+        }
+
+        return priorMessages
+            .takeLast(MAX_HISTORY_TURNS)
+            .map { msg ->
+                NashaAiApiService.ChatTurn(
+                    role = if (msg.role == MessageRole.ASSISTANT) "assistant" else "user",
+                    content = msg.text
+                )
+            }
     }
 
     companion object {

@@ -1,6 +1,7 @@
 package com.lovebot.connect.assistant.model
 
 import com.lovebot.connect.RobotExpression
+import com.lovebot.connect.assistant.control.WhatsAppQuickAction
 
 enum class AssistantPhase {
     IDLE,
@@ -62,6 +63,8 @@ data class VoiceSettings(
     val selectedVoiceId: String = "kokoro_af_heart",
     val selectedVoiceName: String = "Nasha Female (Heart)",
     val selectedVoiceEngine: String = "kokoro",
+    val selectedVoiceModelPath: String = "",
+    val selectedSpeakerId: Int = 0,
     val voiceEffect: String = "natural",
     val ttsServerUrl: String = "https://nasha-ai.navaneethakrishnan0307.workers.dev",
     val esp32AudioSyncEnabled: Boolean = false,
@@ -113,7 +116,8 @@ data class DeviceActionCommand(
     val date: String? = null,
     val time: String? = null,
     val appName: String? = null,
-    val enabled: Boolean? = null
+    val enabled: Boolean? = null,
+    val isGroup: Boolean? = null
 )
 
 data class VoiceAssistantUiState(
@@ -131,6 +135,8 @@ data class VoiceAssistantUiState(
     val voiceSettings: VoiceSettings = VoiceSettings(),
     val isSendingRequest: Boolean = false,
     val pendingContactsPermissionAction: DeviceActionCommand? = null,
+    val pendingWhatsAppContactsPermission: Boolean = false,
+    val whatsappQuickActions: List<WhatsAppQuickAction> = emptyList(),
     val activeBookingState: AssistedBookingState? = null,
     val pendingProviderReturnVerification: ProviderActionLink? = null
 )

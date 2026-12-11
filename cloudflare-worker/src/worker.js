@@ -40,16 +40,21 @@ import { createShoppingService } from "./services/shoppingService.js";
 import { createSupabaseRepository } from "./services/supabaseRepository.js";
 import { createTrainService } from "./services/trainService.js";
 import { createVoiceService } from "./services/voiceService.js";
+import { buildLanguageInstruction, resolveLanguageConfig } from "./services/languageSupport.js";
 import { createAdvancedTools } from "./tools/advancedTools.js";
 import { createBasicTools } from "./tools/basicTools.js";
+import { handleAudioRelayRequest } from "./audioRelayApi.js";
+import { AudioRelay } from "./audioRelayDO.js";
 import { redactSecrets } from "./utils.js";
+
+export { AudioRelay };
 
 const MAX_MESSAGE_LENGTH = 4000;
 
 export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-LoveBot-Profile-Id, X-LoveBot-Device-Secret, X-Admin-Token, X-LoveBot-Token, Authorization",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, X-LoveBot-Profile-Id, X-LoveBot-Device-Secret, X-LoveBot-Device-Id, X-LoveBot-Device-Token, X-Audio-Session-Id, X-Audio-Ws-Ticket, X-Admin-Token, X-LoveBot-Token, Authorization",
   "Access-Control-Expose-Headers": "X-Voice-Id, X-Audio-Sample-Rate, X-LoveBot-Reply"
 };
 
@@ -90,6 +95,33 @@ export function createWorkerHandler({
       const url = new URL(request.url, "https://worker.local");
       const pathname = url.pathname.replace(/\/+$/, "") || "/";
       const waitUntil = typeof ctx?.waitUntil === "function" ? ctx.waitUntil.bind(ctx) : null;
+
+      if (
+        pathname === "/audio/pair" ||
+        pathname === "/audio/session/create" ||
+        pathname === "/audio/session/join" ||
+        pathname === "/audio/connect"
+      ) {
+        const activeAccountStore =
+          accountStore ||
+          createAccountConnectionStore({
+            kv: env?.USER_PREFERENCES_KV || null,
+            env,
+            nowProvider
+          });
+        const relayResponse = await handleAudioRelayRequest({
+          request,
+          url,
+          pathname,
+          env,
+          accountStore: activeAccountStore,
+          corsHeaders: CORS_HEADERS,
+          nowProvider
+        });
+        if (relayResponse) {
+          return relayResponse;
+        }
+      }
 
       if (
         pathname === "/health" ||
@@ -236,13 +268,21 @@ export function createWorkerHandler({
               { status: 400, headers: CORS_HEADERS }
             );
           }
+          const storedVoicePrefs = await activeVoiceService.getVoicePreferences(auth.profileId).catch(() => null);
+          const langConfig = resolveLanguageConfig(
+            parsedBody?.languageTag ||
+              parsedBody?.language ||
+              storedVoicePrefs?.languageName ||
+              "en-US"
+          );
+          const langInstruction = buildLanguageInstruction(langConfig);
           const aiRunner = createAiRunner(env, fetchImpl);
           const aiResp = await aiRunner.run(DEFAULT_MODEL, {
             messages: [
               {
                 role: "system",
                 content:
-                  "You are LoveBot, a friendly tiny AI companion. Reply concisely in plain spoken English (1-3 short sentences, no emojis or markdown)."
+                  `You are LoveBot, a friendly tiny AI companion. ${langInstruction || "Reply concisely in plain spoken English"} (1-3 short sentences, no emojis or markdown).`
               },
               { role: "user", content: msgText }
             ],
@@ -261,7 +301,7 @@ export function createWorkerHandler({
             voiceEffect: parsedBody?.voiceEffect,
             pitch: parsedBody?.pitch,
             speed: parsedBody?.speed,
-            language: parsedBody?.language || "en-US",
+            language: langConfig.tag,
             format: parsedBody?.format || "pcm",
             targetSampleRate: parsedBody?.targetSampleRate ?? 16000,
             normalize: true,
@@ -1063,6 +1103,14 @@ export function createWorkerHandler({
 
       const todayIso = nowProvider().toISOString().slice(0, 10);
       const requestStartMs = Date.now();
+      const explicitLanguage =
+        (typeof body.languageTag === "string" && body.languageTag.trim()) ||
+        (typeof body.language === "string" && body.language.trim()) ||
+        (typeof body.languageName === "string" && body.languageName.trim()) ||
+        "";
+      const wantsStream =
+        body.stream === true ||
+        (request.headers.get("Accept") || "").toLowerCase().includes("text/event-stream");
       let AI = null;
 
       try {
@@ -1078,18 +1126,36 @@ export function createWorkerHandler({
           matchedBasicToolNames.length === 0 ? detectClearTier2ToolNames(message, history) : [];
         const explicitFoodLocation = extractIndianLocationFromText(message);
 
-        const [prefs, activeFoodLocStatus] = await Promise.all([
+        const voicePrefsPromise =
+          !explicitLanguage && profileId !== "default" && env?.USER_PREFERENCES_KV
+            ? createVoiceService({
+                kv: env.USER_PREFERENCES_KV,
+                env,
+                fetchImpl,
+                nowProvider
+              })
+                .getVoicePreferences(profileId)
+                .catch(() => null)
+            : Promise.resolve(null);
+
+        const [prefs, activeFoodLocStatus, syncedVoicePrefs] = await Promise.all([
           activePreferenceStore.getPreferences(profileId).catch(() => ({})),
           activePreferenceStore
             .getFoodLocation(profileId)
-            .catch(() => ({ valid: false, expired: false, record: null }))
+            .catch(() => ({ valid: false, expired: false, record: null })),
+          voicePrefsPromise
         ]);
+
+        const langConfig = resolveLanguageConfig(
+          explicitLanguage || syncedVoicePrefs?.languageName || "en-US"
+        );
 
         const cacheDescriptor = await buildResponseCacheDescriptor({
           message,
           history,
           memory,
           profileId,
+          language: langConfig.tag,
           matchedBasicToolNames,
           matchedLifestyleToolNames,
           prefs,
@@ -1098,13 +1164,38 @@ export function createWorkerHandler({
           todayIso
         });
 
+        const buildSseHeaders = (extra = {}) => ({
+          ...CORS_HEADERS,
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Nasha-Language": langConfig.tag,
+          ...extra
+        });
+
+        const formatSseEvent = (eventName, payload) =>
+          `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+
         if (cacheDescriptor.cacheable && activeCache) {
           try {
             const cachedPayload = await activeCache.get("response", cacheDescriptor.key);
             if (cachedPayload && typeof cachedPayload.reply === "string") {
+              if (wantsStream) {
+                const sseBody =
+                  formatSseEvent("delta", { delta: cachedPayload.reply }) +
+                  formatSseEvent("done", cachedPayload);
+                return new Response(sseBody, {
+                  headers: buildSseHeaders({
+                    "X-Nasha-Cache": "HIT",
+                    "X-Nasha-Cache-Layer": "response",
+                    "X-Nasha-Cache-Scope": cacheDescriptor.scope
+                  })
+                });
+              }
               return Response.json(cachedPayload, {
                 headers: {
                   ...CORS_HEADERS,
+                  "X-Nasha-Language": langConfig.tag,
                   "X-Nasha-Cache": "HIT",
                   "X-Nasha-Cache-Layer": "response",
                   "X-Nasha-Cache-Scope": cacheDescriptor.scope
@@ -1127,7 +1218,7 @@ export function createWorkerHandler({
           profileId
         });
 
-        const {
+        const finalizeRouterResult = async ({
           reply,
           deviceAction,
           deviceActions,
@@ -1136,11 +1227,158 @@ export function createWorkerHandler({
           providerInfo,
           executedTools,
           updatedFoodLocation
-        } = await runHybridRouterFn({
+        }) => {
+          const responsePayload = {
+            reply,
+            ...(deviceAction ? { deviceAction, deviceActions } : {}),
+            ...(richPayload ? { richPayload } : {})
+          };
+
+          const ttlMs = resolveResponseCacheTtlMs({
+            matchedBasicToolNames,
+            routeInfo,
+            executedTools,
+            deviceAction,
+            lifestyleTtls
+          });
+
+          let finalCacheDescriptor = cacheDescriptor;
+          if (
+            !finalCacheDescriptor.cacheable &&
+            finalCacheDescriptor.deferPostSaveLifestyleKey &&
+            updatedFoodLocation &&
+            ttlMs > 0
+          ) {
+            finalCacheDescriptor = await buildResponseCacheDescriptor({
+              message,
+              history,
+              memory,
+              profileId,
+              language: langConfig.tag,
+              matchedBasicToolNames,
+              matchedLifestyleToolNames,
+              prefs,
+              foodLocation: updatedFoodLocation,
+              explicitFoodLocation: updatedFoodLocation,
+              todayIso
+            });
+          }
+
+          if (finalCacheDescriptor.cacheable && ttlMs > 0 && activeCache) {
+            try {
+              await activeCache.set(
+                "response",
+                finalCacheDescriptor.key,
+                responsePayload,
+                ttlMs,
+                waitUntil
+              );
+            } catch {
+              // Gracefully ignore cache write failure
+            }
+          }
+
+          if (providerInfo) {
+            console.log(
+              JSON.stringify({
+                aiRequestSummary: {
+                  selectedProvider: providerInfo.selectedProvider,
+                  primaryOutcome: providerInfo.primaryOutcome,
+                  backupActivated: providerInfo.backupActivated,
+                  fallbackReason: providerInfo.fallbackReason,
+                  model: providerInfo.model,
+                  httpStatus: providerInfo.httpStatus,
+                  language: langConfig.tag,
+                  latencyMs: Date.now() - requestStartMs
+                }
+              })
+            );
+          }
+
+          return { responsePayload, ttlMs, finalCacheDescriptor };
+        };
+
+        if (wantsStream) {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            async start(controller) {
+              const sendEvent = (eventName, payload) => {
+                try {
+                  controller.enqueue(encoder.encode(formatSseEvent(eventName, payload)));
+                } catch {
+                  // Stream already closed by client
+                }
+              };
+
+              try {
+                const routerRes = await runHybridRouterFn({
+                  message,
+                  history,
+                  memory,
+                  profileId,
+                  language: langConfig.name,
+                  languageTag: langConfig.tag,
+                  preferenceStore: activePreferenceStore,
+                  prefetchedPrefs: prefs,
+                  prefetchedFoodLocStatus: activeFoodLocStatus,
+                  AI,
+                  model: DEFAULT_MODEL,
+                  basicTools: BASIC_TOOLS,
+                  advancedTools: ADVANCED_TOOLS,
+                  nowProvider,
+                  cache: activeCache,
+                  waitUntil,
+                  onTextDelta: (delta) => {
+                    if (delta) {
+                      sendEvent("delta", { delta });
+                    }
+                  }
+                });
+
+                if (!routerRes?.reply) {
+                  sendEvent("error", { error: "No response received from Gemma" });
+                  controller.close();
+                  return;
+                }
+
+                if (!routerRes.streamedText) {
+                  sendEvent("delta", { delta: routerRes.reply });
+                }
+
+                const { responsePayload } = await finalizeRouterResult(routerRes);
+                sendEvent("done", responsePayload);
+                controller.close();
+              } catch (error) {
+                const upstream =
+                  error instanceof UpstreamAiError
+                    ? error
+                    : error?.cause instanceof UpstreamAiError
+                      ? error.cause
+                      : null;
+                const safeMessage = redactSecrets(
+                  upstream?.message || error?.message || "Worker request failed",
+                  env
+                );
+                sendEvent("error", { error: safeMessage });
+                try {
+                  controller.close();
+                } catch {
+                  // Ignore close error
+                }
+              }
+            }
+          });
+
+          return new Response(stream, { headers: buildSseHeaders() });
+        }
+
+        const routerRes = await runHybridRouterFn({
           message,
           history,
           memory,
           profileId,
+          language: langConfig.name,
+          languageTag: langConfig.tag,
           preferenceStore: activePreferenceStore,
           prefetchedPrefs: prefs,
           prefetchedFoodLocStatus: activeFoodLocStatus,
@@ -1153,6 +1391,8 @@ export function createWorkerHandler({
           waitUntil
         });
 
+        const { reply, routeInfo, providerInfo } = routerRes;
+
         if (!reply) {
           return Response.json(
             { error: "No response received from Gemma" },
@@ -1160,74 +1400,12 @@ export function createWorkerHandler({
           );
         }
 
-        const responsePayload = {
-          reply,
-          ...(deviceAction ? { deviceAction, deviceActions } : {}),
-          ...(richPayload ? { richPayload } : {})
-        };
-
-        const ttlMs = resolveResponseCacheTtlMs({
-          matchedBasicToolNames,
-          routeInfo,
-          executedTools,
-          deviceAction,
-          lifestyleTtls
-        });
-
-        let finalCacheDescriptor = cacheDescriptor;
-        if (
-          !finalCacheDescriptor.cacheable &&
-          finalCacheDescriptor.deferPostSaveLifestyleKey &&
-          updatedFoodLocation &&
-          ttlMs > 0
-        ) {
-          finalCacheDescriptor = await buildResponseCacheDescriptor({
-            message,
-            history,
-            memory,
-            profileId,
-            matchedBasicToolNames,
-            matchedLifestyleToolNames,
-            prefs,
-            foodLocation: updatedFoodLocation,
-            explicitFoodLocation: updatedFoodLocation,
-            todayIso
-          });
-        }
-
-        if (finalCacheDescriptor.cacheable && ttlMs > 0 && activeCache) {
-          try {
-            await activeCache.set(
-              "response",
-              finalCacheDescriptor.key,
-              responsePayload,
-              ttlMs,
-              waitUntil
-            );
-          } catch {
-            // Gracefully ignore cache write failure
-          }
-        }
-
-        if (providerInfo) {
-          console.log(
-            JSON.stringify({
-              aiRequestSummary: {
-                selectedProvider: providerInfo.selectedProvider,
-                primaryOutcome: providerInfo.primaryOutcome,
-                backupActivated: providerInfo.backupActivated,
-                fallbackReason: providerInfo.fallbackReason,
-                model: providerInfo.model,
-                httpStatus: providerInfo.httpStatus,
-                latencyMs: Date.now() - requestStartMs
-              }
-            })
-          );
-        }
+        const { responsePayload, ttlMs, finalCacheDescriptor } = await finalizeRouterResult(routerRes);
 
         return Response.json(responsePayload, {
           headers: {
             ...CORS_HEADERS,
+            "X-Nasha-Language": langConfig.tag,
             "X-Nasha-Cache":
               finalCacheDescriptor.cacheable && ttlMs > 0 ? "MISS" : "BYPASS",
             ...(finalCacheDescriptor.scope

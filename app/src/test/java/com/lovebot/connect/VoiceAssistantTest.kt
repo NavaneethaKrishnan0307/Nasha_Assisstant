@@ -13,15 +13,22 @@ import com.lovebot.connect.assistant.network.NashaAiApiService
 import com.lovebot.connect.assistant.repository.AssistantRepository
 import com.lovebot.connect.assistant.repository.NashaAiRepository
 import com.lovebot.connect.assistant.repository.NashaAiResult
+import com.lovebot.connect.assistant.repository.NashaAiStreamResult
 import com.lovebot.connect.assistant.viewmodel.VoiceAssistantViewModel
 import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
 import com.lovebot.connect.assistant.voice.SpeechCallbacks
+import com.lovebot.connect.assistant.voice.SpeechChunker
 import com.lovebot.connect.assistant.voice.SpeechClient
+import com.lovebot.connect.assistant.voice.StreamingTtsSession
 import com.lovebot.connect.assistant.voice.TtsClient
 import com.lovebot.connect.assistant.voice.VoiceSettingsProvider
 import com.lovebot.connect.assistant.voice.cleanBotSpeechText
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -734,8 +741,8 @@ class VoiceAssistantTest {
     }
 
     @Test
-    fun cleanBotSpeechText_stripsSlashesStarsOperatorsUrlsAndNonEnglish() {
-        val raw = "**Amazon India**: ₹1,299 (20% off) | [Buy](https://www.amazon.in/dp/B0123) - AC/Non-AC 2*3+4=10 <tag> #deal @home வணக்கம் नमस्ते 🤖"
+    fun cleanBotSpeechText_stripsSymbolsAndUrlsWhilePreservingMultilingualScripts() {
+        val raw = "**Amazon India**: ₹1,299 (20% off) | [Buy](https://www.amazon.in/dp/B0123) - AC/Non-AC 2*3+4=10 <tag> #deal @home வணக்கம் नमस्ते こんにちは 안녕하세요 你好 مرحبا Привет 🤖"
         val cleaned = cleanBotSpeechText(raw)
 
         assertTrue(cleaned.contains("Amazon India"))
@@ -754,14 +761,243 @@ class VoiceAssistantTest {
         assertFalse(cleaned.contains("@"))
         assertFalse(cleaned.contains("https"))
         assertFalse(cleaned.contains("🤖"))
-        assertFalse(cleaned.contains("வணக்கம்"))
-        assertFalse(cleaned.contains("नमस्ते"))
-        assertTrue(cleaned.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in ".,?!': \n\r\t" })
+        assertTrue("Tamil script must be preserved", cleaned.contains("வணக்கம்"))
+        assertTrue("Hindi script must be preserved", cleaned.contains("नमस्ते"))
+        assertTrue("Japanese script must be preserved", cleaned.contains("こんにちは"))
+        assertTrue("Korean script must be preserved", cleaned.contains("안녕하세요"))
+        assertTrue("Chinese script must be preserved", cleaned.contains("你好"))
+        assertTrue("Arabic script must be preserved", cleaned.contains("مرحبا"))
+        assertTrue("Russian script must be preserved", cleaned.contains("Привет"))
     }
 
     @Test
-    fun cleanBotSpeechText_returnsEmptyWhenOnlySymbolsOrNonEnglish() {
-        assertEquals("", cleanBotSpeechText("/ * + = - < > | ~ ^ _ # @ & % 🤖 வணக்கம்"))
+    fun cleanBotSpeechText_returnsEmptyWhenOnlySymbolsOrEmojis() {
+        assertEquals("", cleanBotSpeechText("/ * + = - < > | ~ ^ _ # @ & % 🤖"))
+    }
+
+    @Test
+    fun speechChunker_emitsFirstSentenceImmediatelyAndHandlesMultilingualScripts() {
+        val chunker = SpeechChunker()
+        assertTrue(chunker.append("Hello friend").isEmpty())
+        val first = chunker.append("! How ").toList()
+        assertEquals(listOf("Hello friend!"), first)
+        assertTrue(chunker.append("is pi 3.14 ").isEmpty())
+        val second = chunker.append("today? Great.").toList()
+        assertEquals(listOf("How is pi 3.14 today?"), second)
+        val tail = chunker.flush()
+        assertEquals(listOf("Great."), tail)
+
+        // Japanese & Tamil CJK/Indic chunking
+        val jaChunks = SpeechChunker.chunkAll("こんにちは！今日の天気はとてもいいですね。明日も晴れます。")
+        assertTrue("Expected multiple Japanese chunks, got $jaChunks", jaChunks.size >= 2)
+        assertTrue(jaChunks[0].contains("こんにちは！"))
+
+        val taChunks = SpeechChunker.chunkAll("வணக்கம்! இன்று வானிலை நன்றாக உள்ளது. நாளை மழை பெய்யலாம்.")
+        assertTrue("Expected multiple Tamil chunks, got $taChunks", taChunks.size >= 2)
+        assertTrue(taChunks[0].contains("வணக்கம்!"))
+    }
+
+    @Test
+    fun apiService_sendMessageStreamingParsesSseDeltasAndDoneWithLanguageParams() = runTest {
+        val server = MockWebServer()
+        val sseBody = buildString {
+            append("event: delta\n")
+            append("""data: {"text":"こんにちは！"}""").append("\n\n")
+            append("event: delta\n")
+            append("""data: {"text":"元気ですか？"}""").append("\n\n")
+            append("event: done\n")
+            append("""data: {"reply":"こんにちは！元気ですか？","languageTag":"ja-JP"}""").append("\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(sseBody)
+        )
+        server.start()
+
+        try {
+            val api = NashaAiApiService(endpointUrl = server.url("/").toString())
+            val events = api.sendMessageStreaming(
+                message = "Hello",
+                language = "Japanese",
+                languageTag = "ja-JP"
+            ).toList()
+
+            assertEquals(3, events.size)
+            assertEquals("こんにちは！", (events[0] as NashaAiApiService.StreamEvent.Delta).text)
+            assertEquals("元気ですか？", (events[1] as NashaAiApiService.StreamEvent.Delta).text)
+            assertEquals("こんにちは！元気ですか？", (events[2] as NashaAiApiService.StreamEvent.Completed).reply)
+
+            val recorded = server.takeRequest()
+            assertTrue(recorded.getHeader("Accept")?.contains("text/event-stream") == true)
+            val sentJson = JSONObject(recorded.body.readUtf8())
+            assertTrue(sentJson.getBoolean("stream"))
+            assertEquals("Japanese", sentJson.getString("language"))
+            assertEquals("ja-JP", sentJson.getString("languageTag"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun apiService_sendMessageStreamingParsesWorkerDeltaPayloadKeyAndFeedsSpeechChunker() = runTest {
+        val server = MockWebServer()
+        val sseBody = buildString {
+            append("event: delta\n")
+            append("""data: {"delta":"Hey Captain, "}""").append("\n\n")
+            append("event: delta\n")
+            append("""data: {"delta":"I am right here with you! "}""").append("\n\n")
+            append("event: delta\n")
+            append("""data: {"delta":"What shall we do next?"}""").append("\n\n")
+            append("event: done\n")
+            append("""data: {"reply":"Hey Captain, I am right here with you! What shall we do next?","model":"gemini"}""").append("\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(sseBody)
+        )
+        server.start()
+
+        try {
+            val api = NashaAiApiService(endpointUrl = server.url("/").toString())
+            val chunker = SpeechChunker()
+            val emittedChunksBeforeDone = mutableListOf<String>()
+            var completedReply = ""
+
+            api.sendMessageStreaming(
+                message = "Hi",
+                language = "English (US)",
+                languageTag = "en-US"
+            ).collect { event ->
+                when (event) {
+                    is NashaAiApiService.StreamEvent.Delta -> {
+                        emittedChunksBeforeDone.addAll(chunker.append(event.text))
+                    }
+                    is NashaAiApiService.StreamEvent.Completed -> {
+                        completedReply = event.reply
+                    }
+                    is NashaAiApiService.StreamEvent.Error -> {
+                        throw AssertionError("Unexpected error: ${event.error}")
+                    }
+                }
+            }
+
+            assertTrue(
+                "Expected opening phrase to reach TTS chunker before done event, got $emittedChunksBeforeDone",
+                emittedChunksBeforeDone.isNotEmpty()
+            )
+            assertEquals("Hey Captain, I am right here with you!", emittedChunksBeforeDone.first())
+            val remaining = chunker.flush()
+            assertEquals(listOf("What shall we do next?"), remaining)
+            assertEquals("Hey Captain, I am right here with you! What shall we do next?", completedReply)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun viewModel_streamsFirstSentenceToTtsBeforeAiResponseCompletesAndSupportsInterrupt() = runTest {
+        val releaseSecondPart = CompletableDeferred<Unit>()
+        var capturedLangName = ""
+        var capturedLangTag = ""
+        val streamingRepo = object : AssistantRepository {
+            override suspend fun sendMessage(
+                message: String,
+                sessionHistory: List<AssistantMessage>
+            ): NashaAiResult = NashaAiResult.Success("unused")
+
+            override fun sendMessageStreaming(
+                message: String,
+                sessionHistory: List<AssistantMessage>,
+                memoryContext: String,
+                profileId: String,
+                languageName: String,
+                languageTag: String
+            ): Flow<NashaAiStreamResult> = flow {
+                capturedLangName = languageName
+                capturedLangTag = languageTag
+                emit(NashaAiStreamResult.Delta("First sentence arrives immediately! "))
+                releaseSecondPart.await()
+                emit(NashaAiStreamResult.Delta("Second sentence arrives later."))
+                emit(NashaAiStreamResult.Completed("First sentence arrives immediately! Second sentence arrives later."))
+            }
+        }
+
+        val streamedChunks = mutableListOf<String>()
+        var sessionCancelled = false
+        var finishCalled = false
+
+        val streamingTts = object : TtsClient {
+            override fun initialize(onReady: (Boolean) -> Unit) = onReady(true)
+            override fun speak(
+                text: String,
+                settings: VoiceSettings,
+                onStart: () -> Unit,
+                onDone: () -> Unit,
+                onError: (String) -> Unit
+            ) = Unit
+
+            override fun startStreamingSession(
+                settings: VoiceSettings,
+                onStart: () -> Unit,
+                onDone: () -> Unit,
+                onError: (String) -> Unit
+            ): StreamingTtsSession {
+                return object : StreamingTtsSession {
+                    override fun enqueueChunk(chunkText: String) {
+                        streamedChunks.add(chunkText)
+                        if (streamedChunks.size == 1) {
+                            onStart()
+                        }
+                    }
+
+                    override fun finishInput() {
+                        finishCalled = true
+                    }
+
+                    override fun cancel() {
+                        sessionCancelled = true
+                    }
+                }
+            }
+
+            override fun stop() = Unit
+            override fun shutdown() = Unit
+        }
+
+        val viewModel = VoiceAssistantViewModel(
+            repository = streamingRepo,
+            voiceSettingsProvider = FakeVoiceSettingsProvider(
+                VoiceSettings(languageName = "Japanese", languageTag = "ja-JP")
+            ),
+            speechClient = FakeSpeechClient(),
+            ttsClient = streamingTts,
+            happyResetDelayMs = 0L
+        )
+
+        viewModel.submitUserPrompt("Tell me a story")
+        testScheduler.runCurrent()
+
+        // First chunk MUST already be in TTS and speaking while LLM stream is still awaiting second part!
+        assertEquals("Japanese", capturedLangName)
+        assertEquals("ja-JP", capturedLangTag)
+        assertEquals(listOf("First sentence arrives immediately!"), streamedChunks)
+        assertFalse(finishCalled)
+        assertEquals(AssistantPhase.SPEAKING, viewModel.uiState.value.phase)
+        assertEquals(RobotExpression.SPEAKING, viewModel.uiState.value.robotExpression)
+
+        // Interrupt mid-stream -> cancels TTS session & stops cleanly
+        viewModel.stopSpeaking()
+        assertTrue(sessionCancelled)
+        assertEquals(AssistantPhase.IDLE, viewModel.uiState.value.phase)
+
+        releaseSecondPart.complete(Unit)
+        advanceUntilIdle()
+        // Interruption must prevent remaining chunks from being enqueued
+        assertEquals(1, streamedChunks.size)
     }
 
     @Test

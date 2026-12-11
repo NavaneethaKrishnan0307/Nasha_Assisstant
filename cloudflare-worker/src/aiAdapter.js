@@ -1,6 +1,8 @@
 import {
   callGeminiGenerateContent,
+  callGeminiStreamGenerateContent,
   DEFAULT_GEMINI_MODEL,
+  parseSseEventsFromStream,
   resolveGeminiModel
 } from "./geminiProvider.js";
 import {
@@ -702,6 +704,280 @@ export function createCompatibleAiRunner(
     };
   }
 
+  async function collectCloudflareSseStream(stream, onDelta) {
+    let fullText = "";
+    const toolCallsByIndex = new Map();
+    let suppressedAsToolCall = false;
+    let guardBuffer = "";
+    const TOOL_PREFIX = "<|tool_call>";
+
+    const emitSafeText = async (piece) => {
+      if (!piece || suppressedAsToolCall) return;
+      fullText += piece;
+      guardBuffer += piece;
+
+      if (guardBuffer.includes(TOOL_PREFIX) || guardBuffer.includes("<|")) {
+        if (guardBuffer.includes(TOOL_PREFIX)) {
+          suppressedAsToolCall = true;
+          guardBuffer = "";
+          return;
+        }
+        // Wait if buffer ends with a partial '<|' or '<|tool_call>' prefix
+        const ltIdx = guardBuffer.lastIndexOf("<");
+        if (ltIdx >= 0) {
+          const tail = guardBuffer.slice(ltIdx);
+          if (TOOL_PREFIX.startsWith(tail)) {
+            const safeHead = guardBuffer.slice(0, ltIdx);
+            guardBuffer = tail;
+            if (safeHead) {
+              await onDelta?.(safeHead);
+            }
+            return;
+          }
+        }
+      }
+
+      const toEmit = guardBuffer;
+      guardBuffer = "";
+      if (toEmit) {
+        await onDelta?.(toEmit);
+      }
+    };
+
+    await parseSseEventsFromStream(stream, async (rawData) => {
+      let chunk;
+      try {
+        chunk = JSON.parse(rawData);
+      } catch {
+        return;
+      }
+
+      const choice = chunk?.choices?.[0];
+      const delta = choice?.delta;
+      if (Array.isArray(delta?.tool_calls)) {
+        suppressedAsToolCall = true;
+        guardBuffer = "";
+        for (const tc of delta.tool_calls) {
+          const idx = typeof tc?.index === "number" ? tc.index : 0;
+          const existing = toolCallsByIndex.get(idx) || { name: "", argStr: "" };
+          if (tc.function?.name) existing.name += tc.function.name;
+          else if (tc.name) existing.name += tc.name;
+          if (typeof tc.function?.arguments === "string") {
+            existing.argStr += tc.function.arguments;
+          } else if (tc.function?.arguments && typeof tc.function.arguments === "object") {
+            existing.argObj = tc.function.arguments;
+          }
+          toolCallsByIndex.set(idx, existing);
+        }
+      }
+
+      const textPiece =
+        typeof chunk?.response === "string"
+          ? chunk.response
+          : typeof delta?.content === "string"
+            ? delta.content
+            : typeof choice?.message?.content === "string"
+              ? choice.message.content
+              : "";
+      if (textPiece) {
+        await emitSafeText(textPiece);
+      }
+    });
+
+    if (guardBuffer && !suppressedAsToolCall) {
+      await onDelta?.(guardBuffer);
+      guardBuffer = "";
+    }
+
+    if (toolCallsByIndex.size > 0) {
+      const normalizedCalls = [];
+      for (const entry of toolCallsByIndex.values()) {
+        if (!entry.name) continue;
+        normalizedCalls.push({
+          name: entry.name.trim(),
+          arguments: sanitizeToolArguments(entry.argObj ?? entry.argStr)
+        });
+      }
+      return { response: "", tool_calls: normalizedCalls };
+    }
+
+    return normalizeWorkersAiResponse({ response: fullText });
+  }
+
+  async function streamCloudflarePrimary(
+    model,
+    normalizedMessages,
+    effectiveTools,
+    input,
+    requestedMaxTokens,
+    onDelta
+  ) {
+    const cfMessages = stripProviderOnlyFieldsForCloudflare(normalizedMessages);
+    const payload = {
+      messages: cfMessages,
+      stream: true,
+      chat_template_kwargs: {
+        enable_thinking: false,
+        ...(input.chat_template_kwargs || {})
+      }
+    };
+
+    if (effectiveTools.length > 0) {
+      payload.tools = effectiveTools;
+    }
+    if (typeof input.temperature === "number") {
+      payload.temperature = input.temperature;
+    }
+    if (requestedMaxTokens !== null) {
+      payload.max_tokens = requestedMaxTokens;
+    }
+
+    let rawResult;
+    let httpStatus = 200;
+
+    if (env?.AI && typeof env.AI.run === "function") {
+      try {
+        rawResult = await env.AI.run(model, payload);
+      } catch (error) {
+        const isQuota = isQuotaLimitError(error);
+        const extractedStatus = extractHttpStatus(error);
+        const isTimeout = error?.name === "TimeoutError";
+        const isAuth =
+          !isQuota &&
+          (extractedStatus === 401 ||
+            extractedStatus === 403 ||
+            AUTH_TEXT_PATTERN.test(error?.message || ""));
+        throw new UpstreamAiError(
+          `Workers AI binding failed: ${redactSecrets(error?.message || "Unknown error", env)}`,
+          {
+            status: 502,
+            upstreamStatus: extractedStatus,
+            details: redactSecrets(error?.message || "Unknown error", env),
+            code: isQuota
+              ? "QUOTA_EXCEEDED"
+              : isAuth
+                ? "AUTH_ERROR"
+                : isTimeout
+                  ? "TIMEOUT_ERROR"
+                  : "WORKERS_AI_ERROR",
+            isQuotaError: isQuota,
+            provider: "cloudflare"
+          }
+        );
+      }
+
+      if (rawResult && typeof rawResult.getReader === "function") {
+        const normalized = await collectCloudflareSseStream(rawResult, onDelta);
+        return { normalized, httpStatus };
+      }
+      if (rawResult?.body && typeof rawResult.body.getReader === "function") {
+        const normalized = await collectCloudflareSseStream(rawResult.body, onDelta);
+        return { normalized, httpStatus: rawResult.status || 200 };
+      }
+      const normalized = normalizeWorkersAiResponse(rawResult);
+      if (normalized.tool_calls.length === 0 && normalized.response) {
+        await onDelta?.(normalized.response);
+      }
+      return { normalized, httpStatus };
+    }
+
+    if (env?.Nasha_Assistant) {
+      const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
+        accountId
+      )}/ai/run/${model}`;
+
+      let response;
+      try {
+        response = await fetchWithTimeout(
+          url,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${env.Nasha_Assistant}`,
+              "Content-Type": "application/json",
+              Accept: "text/event-stream"
+            },
+            body: JSON.stringify(payload)
+          },
+          timeoutMs,
+          fetchImpl
+        );
+      } catch (error) {
+        const isTimeout = error?.name === "TimeoutError";
+        throw new UpstreamAiError(
+          `Gemma API request failed: ${redactSecrets(error?.message || "Network error", env)}`,
+          {
+            status: 502,
+            details: redactSecrets(error?.message || "Network error", env),
+            code: isTimeout ? "TIMEOUT_ERROR" : "NETWORK_ERROR",
+            provider: "cloudflare"
+          }
+        );
+      }
+
+      httpStatus = response.status;
+      const contentType = (response.headers?.get("Content-Type") || "").toLowerCase();
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        const details = {
+          upstream_status: response.status,
+          errors: data?.errors || data?.messages || data || null
+        };
+        const isQuota = isQuotaLimitError({ details, upstreamStatus: response.status });
+        const isAuth = !isQuota && (response.status === 401 || response.status === 403);
+        const isRateLimit = !isQuota && response.status === 429;
+        throw new UpstreamAiError("Gemma API request failed", {
+          status: 502,
+          details,
+          upstreamStatus: response.status,
+          code: isQuota
+            ? "QUOTA_EXCEEDED"
+            : isAuth
+              ? "AUTH_ERROR"
+              : isRateLimit
+                ? "RATE_LIMITED"
+                : "UPSTREAM_AI_ERROR",
+          isQuotaError: isQuota,
+          provider: "cloudflare"
+        });
+      }
+
+      if (contentType.includes("text/event-stream") && response.body?.getReader) {
+        const normalized = await collectCloudflareSseStream(response.body, onDelta);
+        return { normalized, httpStatus };
+      }
+
+      const data = await response.json().catch(() => null);
+      if (!data?.success) {
+        const details = {
+          upstream_status: response.status,
+          errors: data?.errors || data?.messages || data || null
+        };
+        throw new UpstreamAiError("Gemma API request failed", {
+          status: 502,
+          details,
+          upstreamStatus: response.status,
+          code: "UPSTREAM_AI_ERROR",
+          provider: "cloudflare"
+        });
+      }
+      const normalized = normalizeWorkersAiResponse(data.result);
+      if (normalized.tool_calls.length === 0 && normalized.response) {
+        await onDelta?.(normalized.response);
+      }
+      return { normalized, httpStatus };
+    }
+
+    throw new UpstreamAiError(
+      "Neither Workers AI binding (env.AI) nor env.Nasha_Assistant secret is configured",
+      {
+        status: 500,
+        code: "CONFIG_ERROR",
+        provider: "cloudflare"
+      }
+    );
+  }
+
   return {
     getProviderInfo() {
       return {
@@ -712,6 +988,153 @@ export function createCompatibleAiRunner(
             : providerState.primaryModel,
         calls: providerState.calls.slice()
       };
+    },
+
+    async runStream(model, input = {}, onDelta = null) {
+      const normalizedMessages = normalizeMessagesForGemma4(
+        Array.isArray(input.messages) ? input.messages : []
+      );
+      const hasToolHistory = normalizedMessages.some((m) => m?.role === "tool");
+
+      let effectiveTools = [];
+      if (!input.forceNoTools) {
+        if (Array.isArray(input.tools) && input.tools.length > 0) {
+          effectiveTools = input.tools;
+          lastToolsForToolConversation = input.tools;
+        } else if (
+          hasToolHistory &&
+          Array.isArray(lastToolsForToolConversation) &&
+          lastToolsForToolConversation.length > 0
+        ) {
+          effectiveTools = lastToolsForToolConversation;
+        }
+      }
+
+      const requestedMaxTokens =
+        input.max_tokens === null
+          ? null
+          : typeof input.max_tokens === "number" &&
+              Number.isFinite(input.max_tokens) &&
+              input.max_tokens > 0
+            ? Math.round(input.max_tokens)
+            : typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0
+              ? Math.round(maxTokens)
+              : null;
+
+      const effectiveModel =
+        activeProvider === "google_ai_studio" ? geminiModel : model;
+      const cacheKey = `${activeProvider}\0${effectiveModel}\0${requestedMaxTokens ?? ""}\0${JSON.stringify(normalizedMessages)}`;
+      if (!input.tools && noToolResponseCache.has(cacheKey)) {
+        return noToolResponseCache.get(cacheKey);
+      }
+
+      let emittedAnyDelta = false;
+      const wrappedDelta = async (chunk) => {
+        if (!chunk) return;
+        emittedAnyDelta = true;
+        await onDelta?.(chunk);
+      };
+
+      if (activeProvider === "cloudflare") {
+        providerState.primaryModel = model;
+        const cfStartMs = Date.now();
+        try {
+          const { normalized, httpStatus } = await streamCloudflarePrimary(
+            model,
+            normalizedMessages,
+            effectiveTools,
+            input,
+            requestedMaxTokens,
+            wrappedDelta
+          );
+          const latencyMs = Date.now() - cfStartMs;
+          providerState.primaryOutcome = "success";
+          providerState.primaryHttpStatus = httpStatus;
+          providerState.httpStatus = httpStatus;
+          providerState.totalLatencyMs += latencyMs;
+          providerState.calls.push({
+            provider: "cloudflare",
+            model,
+            outcome: "success",
+            httpStatus,
+            latencyMs
+          });
+          if (normalized.tool_calls.length === 0 && normalized.response) {
+            noToolResponseCache.set(cacheKey, normalized);
+          }
+          return normalized;
+        } catch (cfError) {
+          const latencyMs = Date.now() - cfStartMs;
+          const classification = classifyCloudflareAiError(cfError);
+          providerState.primaryOutcome = "failure";
+          providerState.primaryHttpStatus = classification.upstreamStatus;
+          providerState.httpStatus = classification.upstreamStatus;
+          providerState.totalLatencyMs += latencyMs;
+          providerState.calls.push({
+            provider: "cloudflare",
+            model,
+            outcome: "failure",
+            httpStatus: classification.upstreamStatus,
+            latencyMs,
+            errorCode: cfError?.code || classification.category
+          });
+          if (emittedAnyDelta || !classification.fallbackEligible || !hasGeminiKey) {
+            throw cfError;
+          }
+          activeProvider = "google_ai_studio";
+          providerState.selectedProvider = "google_ai_studio";
+          providerState.backupActivated = true;
+          providerState.fallbackReason = classification.reason;
+        }
+      }
+
+      const geminiCacheKey = `google_ai_studio\0${geminiModel}\0${requestedMaxTokens ?? ""}\0${JSON.stringify(normalizedMessages)}`;
+      if (!input.tools && noToolResponseCache.has(geminiCacheKey)) {
+        return noToolResponseCache.get(geminiCacheKey);
+      }
+
+      const geminiStartMs = Date.now();
+      try {
+        const { normalized, httpStatus } = await callGeminiStreamGenerateContent({
+          apiKey: env.GEMINI_API_KEY,
+          model: geminiModel,
+          messages: normalizedMessages,
+          tools: effectiveTools,
+          temperature: input.temperature,
+          maxTokens: requestedMaxTokens,
+          fetchImpl,
+          timeoutMs,
+          env,
+          onDelta: wrappedDelta
+        });
+        const latencyMs = Date.now() - geminiStartMs;
+        providerState.httpStatus = httpStatus;
+        providerState.totalLatencyMs += latencyMs;
+        providerState.calls.push({
+          provider: "google_ai_studio",
+          model: geminiModel,
+          outcome: "success",
+          httpStatus,
+          latencyMs
+        });
+        if (normalized.tool_calls.length === 0 && normalized.response) {
+          noToolResponseCache.set(geminiCacheKey, normalized);
+        }
+        return normalized;
+      } catch (geminiError) {
+        const latencyMs = Date.now() - geminiStartMs;
+        providerState.httpStatus = geminiError?.upstreamStatus || 502;
+        providerState.totalLatencyMs += latencyMs;
+        providerState.calls.push({
+          provider: "google_ai_studio",
+          model: geminiModel,
+          outcome: "failure",
+          httpStatus: geminiError?.upstreamStatus || null,
+          latencyMs,
+          errorCode: geminiError?.code || "BACKUP_ERROR"
+        });
+        throw geminiError;
+      }
     },
 
     async run(model, input = {}) {

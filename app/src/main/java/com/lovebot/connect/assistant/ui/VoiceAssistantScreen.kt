@@ -18,6 +18,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +38,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -176,8 +178,8 @@ fun VoiceAssistantScreen(
         viewModel.onContactsPermissionResult(granted)
     }
 
-    LaunchedEffect(uiState.pendingContactsPermissionAction) {
-        if (uiState.pendingContactsPermissionAction != null) {
+    LaunchedEffect(uiState.pendingContactsPermissionAction, uiState.pendingWhatsAppContactsPermission) {
+        if (uiState.pendingContactsPermissionAction != null || uiState.pendingWhatsAppContactsPermission) {
             contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
         }
     }
@@ -296,7 +298,7 @@ private fun VoiceAssistantContent(
     val borderColor = if (isDarkMode) Color(0xFF483A5D) else Color(0xFFE2D6F5)
 
     val listState = rememberLazyListState()
-    LaunchedEffect(uiState.messages.size) {
+    LaunchedEffect(uiState.messages.size, uiState.messages.lastOrNull()?.text?.length) {
         if (uiState.messages.isNotEmpty()) {
             listState.animateScrollToItem(uiState.messages.lastIndex)
         }
@@ -599,6 +601,50 @@ private fun VoiceAssistantContent(
                 onConfirmCompleted = { onConfirmProviderBooking(true) },
                 onDismissNotCompleted = { onConfirmProviderBooking(false) }
             )
+        }
+
+        if (uiState.whatsappQuickActions.isNotEmpty() && !uiState.isSendingRequest) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                uiState.whatsappQuickActions.forEach { action ->
+                    if (action.isPrimary) {
+                        Button(
+                            onClick = { onSendPrompt(action.promptText) },
+                            shape = RoundedCornerShape(18.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = primaryColor,
+                                contentColor = if (isDarkMode) Color(0xFF241934) else Color.White
+                            )
+                        ) {
+                            Text(
+                                text = action.label,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { onSendPrompt(action.promptText) },
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, primaryColor.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = action.label,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = primaryColor
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(8.dp))

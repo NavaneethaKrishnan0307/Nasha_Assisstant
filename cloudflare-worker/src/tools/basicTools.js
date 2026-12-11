@@ -645,6 +645,10 @@ export function createBasicTools({
         enabled: {
           type: "boolean",
           description: "Flashlight state: true=on, false=off, omit=toggle"
+        },
+        isGroup: {
+          type: "boolean",
+          description: "True when sending a WhatsApp message to a WhatsApp group"
         }
       }
     },
@@ -728,6 +732,7 @@ export function createBasicTools({
         const phoneNumber = coerceOptionalString(args?.phoneNumber);
         const contactName = coerceOptionalString(args?.contactName);
         const messageText = coerceOptionalString(args?.messageText);
+        const isGroup = typeof args?.isGroup === "boolean" ? args.isGroup : null;
         if (!phoneNumber && !contactName && !messageText) {
           return {
             ok: false,
@@ -742,7 +747,8 @@ export function createBasicTools({
             type: action,
             ...(phoneNumber ? { phoneNumber } : {}),
             ...(contactName ? { contactName } : {}),
-            ...(messageText ? { messageText } : {})
+            ...(messageText ? { messageText } : {}),
+            ...(isGroup !== null ? { isGroup } : {})
           }
         };
       }

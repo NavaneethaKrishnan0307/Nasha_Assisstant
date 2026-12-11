@@ -18,6 +18,10 @@ import {
   alignSpokenReplyWithRichPayload,
   extractRichPayloadFromToolOutputs
 } from "./services/verification.js";
+import {
+  buildLanguageInstruction,
+  resolveLanguageConfig
+} from "./services/languageSupport.js";
 import { coerceOptionalString, stripMarkdownForVoice } from "./utils.js";
 
 export const VOICE_SYSTEM_PROMPT = [
@@ -103,7 +107,7 @@ const DEVICE_ACTION_POSITIVE_PATTERNS = [
   /\bwake\s+me\s+up\s+at\b/i,
   /\b(?:set|start|create)\s+(?:an?\s+)?(?:countdown\s+)?timer\b/i,
   /^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+(?:lovebot|nasha)[,\s]+)?(?:call|dial|phone|ring)\s+(?!me\b|you\b|this\b|that\b|it\b|back\b|out\b|off\b|for\b|on\b|in\b)[a-z0-9+][a-z0-9\s+.-]{1,35}$/i,
-  /\b(?:send\s+(?:a\s+|an\s+)?(?:whatsapp|sms|text)\b|whatsapp\s+(?!is\b|was\b|works\b|meaning\b)[a-z0-9+]+\b|(?:send|text)\s+[a-z0-9+]+\s+(?:on\s+whatsapp|via\s+sms|saying|that)\b)/i,
+  /\b(?:send\s+(?:a\s+|an\s+)?(?:whatsapp|sms|text)\b|whatsapp\s+(?!is\b|was\b|works\b|meaning\b)[a-z0-9+]+\b|(?:send|text|message)\s+(?!an?\s+(?:email|mail)\b).+?\s+to\s+(?!me\b|us\b|you\b)[a-z0-9+][a-z0-9\s.+&-]{0,35}(?:\s+on\s+whatsapp|\s+via\s+sms|\s+group\b)?|(?:send|text)\s+[a-z0-9+]+\s+(?:on\s+whatsapp|via\s+sms|saying|that)\b)/i,
   /\b(?:remind\s+me\s+(?:to|at|on|in|tomorrow|today)|(?:set|add|create|schedule)\s+(?:a\s+|an\s+)?(?:calendar\s+)?(?:reminder|event|meeting|appointment))\b/i,
   /^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+(?:lovebot|nasha)[,\s]+)?(?:open|launch)\s+(?!the\s+webpage|a\s+webpage|a\s+technical\s+article|an?\s+article|https?:\/\/|the\s+url|the\s+link|the\s+website|the\s+booking|official\s+booking|booking\s+page|provider\s+page|ticket\s+page|movie\s+booking|train\s+booking|bus\s+booking|zomato\s+page)[a-z0-9][a-z0-9\s.+&-]{1,30}(?:\s+app)?$/i,
   /\b(?:turn|switch)\s+(?:on|off)\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash|wi-?fi|bluetooth)\b/i,
@@ -279,6 +283,9 @@ const WIKI_EXPLICIT_INTENT_PATTERN =
 
 const STATIC_GENERAL_KNOWLEDGE_PATTERN =
   /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:explain\s+(?:how|what|why|the|java|python|oop|photosynthesis|gravity|mitosis|inheritance)|what\s+(?:is|are)\s+(?:the\s+)?(?:difference\s+between|capital\s+of|formula\s+for|photosynthesis)\b|who\s+(?:was|were)\s+(?:the\s+)?(?:first|second|third|former|founder|inventor)\b)/i;
+
+const CONVERSATIONAL_GREETING_PATTERN =
+  /^(?:hello|hi|hey|hii+|heyy+|yo|hola|namaste|vanakkam|konnichiwa|ohayo|good\s+(?:morning|afternoon|evening|night)|thank\s+you|thanks|bye|goodbye|see\s+you|who\s+are\s+you)[!.,?\s]*$/i;
 
 const SHORT_FOLLOW_UP_PATTERN =
   /^(?:what\s+about|how\s+about|and\s+(?:what\s+about|for|in|under)|any\s+(?:other|more|cheaper|alternative)|for\s+(?:office|college|party|wedding|casual|dry|oily|sensitive|men|women)|under\s+(?:₹|rs\.?|inr|\$)?\s*\d+)\b/i;
@@ -1355,7 +1362,21 @@ export function createHybridTrimFunction({
       return directAdvanced;
     }
 
-    // Clear static general-knowledge questions answer directly without unnecessary chooseTool/webSearch round-trip
+    // Clear static general-knowledge questions or simple greetings answer directly without chooseTool/webSearch
+    if (
+      CONVERSATIONAL_GREETING_PATTERN.test(String(userMessage || "").trim()) &&
+      !REALTIME_SEARCH_INTENT_PATTERN.test(userMessage) &&
+      !EXPLICIT_URL_PATTERN.test(userMessage)
+    ) {
+      onRouteSelected?.({
+        tier: "CONVERSATIONAL_DIRECT",
+        toolNames: [],
+        trimCacheHit: false,
+        autoTrimSkipped: true
+      });
+      return [];
+    }
+
     if (
       (HISTORICAL_OR_STATIC_OFFICE_GUARD.test(userMessage) ||
         STATIC_GENERAL_KNOWLEDGE_PATTERN.test(String(userMessage || "").trim())) &&
@@ -2516,6 +2537,8 @@ export async function runHybridRouter({
   history = [],
   memory = "",
   profileId = "default",
+  language = "English (US)",
+  languageTag = "",
   preferenceStore = null,
   prefetchedPrefs = null,
   prefetchedFoodLocStatus = null,
@@ -2527,10 +2550,13 @@ export async function runHybridRouter({
   runWithToolsFn = runWithTools,
   autoTrimToolsFn = autoTrimTools,
   cache = null,
-  waitUntil = null
+  waitUntil = null,
+  onTextDelta = null
 }) {
   const activePreferenceStore = preferenceStore || createPreferenceStore({ nowProvider });
   const safeHistory = sanitizeConversationHistory(history);
+  const langInfo = resolveLanguageConfig(languageTag || language);
+  const languageInstruction = buildLanguageInstruction(langInfo);
 
   // Mandatory Indian State/City Food Location Gate + 28-Day Expiry Enforcement
   const explicitFoodLocation = extractIndianLocationFromText(message);
@@ -2585,7 +2611,8 @@ export async function runHybridRouter({
               trimCacheHit: false,
               locationExpired: Boolean(foodLocStatus.expired)
             },
-            executedTools: []
+            executedTools: [],
+            streamedText: false
           };
         }
       }
@@ -2595,7 +2622,14 @@ export async function runHybridRouter({
     await activePreferenceStore.clearPendingFoodPrompt(profileId);
   }
 
-  // Optimization 3A: Direct execution for deterministic single-intent requests (0 Gemma calls)
+  let streamedAnyText = false;
+  const emitDelta = async (chunk) => {
+    if (!chunk || typeof onTextDelta !== "function") return;
+    streamedAnyText = true;
+    await onTextDelta(chunk);
+  };
+
+  // Optimization 3A: Direct execution for deterministic single-intent requests (0 Gemma calls for English; localized fast-path for non-English)
   if (!isFoodReq && !isReplyToFoodLocationPrompt) {
     const directResult = await tryExecuteDeterministicDirect({
       message: effectiveMessage,
@@ -2605,8 +2639,45 @@ export async function runHybridRouter({
       advancedTools
     });
     if (directResult) {
+      if (!langInfo.isEnglish && AI && (typeof AI.runStream === "function" || typeof AI.run === "function")) {
+        try {
+          const translateMessages = [
+            {
+              role: "system",
+              content: `${languageInstruction} Deliver the verified answer concisely for text-to-speech with no markdown, keeping all numbers and facts exact.`
+            },
+            {
+              role: "user",
+              content: `User asked: "${effectiveMessage}"\nVerified answer: "${directResult.reply}"\nReply naturally in ${langInfo.name}:`
+            }
+          ];
+          const localizedRes =
+            typeof onTextDelta === "function" && typeof AI.runStream === "function"
+              ? await AI.runStream(model, { messages: translateMessages, forceNoTools: true, max_tokens: 220 }, emitDelta)
+              : await AI.run(model, { messages: translateMessages, forceNoTools: true, max_tokens: 220 });
+          const localizedText = stripMarkdownForVoice(
+            localizedRes?.response ?? localizedRes?.choices?.[0]?.message?.content ?? ""
+          );
+          if (localizedText) {
+            const alignedLocalized = alignSpokenReplyWithRichPayload(localizedText, directResult.richPayload);
+            console.log(JSON.stringify({ routerDecision: directResult.routeInfo }));
+            return {
+              ...directResult,
+              reply: alignedLocalized,
+              rawReply: localizedText,
+              providerInfo: typeof AI?.getProviderInfo === "function" ? AI.getProviderInfo() : null,
+              streamedText: streamedAnyText
+            };
+          }
+        } catch {
+          // Fall back to deterministic verified reply if localization call fails
+        }
+      }
       console.log(JSON.stringify({ routerDecision: directResult.routeInfo }));
-      return directResult;
+      return {
+        ...directResult,
+        streamedText: false
+      };
     }
   }
 
@@ -2656,7 +2727,15 @@ export async function runHybridRouter({
   );
   const prefSection = prefSummary ? ` Saved preferences: ${prefSummary}.` : "";
 
-  const systemPrompt = `Today is ${todayIso}.${memorySection}${prefSection} ${VOICE_SYSTEM_PROMPT}`;
+  const systemPrompt = [
+    `Today is ${todayIso}.`,
+    languageInstruction,
+    memorySection.trim(),
+    prefSection.trim(),
+    VOICE_SYSTEM_PROMPT
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   const messages = [
     { role: "system", content: systemPrompt },
@@ -2684,7 +2763,25 @@ export async function runHybridRouter({
                 : isTrimCall
                   ? 150
                   : targetMaxTokens;
+            const hasTools = Array.isArray(input.tools) && input.tools.length > 0;
+            const hasToolResults =
+              Array.isArray(input.messages) && input.messages.some((m) => m?.role === "tool");
+            const canStreamFinal =
+              !isTrimCall &&
+              typeof onTextDelta === "function" &&
+              typeof AI.runStream === "function" &&
+              (!hasTools || hasToolResults || input.forceNoTools === true);
             try {
+              if (canStreamFinal) {
+                return await AI.runStream(
+                  targetModel,
+                  {
+                    ...input,
+                    max_tokens: resolvedMaxTokens
+                  },
+                  emitDelta
+                );
+              }
               return await AI.run(targetModel, {
                 ...input,
                 max_tokens: resolvedMaxTokens
@@ -2762,6 +2859,7 @@ export async function runHybridRouter({
       return {
         ...quotaFallback,
         providerInfo: typeof AI?.getProviderInfo === "function" ? AI.getProviderInfo() : null,
+        streamedText: false,
         ...(updatedFoodLocation ? { updatedFoodLocation } : {})
       };
     }
@@ -2848,6 +2946,7 @@ export async function runHybridRouter({
       ok: entry.output?.ok !== false,
       incomplete: entry.output?.liveSearchStatus === "failed"
     })),
+    streamedText: streamedAnyText,
     ...(richPayload ? { richPayload } : {}),
     ...(updatedFoodLocation ? { updatedFoodLocation } : {}),
     ...(deviceActions.length > 0 ? { deviceAction: deviceActions[0], deviceActions } : {})

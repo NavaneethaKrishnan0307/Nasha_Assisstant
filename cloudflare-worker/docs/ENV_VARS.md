@@ -45,11 +45,19 @@ All API keys and tokens MUST stay on the Cloudflare Worker backend (`wrangler se
 | `SUPABASE_ACCESS_TOKEN` | Local Only | — | Personal access token (`sbp_...`) for Supabase Management API / CLI migrations |
 | `ADMIN_DASHBOARD_TOKEN` | Secret | — | Optional bearer/header token (`X-Admin-Token`) to protect `/api/supabase/*` management write endpoints |
 
-## 5. Wrangler CLI Setup
+## 5. Cloudflare Internet Audio Relay (Durable Objects)
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `AUDIO_RELAY_TOKEN_SECRET` | Secret | — | 32+ char HMAC-SHA256 signing secret for short-lived WebSocket tickets (`npx wrangler secret put AUDIO_RELAY_TOKEN_SECRET`; never expose in Android or firmware source) |
+| `ACCOUNT_TOKEN_ENCRYPTION_KEY` | Secret | — | Existing account encryption key (used as secondary fallback only if `AUDIO_RELAY_TOKEN_SECRET` is unset) |
+
+## 6. Wrangler CLI Setup
 
 ```powershell
 cd C:\Users\navan\AndroidStudioProjects\LoveBotConnect\cloudflare-worker
 npx wrangler secret put APIFY_API_TOKEN
+npx wrangler secret put AUDIO_RELAY_TOKEN_SECRET
 npx wrangler secret put SUPABASE_URL
 npx wrangler secret put SUPABASE_PUBLISHABLE_KEY
 npx wrangler secret put SUPABASE_SECRET_KEY

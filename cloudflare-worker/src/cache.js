@@ -1,3 +1,5 @@
+import { resolveLanguageConfig } from "./services/languageSupport.js";
+
 const DEFAULT_MAX_ENTRIES = 500;
 const EDGE_CACHE_ORIGIN = "https://nasha-cache.internal/v1";
 
@@ -259,6 +261,7 @@ export async function buildResponseCacheDescriptor({
   history = [],
   memory = "",
   profileId = "default",
+  language = "en-US",
   matchedBasicToolNames = [],
   matchedLifestyleToolNames = [],
   prefs = null,
@@ -270,6 +273,7 @@ export async function buildResponseCacheDescriptor({
   if (!normalizedMessage || message.length > 500) {
     return { cacheable: false, key: null };
   }
+  const languageKey = resolveLanguageConfig(language).key;
 
   const wordCount = normalizedMessage.split(" ").filter(Boolean).length;
   const lifestyleToolSet = new Set(
@@ -320,7 +324,8 @@ export async function buildResponseCacheDescriptor({
 
     const lifestyleDigest = await sha256Hex(
       JSON.stringify({
-        v: 1,
+        v: 2,
+        language: languageKey,
         profileId: String(profileId || "default"),
         prefsUpdatedAt: prefs?.updatedAt || "",
         foodLocationSavedAtMs: foodLocation?.savedAtMs || 0,
@@ -333,7 +338,7 @@ export async function buildResponseCacheDescriptor({
       cacheable: true,
       scope: "lifestyle",
       lifestyleTools: cacheableLifestyleTools,
-      key: `lifestyle\0${todayIso}\0${lifestyleDigest}`
+      key: `lifestyle\0${languageKey}\0${todayIso}\0${lifestyleDigest}`
     };
   }
 
@@ -366,12 +371,13 @@ export async function buildResponseCacheDescriptor({
     return {
       cacheable: true,
       scope: "shared",
-      key: `shared\0v3\0${datePart}\0${normalizedMessage}`
+      key: `shared\0v4\0${languageKey}\0${datePart}\0${normalizedMessage}`
     };
   }
 
   const sessionDigest = await sha256Hex(
     JSON.stringify({
+      language: languageKey,
       profileId,
       prefsUpdatedAt: prefs?.updatedAt || "",
       foodLocationSavedAtMs: foodLocation?.savedAtMs || 0,
@@ -383,7 +389,7 @@ export async function buildResponseCacheDescriptor({
   return {
     cacheable: true,
     scope: "session",
-    key: `session\0v3\0${datePart}\0${sessionDigest}\0${normalizedMessage}`
+    key: `session\0v4\0${languageKey}\0${datePart}\0${sessionDigest}\0${normalizedMessage}`
   };
 }
 
