@@ -365,6 +365,11 @@ export function createProductSearchService({
       collectedAt: data.collectedAt,
       source: data.source,
       verificationStatus: comparison.verificationStatus,
+      // Drives the Android comparison card (image / MRP / discount / Open).
+      richPayload: {
+        priceComparison: { ...comparison, query },
+        lastCheckedAt: comparison.lastCheckedAt
+      },
       message:
         `${items.length} live exact match${items.length === 1 ? "" : "es"} for "${query}"` +
         `${namedPlatform ? ` on ${PRODUCT_PLATFORM_LABELS[namedPlatform]}` : " across the product platforms"}` +
@@ -481,6 +486,8 @@ export function createProductSearchService({
         await kv.put(`purchase:${profileId}:${purchaseId}`, JSON.stringify(record), {
           expirationTtl: 15 * 60
         });
+        // Pointer so a plain "yes" in the next turn can find this cart.
+        await kv.put(`purchasePending:${profileId}`, purchaseId, { expirationTtl: 15 * 60 });
       } catch {
         // Confirmation still works for this response; it just cannot be
         // resumed later.
@@ -511,6 +518,25 @@ export function createProductSearchService({
         botCompletesPayment: false,
         note: `Payment is completed on ${PRODUCT_PLATFORM_LABELS[platform]}. LoveBot never pays for you.`
       },
+      // Rich payload: the cart card + the explicit confirmation prompt.
+      richPayload: {
+        cartSummary: {
+          items: normalizeCartSummaryItems(cart).map((item) => ({
+            ...item,
+            platform: PRODUCT_PLATFORM_LABELS[platform]
+          })),
+          totalText: cart.totalText || null,
+          cartUrl,
+          purchaseId,
+          provider: PRODUCT_PLATFORM_LABELS[platform]
+        },
+        providerAction: {
+          label: `Open ${PRODUCT_PLATFORM_LABELS[platform]} cart`,
+          url: cartUrl,
+          provider: PRODUCT_PLATFORM_LABELS[platform],
+          autoOpen: false
+        }
+      },
       collectedAt: cart.collectedAt || nowProvider().toISOString(),
       message: `Added to the ${PRODUCT_PLATFORM_LABELS[platform]} cart. Review the summary and say Yes to open the official checkout page.`
     };
@@ -525,8 +551,15 @@ export function createProductSearchService({
         message: "Nothing has been paid. Say Yes only when you are ready to open the provider's payment page."
       };
     }
-    const purchaseId = coerceOptionalString(args.purchaseId);
+    let purchaseId = coerceOptionalString(args.purchaseId);
     let record = null;
+    if (kv && !purchaseId) {
+      try {
+        purchaseId = coerceOptionalString(await kv.get(`purchasePending:${profileId}`));
+      } catch {
+        purchaseId = null;
+      }
+    }
     if (kv && purchaseId) {
       try {
         const raw = await kv.get(`purchase:${profileId}:${purchaseId}`);
@@ -560,6 +593,15 @@ export function createProductSearchService({
           `Tap Checkout and pay in ${record.platformLabel}`
         ],
         note: `${record.platformLabel} generates its own payment page. LoveBot never pays and cannot confirm a payment it did not see.`
+      },
+      // Android opens this in a Custom Tab only after the explicit Yes.
+      richPayload: {
+        providerAction: {
+          label: `Open ${record.platformLabel} checkout`,
+          url: record.cartUrl,
+          provider: record.platformLabel,
+          autoOpen: false
+        }
       },
       message: `Open the official ${record.platformLabel} cart to complete payment.`
     };

@@ -620,6 +620,23 @@ test("Live information detection routes live affairs/tech/sports/finance questio
     "searchProductPrices"
   ]);
 
+  // The Android "Order this" prompt carries the exact product URL, but it is
+  // a cart action — not a page fetch.
+  assert.deepEqual(
+    detectClearTier2ToolNames(
+      "Place the order for Pintola High Protein Oats 1 kg on Zepto at price ₹449\nhttps://www.zeptonow.com/product/pintola-oats/p1"
+    ),
+    ["prepareProductPurchase"]
+  );
+  // A bare "yes" is only a purchase confirm right after a cart summary.
+  assert.deepEqual(
+    detectClearTier2ToolNames("Yes", [
+      { role: "assistant", content: "Added to the Zepto cart. Say Yes to open the official checkout page." }
+    ]),
+    ["confirmProductPurchase"]
+  );
+  assert.deepEqual(detectClearTier2ToolNames("Yes", []), []);
+
   assert.deepEqual(
     detectClearTier2ToolNames("What is the current USD to INR exchange rate?"),
     ["convertCurrency"]

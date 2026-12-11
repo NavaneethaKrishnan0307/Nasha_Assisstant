@@ -182,6 +182,14 @@ test("prepare -> confirm only yields the official cart URL after explicit confir
   assert.equal(confirmed.ok, true);
   assert.equal(confirmed.paymentUrl, "https://zepto.com/cart");
   assert.equal(confirmed.paymentHandoff.botCompletesPayment, false);
+  // Android opens this only after the explicit Yes.
+  assert.equal(confirmed.richPayload.providerAction.url, "https://zepto.com/cart");
+
+  // A later bare "yes" (no purchaseId in the message) resolves through the
+  // pending pointer instead of failing.
+  const resumed = await service.confirmProductPurchase({ confirmed: true });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.platformKey, "zepto");
 });
 
 test("cart add refusal (price changed) is surfaced and nothing is added", async () => {

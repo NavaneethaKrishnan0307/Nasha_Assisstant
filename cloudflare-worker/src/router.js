@@ -769,6 +769,47 @@ function matchDirectAdvancedToolNames(
     return [...matched];
   }
 
+  // 1b. Single-product live price lookup. "What is the price of Pintola
+  // protein oats" is a product question, not a generic web search. No
+  // platform named -> all five product platforms (Blinkit/Instamart/Zepto/
+  // Amazon/Flipkart); a named platform is passed through so only that site
+  // is searched. Placed before the generic URL branch and before the grocery
+  // comparison so a named platform still uses the unified exact-match search.
+  if (
+    PRODUCT_PRICE_PATTERN.test(text) &&
+    !/\b(?:compare|comparison|cheapest|lowest\s+price)\b/i.test(text) &&
+    !MOVIE_INTENT_PATTERN.test(text) &&
+    !TRAIN_INTENT_PATTERN.test(text) &&
+    !BUS_INTENT_PATTERN.test(text) &&
+    !ZOMATO_DELIVERY_PATTERN.test(text) &&
+    !/\b(?:recipes?|calories?|doctor|petrol|diesel|gold\s+rate|flight|hotel|cab)\b/i.test(text)
+  ) {
+    matched.add("searchProductPrices");
+    return [...matched];
+  }
+
+  // 1c. Order the product the user just selected (cart add + confirmation).
+  // Must precede the generic URL branch: the Android "Order this" prompt
+  // carries the exact product URL, but it is a cart action, not a fetch.
+  if (PLACE_ORDER_PATTERN.test(text) && !/\b(?:ticket|bus|train|movie|cinema)\b/i.test(text)) {
+    matched.add("prepareProductPurchase");
+    return [...matched];
+  }
+
+  // 1d. "Yes" after a cart summary opens the provider's official checkout.
+  // Only when the recent conversation actually asked for confirmation, so a
+  // bare "yes" is never treated as a purchase out of context.
+  const recentlyPreparedPurchase = (Array.isArray(history) ? history : [])
+    .slice(-4)
+    .some((m) => /purchaseid|cart summary|reply yes|official .{0,20}checkout|confirm the new summary/i.test(String(m?.content || "")));
+  if (
+    recentlyPreparedPurchase &&
+    /^\s*(?:yes|yeah|yep|ok(?:ay)?|confirm|proceed|do it)\b[\s.!]*$/i.test(text)
+  ) {
+    matched.add("confirmProductPurchase");
+    return [...matched];
+  }
+
   if (wantsWebpageBrowse) {
     matched.add("fetchWebpage");
     if (!hasExplicitUrl || needsSearchBackupWithUrl) {
@@ -872,31 +913,6 @@ function matchDirectAdvancedToolNames(
     if (hasMyntra) matched.add("searchMyntraProducts");
     if (hasMeesho) matched.add("searchMeeshoProducts");
     if (matched.size === 0) matched.add("compareProductPrices");
-    return [...matched];
-  }
-
-  // 1b. Single-product live price lookup. "What is the price of Pintola
-  // protein oats" is a product question, not a generic web search. No
-  // platform named -> all five product platforms (Blinkit/Instamart/Zepto/
-  // Amazon/Flipkart); a named platform is passed through so only that site
-  // is searched. Placed before the grocery comparison so a named platform
-  // still uses the unified exact-match search.
-  if (
-    PRODUCT_PRICE_PATTERN.test(text) &&
-    !/\b(?:compare|comparison|cheapest|lowest\s+price)\b/i.test(text) &&
-    !MOVIE_INTENT_PATTERN.test(text) &&
-    !TRAIN_INTENT_PATTERN.test(text) &&
-    !BUS_INTENT_PATTERN.test(text) &&
-    !ZOMATO_DELIVERY_PATTERN.test(text) &&
-    !/\b(?:recipes?|calories?|doctor|petrol|diesel|gold\s+rate|flight|hotel|cab)\b/i.test(text)
-  ) {
-    matched.add("searchProductPrices");
-    return [...matched];
-  }
-
-  // 1c. Order the product the user just selected (cart add + confirmation)
-  if (PLACE_ORDER_PATTERN.test(text) && !/\b(?:ticket|bus|train|movie|cinema)\b/i.test(text)) {
-    matched.add("prepareProductPurchase");
     return [...matched];
   }
 
@@ -2006,6 +2022,31 @@ function formatLifestyleOrSearchToolOutput(name, output) {
   if (name === "searchQuickCommerce" || name === "openSelectedBus") {
     return output.message || "";
   }
+  if (name === "searchProductPrices") {
+    const items = Array.isArray(output.items) ? output.items : [];
+    if (items.length > 0) {
+      const lowest = output.richPayload?.priceComparison?.lowestVerifiedPrice || null;
+      const lead = lowest
+        ? `${lowest.productName} at ${lowest.productPrice} rupees on ${lowest.platform}`
+        : `${items[0].productName} at ${items[0].productPrice} rupees on ${items[0].platform}`;
+      const counting = output.hasMore ? "at least " : "";
+      return `I found ${counting}${items.length} live exact match${items.length === 1 ? "" : "es"} for ${output.query}. Lowest: ${lead}. Check the comparison card for images, discounts and direct product links.`;
+    }
+    return output.message || `No exact live match for ${output.query}.`;
+  }
+  if (name === "prepareProductPurchase") {
+    if (output.ok) {
+      const total = output.cartSummary?.totalText ? ` ${output.cartSummary.totalText}.` : "";
+      return `Added ${output.added?.name || output.query || "the item"} to your ${output.platform} cart.${total} Say Yes to open the official checkout page — payment happens there, not here.`;
+    }
+    return output.message || "Nothing was added to the cart.";
+  }
+  if (name === "confirmProductPurchase") {
+    if (output.ok) {
+      return `Opening the official ${output.platform} cart. Complete the payment inside ${output.platform}; I never pay and cannot confirm a payment I did not see.`;
+    }
+    return output.message || "No pending cart confirmation was found.";
+  }
   if (name === "getMissingProvidersReport") {
     return `Checked missing provider integrations: ${(output.missingPlatforms || []).map((m) => m.platform).join(", ")}.`;
   }
@@ -2446,6 +2487,10 @@ export function buildFallbackToolArgs(toolName, message) {
       ...(pincodeMatch ? { pincode: pincodeMatch[1] } : {})
     };
   }
+  if (toolName === "confirmProductPurchase") {
+    // Reaching this tool means the router saw explicit user confirmation.
+    return { confirmed: true };
+  }
   if (toolName === "prepareProductPurchase") {
     const platform = /\bblinkit\b/i.test(lower)
       ? "blinkit"
@@ -2459,9 +2504,13 @@ export function buildFallbackToolArgs(toolName, message) {
               ? "flipkart"
               : "";
     const urlMatch = String(message || "").match(/https?:\/\/\S+/);
+    const priceMatch = String(message || "").match(
+      /\bprice\s*[:=]?\s*(?:₹|rs\.?|inr)?\s*([\d,]+(?:\.\d+)?)/i
+    );
     return {
       ...(platform ? { platform } : {}),
-      ...(urlMatch ? { url: urlMatch[0] } : {})
+      ...(urlMatch ? { url: urlMatch[0] } : {}),
+      ...(priceMatch ? { price: Number(priceMatch[1].replace(/,/g, "")) } : {})
     };
   }
   if (toolName === "prepareQuickCommercePurchase") {
