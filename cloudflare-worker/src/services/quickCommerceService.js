@@ -176,7 +176,9 @@ export async function searchQuickCommerce(
               Accept: "application/json"
             }
           },
-          timeoutMs,
+          // Partner/Feed-B fetches run a real browser on the home PC and
+          // routinely take 10-30s; the stock 8s timeout aborted them all.
+          Math.max(timeoutMs, 45000),
           fetchImpl
         );
 

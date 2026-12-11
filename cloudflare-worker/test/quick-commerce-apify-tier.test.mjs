@@ -106,6 +106,37 @@ test("without partner env or actor id, quick-commerce stays honestly unavailable
   assert.equal(apifyClient.calls.length, 0, "actor must not run without a configured actor id");
 });
 
+test("slow partner/Feed-B fetch is not aborted by the stock short timeout", async () => {
+  // Feed-B (headed browser on the home PC) takes ~10-30s. The partner tier
+  // must allow that long even when the factory timeout is small.
+  const slowFetch = (url, opts = {}) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        resolve(
+          new Response(
+            JSON.stringify({
+              items: [{ name: "Amul Taaza Milk 500 ml", price: 30, mrp: 32, url: "https://www.zeptonow.com/x" }]
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }, 1200);
+      opts.signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(new Error("aborted"));
+      });
+    });
+  const svc = createQuickCommerceService({
+    env: { ZEPTO_API_URL: "https://feed.partner.test/search", ZEPTO_API_KEY: "k" },
+    timeoutMs: 50,
+    fetchImpl: slowFetch,
+    nowProvider
+  });
+  const res = await svc.searchZeptoProducts({ query: "Amul Taaza milk 500 ml", pincode: "600100" });
+  assert.equal(res.ok, true);
+  assert.equal(res.selling_price, 30);
+});
+
 test("router: route fare query searches trains instead of stalling for a train number (TC-TRN-00)", () => {
   assert.deepEqual(
     detectClearTier2ToolNames("Trains from Chennai to Madurai tomorrow and what is the fare?"),
