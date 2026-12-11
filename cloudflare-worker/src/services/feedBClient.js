@@ -61,7 +61,7 @@ export async function fetchFeedBItems({
           Accept: "application/json"
         }
       },
-      Math.max(timeoutMs, 45000),
+      Math.max(timeoutMs, 90000),
       fetchImpl
     );
 

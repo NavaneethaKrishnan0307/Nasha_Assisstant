@@ -885,28 +885,29 @@ async def fetch_platform_items(
                     except Exception:
                         pass  # honest empty result if IRCTC blocks automation/login/captcha
                 # Give the SPA time to render live prices for this exact query.
-                # Some platforms (Instamart) render products several seconds
-                # after load, so also wait until the body carries real content.
+                # Keep waits tight: pages with analytics polling never reach
+                # networkidle, and every extra second risks Worker timeouts.
                 try:
-                    await page.wait_for_load_state("networkidle", timeout=15_000)
+                    await page.wait_for_load_state("networkidle", timeout=6_000)
                 except Exception:
-                    await page.wait_for_timeout(3_000)
+                    pass
                 try:
                     await page.wait_for_function(
                         "() => document.body && document.body.innerText && document.body.innerText.length > 500",
-                        timeout=12_000,
+                        timeout=8_000,
                     )
                 except Exception:
                     pass
-                await page.wait_for_timeout(2_000)
+                await page.wait_for_timeout(800)
                 # Lazy-rendered result lists (Amazon/Myntra) need scrolling
                 # for below-fold cards to enter the DOM.
-                for _ in range(2):
-                    try:
-                        await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
-                        await page.wait_for_timeout(1_200)
-                    except Exception:
-                        break
+                if platform in ("amazon", "myntra"):
+                    for _ in range(2):
+                        try:
+                            await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
+                            await page.wait_for_timeout(1_200)
+                        except Exception:
+                            break
                 html = await page.content()
             finally:
                 await context.close()
