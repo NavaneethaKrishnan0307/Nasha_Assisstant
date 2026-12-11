@@ -22,6 +22,25 @@ const FEED_ITEMS = {
 
 function mockFetch(url) {
   const u = String(url);
+  if (u.includes("feed.test/seatmap")) {
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          operator: "ATS Travels",
+          tripId: "55986709",
+          seats: [
+            { seatNumber: "4W", deck: "LOWER", isSleeper: false, ladiesSeat: false, price: 450, status: "AVAILABLE", row: 0, column: 1 },
+            { seatNumber: "2W", deck: "LOWER", isSleeper: false, ladiesSeat: false, price: 450, status: "OCCUPIED", row: 0, column: 0 }
+          ],
+          screenshotBase64: "ZmFrZS1zY3JlZW5zaG90",
+          screenshotMime: "image/jpeg",
+          collectedAt: "2026-12-11T10:00:00.000Z"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+  }
   if (u.includes("feed.test/cart/add")) {
     return Promise.resolve(
       new Response(
@@ -184,6 +203,44 @@ test("prepare purchase with addToCart returns cart summary and keeps payment man
   assert.equal(res.richPayload.cartSummary.totalText, "To pay ₹38");
   assert.equal(res.richPayload.cartSummary.items[0].price, 38);
   assert.match(res.message, /Added/);
+});
+
+test("bus seat layout uses Feed-B live seatmap with screenshot", async () => {
+  const byName = buildTools();
+  const res = await byName.get("getBusSeatLayout").function({
+    operator: "ATS Travels",
+    fromCity: "Chennai",
+    toCity: "Salem",
+    date: "2026-12-12"
+  });
+  assert.equal(res.ok, true);
+  assert.match(res.source, /Feed-B/);
+  assert.equal(res.seatLayout.seatMapSupported, true);
+  assert.equal(res.seatLayout.seats[0].seatNumber, "4W");
+  assert.equal(res.seatLayout.seats[0].status, "AVAILABLE");
+  assert.equal(res.seatLayout.seats[1].status, "OCCUPIED");
+  assert.equal(res.richPayload.busSeatMap.screenshotBase64, "ZmFrZS1zY3JlZW5zaG90");
+});
+
+test("selection state: bus search context fills seat-layout follow-up", async () => {
+  const byName = buildTools();
+  const search = await byName.get("searchBuses").function({
+    fromCity: "Chennai",
+    toCity: "Salem",
+    date: "2026-12-12"
+  });
+  assert.equal(search.ok, true);
+  // Follow-up with only the operator: route/date come from selection state.
+  const seat = await byName.get("getBusSeatLayout").function({ operator: "ATS Travels" });
+  assert.equal(seat.ok, true);
+  assert.equal(seat.seatLayout.seats[0].seatNumber, "4W");
+});
+
+test("router routes seat-layout requests to the seat tools", () => {
+  assert.deepEqual(
+    detectClearTier2ToolNames("Show seat layout for ATS Travels bus from Chennai to Salem on 2026-12-12"),
+    ["getBusSeatLayout", "getBusSeatAvailability"]
+  );
 });
 
 test("movie search uses Feed-B District listings", async () => {

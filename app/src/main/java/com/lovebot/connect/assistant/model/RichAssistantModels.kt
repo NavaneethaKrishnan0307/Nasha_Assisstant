@@ -177,7 +177,8 @@ data class BusSeatMapData(
     val maxSeatsPerTicket: Int = 6,
     val availableSeatsCount: Int = 0,
     val hasUpperDeck: Boolean = false,
-    val seats: List<BusSeatItem> = emptyList()
+    val seats: List<BusSeatItem> = emptyList(),
+    val screenshotBase64: String? = null
 )
 
 data class LowestPriceHighlight(
@@ -669,7 +670,8 @@ private fun parseBusSeatMap(obj: JSONObject?): BusSeatMapData? {
         maxSeatsPerTicket = obj.optIntOrNull("maxSeatsPerTicket") ?: 6,
         availableSeatsCount = obj.optIntOrNull("availableSeatsCount") ?: seats.count { it.isAvailable },
         hasUpperDeck = obj.optBoolean("hasUpperDeck", seats.any { it.deck.equals("UPPER", ignoreCase = true) }),
-        seats = seats
+        seats = seats,
+        screenshotBase64 = obj.optStringOrNull("screenshotBase64")
     )
 }
 

@@ -162,6 +162,27 @@ export function buildDisplayFromRichPayload(richPayload, { speech = "", expressi
     });
   }
 
+  if (richPayload.busSeatMap && Array.isArray(richPayload.busSeatMap.seats) && richPayload.busSeatMap.seats.length > 0) {
+    return buildDisplayMessage({
+      requestId,
+      type: "seat_layout",
+      title: "Select Seats",
+      expression: "happy",
+      speech,
+      page,
+      results: richPayload.busSeatMap.seats
+        .filter((s) => s.status === "AVAILABLE")
+        .slice(0, 12)
+        .map((s) => ({
+          name: `Seat ${s.seatNumber}`,
+          price: s.fare ?? null,
+          platform: "redBus",
+          availability: s.ladiesSeat ? "Ladies" : "Available",
+          detail: detailOf(s.deck === "UPPER" ? "Upper deck" : "Lower deck", s.isSleeper ? "Sleeper" : "Seater")
+        }))
+    });
+  }
+
   const comparison = richPayload.priceComparison;
   if (comparison && Array.isArray(comparison.items) && comparison.items.length > 0) {
     const isQuickCommerce = (comparison.domain || "") === "quick_commerce";

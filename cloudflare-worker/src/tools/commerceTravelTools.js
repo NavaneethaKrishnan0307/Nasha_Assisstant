@@ -10,6 +10,7 @@ import { createEightActorsService } from "../services/eightActorsService.js";
 import { createFoodDeliveryService } from "../services/foodDeliveryService.js";
 import { createMovieService } from "../services/movieService.js";
 import { createPriceHistoryStore } from "../services/priceHistoryStore.js";
+import { createSelectionStateStore } from "../services/selectionStateStore.js";
 import { getAllProviderDefinitions, getProviderDefinition } from "../services/providerRegistry.js";
 import { createQuickCommerceService } from "../services/quickCommerceService.js";
 import { createSearchStorageStore } from "../services/searchStorageStore.js";
@@ -75,11 +76,17 @@ export function createCommerceTravelTools({
       kv: env?.USER_PREFERENCES_KV || null,
       nowProvider
     });
+  const selectionStateStore = createSelectionStateStore({
+    kv: env?.USER_PREFERENCES_KV || null,
+    nowProvider
+  });
   const movieService = createMovieService({
     fetchImpl,
     env,
     nowProvider,
     timeoutMs,
+    profileId,
+    selectionStateStore,
     webSearchTool,
     apifyClient: activeApifyClient,
     storageStore: activeStorageStore,
@@ -112,6 +119,8 @@ export function createCommerceTravelTools({
     env,
     nowProvider,
     timeoutMs,
+    profileId,
+    selectionStateStore,
     webSearchTool,
     apifyClient: activeApifyClient,
     storageStore: activeStorageStore,
@@ -137,6 +146,7 @@ export function createCommerceTravelTools({
     webSearchTool,
     preferenceStore,
     profileId,
+    selectionStateStore,
     apifyClient: activeApifyClient,
     priceHistoryStore: activePriceHistoryStore,
     cache,

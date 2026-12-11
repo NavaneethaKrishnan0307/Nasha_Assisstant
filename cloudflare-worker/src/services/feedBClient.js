@@ -80,6 +80,62 @@ export async function fetchFeedBCartAdd({
   }
 }
 
+/**
+ * Live seat layout for one selected bus (redBus): structured seats plus a
+ * JPEG screenshot of the actual seat-selection panel from Feed-B.
+ */
+export async function fetchFeedBSeatmap({
+  env = {},
+  fetchImpl = fetch,
+  platform = "redbus",
+  fromStation = "",
+  toStation = "",
+  date = "",
+  operator = "",
+  timeoutMs = 8000
+} = {}) {
+  const cfg = getFeedBConfig(env);
+  if (!cfg.configured) return null;
+  try {
+    const url = new URL(cfg.baseUrl);
+    url.pathname = url.pathname.endsWith("/search")
+      ? `${url.pathname.slice(0, -"/search".length)}/seatmap`
+      : `${url.pathname.replace(/\/$/, "")}/seatmap`;
+    url.search = "";
+    const data = await fetchJsonWithTimeout(
+      url.toString(),
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          "x-api-key": cfg.apiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        body: JSON.stringify({
+          platform,
+          from_station: fromStation,
+          to_station: toStation,
+          date,
+          operator
+        })
+      },
+      Math.max(timeoutMs, 90000),
+      fetchImpl
+    );
+    if (!data?.ok || !Array.isArray(data?.seats) || data.seats.length === 0) return null;
+    return {
+      operator: coerceOptionalString(data.operator) || operator,
+      tripId: coerceOptionalString(data.tripId) || null,
+      seats: data.seats,
+      screenshotBase64: coerceOptionalString(data.screenshotBase64) || null,
+      collectedAt: coerceOptionalString(data.collectedAt) || null
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchFeedBItems({
   env = {},
   fetchImpl = fetch,
@@ -133,6 +189,7 @@ export async function fetchFeedBItems({
           brand: coerceOptionalString(item.brand) || null,
           variant: coerceOptionalString(item.variant) || null,
           url: coerceOptionalString(item.url) || null,
+          imageUrl: coerceOptionalString(item.imageUrl) || null,
           inStock: item.inStock !== false
         };
       })

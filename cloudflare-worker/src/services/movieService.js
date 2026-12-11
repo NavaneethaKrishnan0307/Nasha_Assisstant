@@ -236,6 +236,8 @@ export function createMovieService({
   env = {},
   nowProvider = () => new Date(),
   timeoutMs = 8000,
+  profileId = "default",
+  selectionStateStore = null,
   webSearchTool = null,
   apifyClient = null,
   storageStore = null,
@@ -259,7 +261,11 @@ export function createMovieService({
 
   const service = {
     async searchMovies(args = {}) {
-      const city = coerceOptionalString(args.city);
+      let city = coerceOptionalString(args.city);
+      if (!city && selectionStateStore) {
+        const state = await selectionStateStore.get(profileId).catch(() => null);
+        city = coerceOptionalString(state?.movieContext?.city);
+      }
       if (!city) {
         return {
           ok: false,
@@ -286,6 +292,14 @@ export function createMovieService({
         theatreChain,
         dateIso: dateRes.isoDate
       });
+
+      if (selectionStateStore) {
+        await selectionStateStore
+          .update(profileId, {
+            movieContext: { movieName: movieName || null, city, date: dateRes.isoDate }
+          })
+          .catch(() => null);
+      }
 
       // 1. Authorized partner API if configured
       try {
@@ -937,7 +951,17 @@ export function createMovieService({
      * showtimes as unavailable — never invents times, theatres or prices.
      */
     async listTheatresWithShowtimes(args = {}) {
-      const city = coerceOptionalString(args.city);
+      let city = coerceOptionalString(args.city);
+      let stateMovieName = "";
+      if ((!city || !(args.movieName || args.movie)) && selectionStateStore) {
+        const state = await selectionStateStore.get(profileId).catch(() => null);
+        const ctx = state?.movieContext;
+        if (ctx) {
+          city = city || coerceOptionalString(ctx.city);
+          stateMovieName = coerceOptionalString(ctx.movieName);
+          if (!args.date && ctx.date) args = { ...args, date: ctx.date };
+        }
+      }
       if (!city) {
         return {
           ok: false,
@@ -949,7 +973,8 @@ export function createMovieService({
       if (!dateRes.ok) {
         return { ok: false, error: dateRes.error, message: dateRes.message };
       }
-      const movieName = coerceOptionalString(args.movieName || args.movie);
+      const movieName =
+        coerceOptionalString(args.movieName || args.movie) || stateMovieName;
       const theatreChain = coerceOptionalString(args.theatreChain || args.chain);
       const locality = coerceOptionalString(args.locality);
       const timestamp = buildVerifiedTimestamp(nowProvider);

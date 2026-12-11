@@ -170,6 +170,18 @@ class Esp32DisplayProtocolTest {
     }
 
     @Test
+    fun parseSuccessBody_parsesBusSeatMapScreenshot() {
+        val outcome = NashaAiApiService().parseSuccessBody(
+            """{"reply":"seats","richPayload":{"busSeatMap":{"tripId":"55986709","seatMapSupported":true,"seats":[{"seatNumber":"4W","row":0,"column":1,"deck":"LOWER","isSleeper":false,"status":"AVAILABLE","fare":450}],"screenshotBase64":"Zm9v"}}}"""
+        )
+        assertTrue(outcome is NashaAiApiService.ApiOutcome.Success)
+        val map = (outcome as NashaAiApiService.ApiOutcome.Success).richPayload?.busSeatMap
+        assertEquals("Zm9v", map?.screenshotBase64)
+        assertEquals("4W", map?.seats?.firstOrNull()?.seatNumber)
+        assertEquals(true, map?.seats?.firstOrNull()?.isAvailable)
+    }
+
+    @Test
     fun client_postsDisplayJsonToEsp32Endpoint() = runTest {
         val server = MockWebServer()
         server.enqueue(MockResponse().setResponseCode(200).setBody("{\"ok\":true}"))

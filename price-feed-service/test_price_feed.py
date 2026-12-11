@@ -419,6 +419,67 @@ class CartAddTests(unittest.TestCase):
         self.assertEqual(res.status_code, 400)
 
 
+class SeatmapTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(server.app)
+        self._saved_key = os.environ.get("PRICE_FEED_API_KEY")
+        os.environ["PRICE_FEED_API_KEY"] = "seat-secret"
+
+    def tearDown(self):
+        if self._saved_key is None:
+            os.environ.pop("PRICE_FEED_API_KEY", None)
+        else:
+            os.environ["PRICE_FEED_API_KEY"] = self._saved_key
+
+    def test_seatmap_requires_key(self):
+        res = self.client.post(
+            "/seatmap",
+            json={"platform": "redbus", "from_station": "Chennai", "to_station": "Salem", "operator": "ATS Travels"},
+        )
+        self.assertEqual(res.status_code, 401)
+
+    def test_seatmap_rejects_unsupported_platform(self):
+        res = self.client.post(
+            "/seatmap",
+            json={"platform": "district", "from_station": "Chennai", "to_station": "Salem"},
+            headers={"x-api-key": "seat-secret"},
+        )
+        self.assertEqual(res.status_code, 400)
+
+    def test_seatmap_contract_with_mocked_impl(self):
+        impl = AsyncMock(
+            return_value={
+                "ok": True,
+                "operator": "ATS Travels",
+                "tripId": "55986709",
+                "seats": [
+                    {"seatNumber": "4W", "deck": "LOWER", "isSleeper": False, "ladiesSeat": False, "price": 450.0, "status": "AVAILABLE", "row": 0, "column": 1},
+                    {"seatNumber": "2W", "deck": "LOWER", "isSleeper": False, "ladiesSeat": False, "price": 450.0, "status": "OCCUPIED", "row": 0, "column": 0},
+                ],
+                "screenshotBase64": "Zm9v",
+                "screenshotMime": "image/jpeg",
+                "collectedAt": "2026-12-11T10:00:00+00:00",
+            }
+        )
+        with patch.object(server, "_redbus_seatmap_impl", impl):
+            res = self.client.post(
+                "/seatmap",
+                json={
+                    "platform": "redbus",
+                    "from_station": "Chennai",
+                    "to_station": "Salem",
+                    "date": "2026-12-12",
+                    "operator": "ATS Travels",
+                },
+                headers={"x-api-key": "seat-secret"},
+            )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["seats"][0]["seatNumber"], "4W")
+        self.assertEqual(body["platformKey"], "redbus")
+
+
 class HttpContractTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)

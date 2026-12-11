@@ -106,6 +106,32 @@ object Esp32DisplayProtocol {
     ): JSONObject? {
         if (payload == null) return null
 
+        payload.busSeatMap?.let { seatMap ->
+            val available = seatMap.seats.filter { it.isAvailable }
+            if (available.isNotEmpty()) {
+                return buildMessage(
+                    type = "seat_layout",
+                    title = "Select Seats",
+                    results = available.map { s ->
+                        DisplayResult(
+                            name = "Seat ${s.seatNumber}",
+                            price = formatPrice(s.fare),
+                            platform = "redBus",
+                            availability = if (s.ladiesSeat) "Ladies" else "Available",
+                            detail = detailOf(
+                                if (s.deck.equals("UPPER", ignoreCase = true)) "Upper deck" else "Lower deck",
+                                if (s.isSleeper) "Sleeper" else "Seater"
+                            )
+                        )
+                    },
+                    speech = speech,
+                    expression = "happy",
+                    requestId = requestId,
+                    present = true
+                )
+            }
+        }
+
         payload.cartSummary?.let { cart ->
             if (cart.items.isNotEmpty()) {
                 return buildMessage(

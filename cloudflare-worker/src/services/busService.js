@@ -1,7 +1,7 @@
 import { coerceOptionalNumber, coerceOptionalString, fetchJsonWithTimeout } from "../utils.js";
 import { PRIMARY_EIGHT_ACTORS } from "./apifyActorRegistry.js";
 import { createApifyClient } from "./apifyClient.js";
-import { fetchFeedBItems } from "./feedBClient.js";
+import { fetchFeedBItems, fetchFeedBSeatmap } from "./feedBClient.js";
 import { compareBusRoutes } from "./comparisonService.js";
 import { formatBusComparisonMarkdown } from "./responseFormatter.js";
 import {
@@ -320,6 +320,8 @@ export function createBusService({
   env = {},
   nowProvider = () => new Date(),
   timeoutMs = 8000,
+  profileId = "default",
+  selectionStateStore = null,
   webSearchTool = null,
   apifyClient = null,
   storageStore = null,
@@ -365,6 +367,15 @@ export function createBusService({
       const passengers = coerceOptionalNumber(args.passengers || args.passengerCount) || 1;
       const busType = coerceOptionalString(args.busType || args.seatType);
       const operator = coerceOptionalString(args.operator);
+
+      // Remember route/date for follow-ups ("Select KPN Travels", "show its seats").
+      if (selectionStateStore) {
+        await selectionStateStore
+          .update(profileId, {
+            busContext: { fromCity, toCity, date: dateRes.isoDate, operator: operator || null }
+          })
+          .catch(() => null);
+      }
       const departureWindow = coerceOptionalString(args.departureWindow);
       const maxPrice = coerceOptionalNumber(args.maxPrice);
       const sortBy = coerceOptionalString(args.sortBy) || "fare_asc";
@@ -771,13 +782,24 @@ export function createBusService({
 
     async getBusSeatLayout(args = {}) {
       const tripId = coerceOptionalString(args.tripId);
-      const fromCity = coerceOptionalString(args.fromCity || args.from);
-      const toCity = coerceOptionalString(args.toCity || args.to);
+      let fromCity = coerceOptionalString(args.fromCity || args.from);
+      let toCity = coerceOptionalString(args.toCity || args.to);
+      let operator = coerceOptionalString(args.operator || args.operatorName);
+      // Conversation context: fill route/operator/date from the last bus search.
+      if (selectionStateStore && (!operator || !fromCity || !toCity)) {
+        const state = await selectionStateStore.get(profileId).catch(() => null);
+        const ctx = state?.busContext;
+        if (ctx) {
+          operator = operator || coerceOptionalString(ctx.operator);
+          fromCity = fromCity || coerceOptionalString(ctx.fromCity);
+          toCity = toCity || coerceOptionalString(ctx.toCity);
+          if (!args.date && ctx.date) args = { ...args, date: ctx.date };
+        }
+      }
       const redBusUrl =
         coerceOptionalString(args.bookingUrl) || buildOfficialRedBusUrl({ fromCity, toCity });
       const timestamp = buildVerifiedTimestamp(nowProvider);
-
-      if (!tripId) {
+      if (!tripId && !(fromCity && toCity && operator)) {
         return {
           ok: false,
           error: "MISSING_TRIP_ID",
@@ -812,6 +834,58 @@ export function createBusService({
         }
       } catch {
         // Fall through cleanly
+      }
+
+      // Free local Feed-B tier: live redBus seat layout + screenshot from the
+      // logged-in home-PC browser (exact operator card -> View seats).
+      if (fromCity && toCity && operator) {
+        const seatDateRes = args.date ? resolveAsiaKolkataDate(args.date, nowProvider) : null;
+        const feed = await fetchFeedBSeatmap({
+          env,
+          fetchImpl,
+          platform: "redbus",
+          fromStation: fromCity,
+          toStation: toCity,
+          date: seatDateRes?.ok ? seatDateRes.isoDate : coerceOptionalString(args.date) || "",
+          operator,
+          timeoutMs
+        });
+        if (feed?.seats?.length) {
+          const layout = {
+            tripId: feed.tripId || tripId || `feedb-${operator.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+            seatMapSupported: true,
+            maxSeatsPerTicket: 6,
+            availableSeatsCount: feed.seats.filter((s) => s.status === "AVAILABLE").length,
+            hasUpperDeck: feed.seats.some((s) => s.deck === "UPPER"),
+            seats: feed.seats.map((s) => ({
+              seatNumber: s.seatNumber,
+              row: s.row ?? 0,
+              column: s.column ?? 0,
+              deck: s.deck || "LOWER",
+              isSleeper: Boolean(s.isSleeper),
+              ladiesSeat: Boolean(s.ladiesSeat),
+              status: s.status || "OCCUPIED",
+              fare: s.price ?? null
+            })),
+            screenshotBase64: feed.screenshotBase64 || null
+          };
+          return {
+            ok: true,
+            source: "Feed-B (redBus local browser)",
+            verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+            lastCheckedAt: feed.collectedAt || timestamp.iso,
+            tripId: layout.tripId,
+            seatMapSupported: true,
+            seatLayout: layout,
+            bookingUrl: redBusUrl,
+            richPayload: {
+              bookingState: BOOKING_STATES.SELECTION_MADE,
+              verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+              lastCheckedAt: timestamp.istLabel,
+              busSeatMap: layout
+            }
+          };
+        }
       }
 
       return {

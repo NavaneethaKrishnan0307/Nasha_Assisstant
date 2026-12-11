@@ -61,7 +61,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1237,6 +1241,31 @@ private fun BusSeatLayoutCard(
                 textColor = textColor
             )
 
+            seatMap.screenshotBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                val seatBitmap = remember(b64) {
+                    runCatching {
+                        val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    }.getOrNull()
+                }
+                if (seatBitmap != null) {
+                    Image(
+                        bitmap = seatBitmap.asImageBitmap(),
+                        contentDescription = "Live redBus seat layout",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(230.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                        contentScale = ContentScale.Crop
+                    )
+                    Text(
+                        text = "Live seat layout from redBus — tap seats below to select",
+                        fontSize = 11.sp,
+                        color = mutedText
+                    )
+                }
+            }
+
             if (seatMap.hasUpperDeck) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("LOWER" to "Lower Deck", "UPPER" to "Upper Deck").forEach { (deckKey, deckLabel) ->
@@ -1454,97 +1483,79 @@ private fun PriceComparisonTableCard(
             }
 
             if (comparison.items.isNotEmpty()) {
-                // Horizontally scrollable comparison table
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(1.dp, borderColor, RoundedCornerShape(10.dp))
-                        .horizontalScroll(rememberScrollState())
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .background(accentBg.copy(alpha = 0.65f))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                // Per-product vertical cards: name, image, price and platform
+                // always stay together and nothing clips horizontally.
+                comparison.items.forEach { item ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = surfaceColor,
+                        border = BorderStroke(1.dp, borderColor),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        TableHeaderCell("Platform", 96, textColor)
-                        TableHeaderCell("Item / Variant", 156, textColor)
-                        TableHeaderCell("Price", 84, textColor)
-                        TableHeaderCell("Delivery", 74, textColor)
-                        TableHeaderCell("Total Est.", 84, textColor)
-                        TableHeaderCell("Availability", 112, textColor)
-                        TableHeaderCell("Action", 64, textColor)
-                    }
-
-                    comparison.items.forEachIndexed { idx, item ->
-                        if (idx > 0) {
-                            HorizontalDivider(color = borderColor)
-                        }
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            TableCell(
-                                listOfNotNull(
-                                    item.platform,
-                                    item.rating?.let { "★ ${String.format(Locale.US, "%.1f", it)}" }
-                                ).joinToString("\n"),
-                                96,
-                                textColor,
-                                bold = true
-                            )
-                            TableCell(
-                                listOfNotNull(
-                                    item.productName,
-                                    item.quantity,
-                                    item.variant,
-                                    item.merchant?.takeIf { !it.equals(item.platform, ignoreCase = true) }
-                                ).joinToString(" · "),
-                                156,
-                                textColor
-                            )
-                            val priceDisplay = buildString {
-                                append(item.productPrice?.let(::formatInr) ?: "N/A")
-                                val disc = item.discountPercent?.let { "$it% off" } ?: item.discount
-                                if (!disc.isNullOrBlank()) append("\n$disc")
-                            }
-                            TableCell(priceDisplay, 84, primaryColor, bold = true)
-                            TableCell(
-                                item.deliveryFee?.let { if (it == 0.0) "Free" else formatInr(it) } ?: "Check site",
-                                74,
-                                mutedText
-                            )
-                            val totalDisplay = buildString {
-                                append(
-                                    item.totalEstimatedCost?.let(::formatInr)
-                                        ?: item.productPrice?.let(::formatInr)
-                                        ?: "N/A"
+                            if (!item.imageUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = item.imageUrl,
+                                    contentDescription = null,
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                    contentScale = ContentScale.Crop
                                 )
-                                item.priceDifferenceFromLowest?.takeIf { it > 0 }?.let { diff ->
-                                    append("\n+${formatInr(diff)}")
+                                Spacer(modifier = Modifier.width(10.dp))
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.platform,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = primaryColor
+                                )
+                                Text(
+                                    text = listOfNotNull(
+                                        item.productName,
+                                        item.quantity,
+                                        item.variant,
+                                        item.merchant?.takeIf { !it.equals(item.platform, ignoreCase = true) }
+                                    ).joinToString(" · "),
+                                    fontSize = 13.sp,
+                                    color = textColor,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val priceLine = buildString {
+                                    append(item.productPrice?.let(::formatInr) ?: "N/A")
+                                    item.mrp?.let { append("  MRP ${formatInr(it)}") }
+                                    val disc = item.discountPercent?.let { "$it% off" } ?: item.discount
+                                    if (!disc.isNullOrBlank()) append("  $disc")
+                                    item.priceDifferenceFromLowest?.takeIf { it > 0 }?.let { diff ->
+                                        append("  (+${formatInr(diff)} vs lowest)")
+                                    }
+                                }
+                                Text(
+                                    text = priceLine,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = primaryColor
+                                )
+                                val metaLine = listOfNotNull(
+                                    item.availability,
+                                    item.deliveryFee?.let { if (it == 0.0) "Free delivery" else "Delivery ${formatInr(it)}" },
+                                    item.deliveryEstimate
+                                ).joinToString(" · ")
+                                if (metaLine.isNotBlank()) {
+                                    Text(text = metaLine, fontSize = 11.sp, color = mutedText)
                                 }
                             }
-                            TableCell(totalDisplay, 84, textColor, bold = true)
-                            TableCell(
-                                listOfNotNull(item.availability, item.deliveryEstimate).joinToString(" · ").ifBlank { "Check" },
-                                112,
-                                mutedText
-                            )
-                            Box(modifier = Modifier.width(64.dp)) {
-                                if (!item.productUrl.isNullOrBlank()) {
-                                    Text(
-                                        text = "Open",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = primaryColor,
-                                        modifier = Modifier.clickable {
-                                            onOpenUrl(item.productUrl, item.platform)
-                                        }
-                                    )
-                                } else {
-                                    Text("—", fontSize = 12.sp, color = mutedText)
+                            if (!item.productUrl.isNullOrBlank()) {
+                                TextButton(
+                                    onClick = { onOpenUrl(item.productUrl, item.platform) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Open", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }

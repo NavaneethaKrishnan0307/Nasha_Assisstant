@@ -293,6 +293,7 @@ export function createShoppingService({
         price: it.price,
         mrp: it.mrp,
         url: it.url,
+        imageUrl: it.imageUrl,
         inStock: it.inStock,
         brand: it.brand
       })),

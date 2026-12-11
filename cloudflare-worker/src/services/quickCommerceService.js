@@ -217,6 +217,7 @@ export async function searchQuickCommerce(
               availability: stock,
               deliveryEstimate: coerceOptionalString(item.deliveryEstimate || item.eta) || null,
               productUrl,
+              imageUrl: coerceOptionalString(item.imageUrl) || null,
               lastCheckedAt: timestamp.iso,
               priceType: price !== null ? PRICE_TYPES.VERIFIED_LIVE : PRICE_TYPES.UNAVAILABLE,
               priceVerified: price !== null,
@@ -339,6 +340,7 @@ export async function searchQuickCommerce(
                 : coerceOptionalString(item?.stock || item?.availability) || "In Stock",
             deliveryEstimate: coerceOptionalString(item?.deliveryEstimate || item?.eta) || null,
             productUrl,
+            imageUrl: coerceOptionalString(item.imageUrl) || null,
             lastCheckedAt: timestamp.iso,
             priceType: PRICE_TYPES.VERIFIED_LIVE,
             priceVerified: true,
@@ -479,7 +481,8 @@ export function createQuickCommerceService({
   preferenceStore = null,
   profileId = "default",
   priceHistoryStore = null,
-  apifyClient = null
+  apifyClient = null,
+  selectionStateStore = null
 } = {}) {
   const activeHistoryStore =
     priceHistoryStore ||
@@ -538,6 +541,14 @@ export function createQuickCommerceService({
 
     const loc = await resolveDeliveryLocation({ args, preferenceStore, profileId });
     if (!loc.ok) return loc;
+
+    if (selectionStateStore) {
+      await selectionStateStore
+        .update(profileId, {
+          productContext: { platform: platformDef.platformKey, query, location: loc.label }
+        })
+        .catch(() => null);
+    }
 
     const search = await runSingle(platformDef.platformKey, {
       ...args,
