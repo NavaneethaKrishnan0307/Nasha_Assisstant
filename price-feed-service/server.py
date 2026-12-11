@@ -42,18 +42,24 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
     "zepto": {
         "name": "Zepto",
         "search_url": "https://www.zeptonow.com/search?query={q}",
+        "login_url": "https://www.zeptonow.com/",
     },
     "blinkit": {
         "name": "Blinkit",
         "search_url": "https://blinkit.com/s/?q={q}",
+        "login_url": "https://blinkit.com/",
     },
     "instamart": {
         "name": "Swiggy Instamart",
         "search_url": "https://www.swiggy.com/instamart/search?query={q}",
+        # Swiggy has no /login page (404); login is a popup on the homepage.
+        # The same Swiggy account covers Instamart.
+        "login_url": "https://www.swiggy.com/",
     },
     "zomato": {
         "name": "Zomato",
         "search_url": "https://www.zomato.com/search?q={q}",
+        "login_url": "https://www.zomato.com/login",
     },
 }
 

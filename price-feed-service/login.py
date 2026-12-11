@@ -22,7 +22,7 @@ async def login(platform: str) -> None:
 
     profile_dir = PROFILE_ROOT / platform
     profile_dir.mkdir(parents=True, exist_ok=True)
-    url = PLATFORMS[platform]["search_url"].format(q="milk")
+    url = PLATFORMS[platform].get("login_url") or PLATFORMS[platform]["search_url"].format(q="milk")
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(
             user_data_dir=str(profile_dir),
@@ -33,6 +33,8 @@ async def login(platform: str) -> None:
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
         print(f"\n[{platform}] Browser opened at {url}")
+        if platform == "instamart":
+            print("   Swiggy login is the 'Login' popup (top-right) on this homepage — same account works for Instamart.")
         print("1) Log in with your account.")
         print("2) Confirm your delivery pincode/location is correct on the site.")
         print("3) Close any popups, then return here and press Enter.")
