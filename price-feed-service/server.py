@@ -1011,13 +1011,11 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                 except Exception:
                     pass
                 await page.wait_for_timeout(1_500)
-                for _ in range(2):
-                    try:
-                        await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
-                        await page.wait_for_timeout(1_200)
-                    except Exception:
-                        break
-                click_result = await page.evaluate(
+                # Scroll-and-scan: exact variants (e.g. Cold Coffee vs Badam)
+                # can rank below the first viewport batch.
+                click_result = {"clicked": False}
+                for _attempt in range(5):
+                    click_result = await page.evaluate(
                     """({ tokens, qty }) => {
                         const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
                         const btns = Array.from(document.querySelectorAll('button')).filter(b => {
@@ -1042,6 +1040,13 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                     }""",
                     {"tokens": tokens, "qty": qty_token},
                 )
+                    if click_result and click_result.get("clicked"):
+                        break
+                    try:
+                        await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
+                        await page.wait_for_timeout(1_200)
+                    except Exception:
+                        break
                 if not click_result or not click_result.get("clicked"):
                     return {
                         "ok": False,
