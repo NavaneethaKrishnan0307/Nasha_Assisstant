@@ -318,7 +318,7 @@ const CHENNAI_SUBURBAN_EXPLICIT_PATTERN =
 const CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN = /\b(4\d{4}|66\d{3})\b/;
 
 const BUS_INTENT_PATTERN =
-  /\b(?:buses?|redbus|volvo\s+bus|sleeper\s+bus|seater\s+bus|semi[- ]sleeper|bus\s+(?:ticket|tickets|schedule|timings?|seat\s+layout|seats?|fare|availability)|lower\s+deck|upper\s+deck)\b/i;
+  /\b(?:bus(?:es)?|redbus|volvo\s+bus|sleeper\s+bus|seater\s+bus|semi[- ]sleeper|bus\s+(?:ticket|tickets|schedule|timings?|seat\s+layout|seats?|fare|availability)|lower\s+deck|upper\s+deck)\b/i;
 
 const SHOPPING_COMPARE_PATTERN =
   /\b(?:amazon(?:\.in)?|flipkart|myntra|meesho)\b|\b(?:which\s+(?:platform|site|app|store)\s+(?:has\s+)?(?:the\s+)?(?:lowest|cheapest|best)\s+price|lowest\s+price\s+(?:for|of|on|between)|compare\s+(?:online\s+)?prices?(?:\s+(?:of|for|on|between))?|price\s+comparison\s+(?:for|of))\b|\bcompare\s+(?!two\b|three\b|these\b|those\b)(?:[\w.+\-]+\s+){1,6}prices?\b/i;
@@ -2439,6 +2439,25 @@ function buildFallbackToolArgs(toolName, message) {
       ...(routeMatch?.[2] ? { destination: routeMatch[2].trim() } : {}),
       ...(dateMatch?.[1] ? { date: dateMatch[1] } : {}),
       ...(classMatch?.[1] ? { travelClass: classMatch[1].toUpperCase() } : {})
+    };
+  }
+  if (toolName === "getBusSeatLayout" || toolName === "getBusSeatAvailability") {
+    const routeMatch = String(message || "").match(
+      /\b(?:from|between)\s+([a-z][a-z\s]{1,28}?)\s+(?:to|and)\s+([a-z][a-z\s]{1,28}?)(?:\s+(?:on|for|tomorrow|today|tonight|under|morning|afternoon|evening|night|\d)|[?!.,]|$)/i
+    );
+    const operatorMatch = String(message || "").match(
+      /\b(?:for|of)\s+([A-Za-z][A-Za-z\s&-]{2,30}?)\s+(?:bus|travels?)\b/i
+    );
+    const dateMatch = String(message || "").match(
+      /\b(today|tomorrow|tonight|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/i
+    );
+    const tripMatch = String(message || "").match(/\b(\d{6,})\b/);
+    return {
+      ...(operatorMatch?.[1] ? { operator: operatorMatch[1].trim() } : {}),
+      ...(routeMatch?.[1] ? { fromCity: routeMatch[1].trim() } : {}),
+      ...(routeMatch?.[2] ? { toCity: routeMatch[2].trim() } : {}),
+      ...(dateMatch?.[1] ? { date: dateMatch[1] } : {}),
+      ...(tripMatch?.[1] ? { tripId: tripMatch[1] } : {})
     };
   }
   if (toolName === "searchBuses") {
