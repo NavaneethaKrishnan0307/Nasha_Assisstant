@@ -171,7 +171,8 @@ export function createAdvancedTools({
   preferenceStore = null,
   profileId = "default",
   storageStore = null,
-  eightActorsService = null
+  eightActorsService = null,
+  directArgsProvider = null
 } = {}) {
   const activePreferenceStore =
     preferenceStore ||
@@ -1809,7 +1810,8 @@ export function createAdvancedTools({
     cache,
     waitUntil,
     storageStore: activeStorageStore,
-    eightActorsService: activeEightActorsService
+    eightActorsService: activeEightActorsService,
+    directArgsProvider
   });
 
   return [

@@ -10,6 +10,7 @@ import {
   normalizeProfileId
 } from "./preferenceStore.js";
 import {
+  buildFallbackToolArgs,
   classifyUnifiedIntent,
   detectClearTier2ToolNames,
   matchBasicTools,
@@ -1243,7 +1244,8 @@ export function createWorkerHandler({
           cache: activeCache,
           waitUntil,
           preferenceStore: activePreferenceStore,
-          profileId
+          profileId,
+          directArgsProvider: (toolName) => buildFallbackToolArgs(toolName, message)
         });
 
         const finalizeRouterResult = async ({

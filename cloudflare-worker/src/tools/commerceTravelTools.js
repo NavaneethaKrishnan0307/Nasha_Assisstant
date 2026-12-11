@@ -33,7 +33,8 @@ export function createCommerceTravelTools({
   storageStore = null,
   eightActorsService = null,
   cache = null,
-  waitUntil = null
+  waitUntil = null,
+  directArgsProvider = null
 } = {}) {
   const activeStorageStore =
     storageStore ||
@@ -173,7 +174,41 @@ export function createCommerceTravelTools({
     waitUntil
   });
 
-  const wrap = (fn) => async (rawArgs) => fn(sanitizeToolArguments(rawArgs));
+  // Query guard: LLMs sometimes rewrite the product ("motorola edge 70 pro"
+  // became "Motorola Edge 50 Pro" in tool args, verified live). When the
+  // model-generated query contains numeric tokens absent from the user's
+  // own message (via direct-args extraction), trust the user's numbers.
+  const QUERY_GUARD_TOOLS = new Set([
+    "searchAmazonProducts",
+    "searchFlipkartProducts",
+    "searchMyntraProducts",
+    "searchMeeshoProducts",
+    "compareProductPrices",
+    "compareGroceryPrices",
+    "searchZeptoProducts",
+    "searchBlinkitProducts",
+    "searchInstamartProducts",
+    "getPriceHistory"
+  ]);
+  const wrap = (fn, toolName = "") => async (rawArgs) => {
+    const args = sanitizeToolArguments(rawArgs);
+    if (toolName && QUERY_GUARD_TOOLS.has(toolName) && directArgsProvider && args && typeof args === "object") {
+      try {
+        const direct = directArgsProvider(toolName) || {};
+        const directQuery = typeof direct.query === "string" ? direct.query.trim() : "";
+        const llmQuery = typeof args.query === "string" ? args.query.trim() : "";
+        if (directQuery && llmQuery) {
+          const nums = (s) => new Set(String(s).match(/\d+/g) || []);
+          const directNums = nums(directQuery);
+          const hallucinated = [...nums(llmQuery)].some((n) => !directNums.has(n));
+          if (hallucinated) args.query = directQuery;
+        }
+      } catch {
+        // Guard is best-effort; fall through with model args.
+      }
+    }
+    return fn(args);
+  };
 
   return [
     // -------- Module 1: Movie Tickets (8 tools) --------
@@ -619,7 +654,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(shoppingService.searchAmazonProducts)
+      function: wrap(shoppingService.searchAmazonProducts, "searchAmazonProducts")
     },
     {
       name: "searchFlipkartProducts",
@@ -631,7 +666,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(shoppingService.searchFlipkartProducts)
+      function: wrap(shoppingService.searchFlipkartProducts, "searchFlipkartProducts")
     },
     {
       name: "searchMyntraProducts",
@@ -645,7 +680,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(shoppingService.searchMyntraProducts)
+      function: wrap(shoppingService.searchMyntraProducts, "searchMyntraProducts")
     },
     {
       name: "searchMeeshoProducts",
@@ -658,7 +693,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(shoppingService.searchMeeshoProducts)
+      function: wrap(shoppingService.searchMeeshoProducts, "searchMeeshoProducts")
     },
     {
       name: "compareProductPrices",
@@ -684,7 +719,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(shoppingService.compareProductPrices)
+      function: wrap(shoppingService.compareProductPrices, "compareProductPrices")
     },
     {
       name: "getProductReviews",
@@ -759,7 +794,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(shoppingService.getPriceHistory)
+      function: wrap(shoppingService.getPriceHistory, "getPriceHistory")
     },
 
     // -------- Module 5: Quick Commerce Comparison & Purchase (5 tools) --------
@@ -775,7 +810,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(quickCommerceService.searchZeptoProducts)
+      function: wrap(quickCommerceService.searchZeptoProducts, "searchZeptoProducts")
     },
     {
       name: "searchBlinkitProducts",
@@ -789,7 +824,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(quickCommerceService.searchBlinkitProducts)
+      function: wrap(quickCommerceService.searchBlinkitProducts, "searchBlinkitProducts")
     },
     {
       name: "searchInstamartProducts",
@@ -803,7 +838,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(quickCommerceService.searchInstamartProducts)
+      function: wrap(quickCommerceService.searchInstamartProducts, "searchInstamartProducts")
     },
     {
       name: "compareGroceryPrices",
@@ -818,7 +853,7 @@ export function createCommerceTravelTools({
         },
         required: ["query"]
       },
-      function: wrap(quickCommerceService.compareGroceryPrices)
+      function: wrap(quickCommerceService.compareGroceryPrices, "compareGroceryPrices")
     },
     {
       name: "prepareQuickCommercePurchase",

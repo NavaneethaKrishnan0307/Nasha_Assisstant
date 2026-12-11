@@ -500,6 +500,22 @@ test("router routes grocery oats compare to quick commerce, seat-check to seat t
   );
 });
 
+test("query guard replaces hallucinated model numbers with the user's", async () => {
+  const tools = createCommerceTravelTools({
+    fetchImpl: mockFetch,
+    env: { FEED_B_URL: "https://feed.test/search", FEED_B_API_KEY: "test-feed-key" },
+    nowProvider,
+    preferenceStore: createPreferenceStore({ nowProvider }),
+    directArgsProvider: () => ({ query: "motorola edge 70 pro" })
+  });
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  const res = await byName.get("compareProductPrices").function({ query: "Motorola Edge 50 Pro" });
+  assert.equal(res.query, "motorola edge 70 pro");
+  // Matching numbers pass through untouched.
+  const res2 = await byName.get("searchAmazonProducts").function({ query: "motorola edge 70 pro" });
+  assert.equal(res2.ok, true);
+});
+
 test("router routes seat-layout requests to the seat tools", () => {
   assert.deepEqual(
     detectClearTier2ToolNames("Show seat layout for ATS Travels bus from Chennai to Salem on 2026-12-12"),
