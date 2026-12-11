@@ -40,6 +40,10 @@ import { createShoppingService } from "./services/shoppingService.js";
 import { createSupabaseRepository } from "./services/supabaseRepository.js";
 import { createTrainService } from "./services/trainService.js";
 import { createVoiceService } from "./services/voiceService.js";
+import {
+  buildDisplayFromRichPayload,
+  buildDisplayMessage
+} from "./services/esp32Protocol.js";
 import { buildLanguageInstruction, resolveLanguageConfig } from "./services/languageSupport.js";
 import { createAdvancedTools } from "./tools/advancedTools.js";
 import { createBasicTools } from "./tools/basicTools.js";
@@ -293,6 +297,30 @@ export function createWorkerHandler({
             return Response.json(
               { ok: false, error: "EMPTY_AI_REPLY", detail: "AI model returned empty reply." },
               { status: 502, headers: CORS_HEADERS }
+            );
+          }
+          // ESP32 JSON mode: structured display protocol instead of audio bytes.
+          // The robot fetches this for its TFT, then /tts for speech if wanted.
+          if (parsedBody?.format === "json") {
+            const displayRequestId =
+              String(parsedBody?.requestId || "").trim() || crypto.randomUUID().slice(0, 12);
+            return Response.json(
+              {
+                ok: true,
+                requestId: displayRequestId,
+                reply: replyText,
+                speech: replyText,
+                expression: "speaking",
+                display: buildDisplayMessage({
+                  requestId: displayRequestId,
+                  type: "general",
+                  title: "LoveBot",
+                  results: [],
+                  speech: replyText,
+                  expression: "speaking"
+                })
+              },
+              { headers: CORS_HEADERS }
             );
           }
           const ttsRes = await activeVoiceService.synthesizeSpeech({
@@ -1228,10 +1256,28 @@ export function createWorkerHandler({
           executedTools,
           updatedFoodLocation
         }) => {
+          const displayRequestId =
+            request.headers.get("X-Request-Id") || crypto.randomUUID().slice(0, 12);
           const responsePayload = {
             reply,
+            requestId: displayRequestId,
             ...(deviceAction ? { deviceAction, deviceActions } : {}),
-            ...(richPayload ? { richPayload } : {})
+            ...(richPayload ? { richPayload } : {}),
+            // Standard ESP32 display protocol (additive; Android ignores unknown fields).
+            display:
+              buildDisplayFromRichPayload(richPayload, {
+                speech: reply,
+                expression: "speaking",
+                requestId: displayRequestId
+              }) ||
+              buildDisplayMessage({
+                requestId: displayRequestId,
+                type: "general",
+                title: "LoveBot",
+                results: [],
+                speech: reply,
+                expression: "speaking"
+              })
           };
 
           const ttlMs = resolveResponseCacheTtlMs({

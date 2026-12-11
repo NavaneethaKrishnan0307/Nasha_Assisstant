@@ -413,6 +413,39 @@ test("Pairing, device auth, session creation, WebSocket ticket security, and bin
   const txErr = JSON.parse(txUpgrade.webSocket.sent.at(-1));
   assert.equal(txErr.error, "INVALID_AUDIO_PACKET");
 
+  // 13b. Transmitter forwards standard ESP32 display JSON to the receiver
+  await sessionDo.webSocketMessage(
+    txServerWs,
+    JSON.stringify({
+      type: "display",
+      status: "success",
+      title: "Grocery Prices",
+      requestId: "req-display-1",
+      results: [{ name: "Amul Taaza Milk 500 ml", price: "₹30", platform: "Zepto" }],
+      speech: "Milk is 30 rupees on Zepto",
+      expression: "happy"
+    })
+  );
+  const rxDisplay = JSON.parse(rxUpgrade.webSocket.sent.at(-1));
+  assert.equal(rxDisplay.type, "display");
+  assert.equal(rxDisplay.results[0].price, "₹30");
+  const txDisplayAck = JSON.parse(txUpgrade.webSocket.sent.at(-1));
+  assert.equal(txDisplayAck.type, "display_ack");
+  assert.equal(txDisplayAck.forwarded, 1);
+
+  // Receiver attempting to send display JSON must be rejected (transmitter only)
+  await sessionDo.webSocketMessage(rxServerWs, JSON.stringify({ type: "display", title: "x" }));
+  const rxDisplayErr = JSON.parse(rxUpgrade.webSocket.sent.at(-1));
+  assert.equal(rxDisplayErr.error, "FORBIDDEN_ROLE");
+
+  // Oversized display JSON must be rejected
+  await sessionDo.webSocketMessage(
+    txServerWs,
+    JSON.stringify({ type: "display", speech: "x".repeat(17000) })
+  );
+  const txDisplayErr = JSON.parse(txUpgrade.webSocket.sent.at(-1));
+  assert.equal(txDisplayErr.error, "DISPLAY_TOO_LARGE");
+
   // 14. Stop session via /audio/session/join action=stop notifies receiver & closes sockets
   const stopResp = await worker.fetch(
     new Request("https://worker.local/audio/session/join", {

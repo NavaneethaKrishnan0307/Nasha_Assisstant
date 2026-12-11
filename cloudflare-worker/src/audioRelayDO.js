@@ -1100,6 +1100,30 @@ export class AudioRelay {
       return;
     }
 
+    // DISPLAY JSON (standard ESP32 protocol) — phone -> robot screen.
+    // Forwarded verbatim to receiver sockets; never persisted.
+    if (type === "display") {
+      if (role !== "transmitter") {
+        this.safeSendJson(ws, { type: "error", error: "FORBIDDEN_ROLE", message: "Only transmitter may send display messages." });
+        return;
+      }
+      if (typeof message === "string" && message.length > 16384) {
+        this.safeSendJson(ws, { type: "error", error: "DISPLAY_TOO_LARGE", message: "Display JSON exceeds 16 KB limit." });
+        return;
+      }
+      let forwarded = 0;
+      for (const rx of this.getAttachedSockets("receiver")) {
+        try {
+          rx.send(message);
+          forwarded++;
+        } catch {
+          // Receiver socket died; handled by webSocketClose/Error.
+        }
+      }
+      this.safeSendJson(ws, { type: "display_ack", forwarded, ts: now });
+      return;
+    }
+
     if (role === "transmitter" && type === "stop") {
       const reason = coerceOptionalString(ctrl?.reason) || "Streaming stopped";
       this.sql.exec(
