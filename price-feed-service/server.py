@@ -68,7 +68,7 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
     # --- Food delivery ---
     "zomato": {
         "name": "Zomato",
-        "search_url": "https://www.zomato.com/chennai/delivery?q={q}",
+        "search_url": "https://www.zomato.com/chennai/restaurants?q={q}",
         "login_url": "https://www.zomato.com/login",
     },
     "swiggy": {
@@ -239,13 +239,17 @@ def _card_name(card_text: str) -> Optional[str]:
     candidates: List[str] = []
     for line in card_text.splitlines():
         cleaned = re.sub(r"\s+", " ", line).strip(" •|")
-        if not (4 <= len(cleaned) <= 120):
+        if not (4 <= len(cleaned) <= 200):
             continue
         # Journey/label lines that sit next to prices are not product names.
-        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return", "upto", "price"):
+        if cleaned.lower() in ("onwards", "direct bus", "sponsored", "ad", "return", "upto", "price", "let us know"):
+            continue
+        if cleaned.lower().startswith("you are seeing"):
             continue
         # Promo banners are not products (e.g. Instamart "FREE DELIVERY" strip).
         if "free delivery" in cleaned.lower() or cleaned.lower().startswith(("offer", "sale ends")):
+            continue
+        if "seeing this ad" in cleaned.lower() or cleaned.lower().startswith("sponsored"):
             continue
         if "₹" in cleaned or "%" in cleaned or re.search(r"\b(off|discount|added|add)\b", cleaned, re.I):
             continue
@@ -261,23 +265,60 @@ def _card_name(card_text: str) -> Optional[str]:
 def _find_card(element):
     """Climb from a price text node to its product card element + text.
 
-    Stops at the first <a> ancestor (product link) or the smallest ancestor
-    (<=400 chars) that contains a plausible name line.
+    Preferred stops: an <a> ancestor (product link card, e.g. Zepto/Zomato)
+    or a data-asin ancestor (Amazon result card). Otherwise the smallest
+    ancestor (<=400 chars) with a plausible name line, remembered as a
+    fallback while climbing continues to look for a link/card ancestor.
     """
     card = element
-    card_text = ""
-    for _ in range(7):
+    fallback = None
+    fallback_text = ""
+    for _ in range(30):
         if card is None:
             break
         if getattr(card, "name", None) in ("script", "style"):
             return None, ""
         card_text = card.get_text("\n")
+        if hasattr(card, "get") and card.get("data-asin"):
+            return card, card_text
         if getattr(card, "name", None) == "a":
-            break
-        if len(card_text) <= 400 and _card_name(card_text):
-            break
+            # A link containing a name/heading is the product card (Zepto,
+            # Zomato). A bare price link (Amazon) is not — keep climbing.
+            if _card_name(card_text) or _heading_name(card):
+                return card, card_text
+            if fallback is None:
+                fallback = (card, card_text)
+            card = card.parent
+            continue
+        if len(card_text) > 3000:
+            return fallback if fallback is not None else (card, card_text)
+        # Remember the first small named ancestor; a later named section
+        # replaces a bare price-link fallback (Amazon nested cards).
+        if _card_name(card_text) and len(card_text) <= 1200:
+            if fallback is None or getattr(fallback[0], "name", None) == "a":
+                fallback = (card, card_text)
         card = card.parent
-    return card, card_text
+    return fallback if fallback is not None else (card, "")
+
+
+def _is_chrome(element) -> bool:
+    """True when the node lives in page chrome (header/nav/filters/forms) —
+    prices there are promos/filters, never search products."""
+    cur = element
+    for _ in range(8):
+        if cur is None:
+            break
+        name = getattr(cur, "name", None)
+        # Note: <form> is NOT chrome by itself — Amazon wraps its whole
+        # search-results list in a form; nav searchbars are caught by the
+        # "nav-" class token below instead.
+        if name in ("header", "nav", "aside", "select", "option", "script", "style"):
+            return True
+        classes = " ".join(cur.get("class") or []).lower() if hasattr(cur, "get") else ""
+        if any(token in classes for token in ("nav-", "desktop-nav", "filter", "sidebar", "header")):
+            return True
+        cur = cur.parent
+    return False
 
 
 def _heading_name(card) -> Optional[str]:
@@ -286,19 +327,25 @@ def _heading_name(card) -> Optional[str]:
     for tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
         for heading in card.find_all(tag):
             text = re.sub(r"\s+", " ", heading.get_text(" ")).strip()
-            if 4 <= len(text) <= 120 and (best is None or len(text) > len(best)):
+            text = re.sub(r"\s*star-fill\s*$", "", text).strip()
+            if 4 <= len(text) <= 200 and (best is None or len(text) > len(best)):
                 best = text
     return best
 
 
+_RS_RE = re.compile(r"\bRs[.\s-]*([0-9][0-9,]*(?:\.[0-9]+)?)", re.I)
+
+
 def _card_amounts(card_text: str) -> List[float]:
     """₹ amounts in a card, skipping offer lines ('FLAT ₹250 OFF', '40% OFF')
-    so a discount value is never mistaken for the selling price."""
+    so a discount value is never mistaken for the selling price. Also accepts
+    'Rs. 592' / 'Rs-1799' spellings used by Myntra-style cards."""
     amounts: List[float] = []
     for line in card_text.splitlines():
         if re.search(r"\boff\b", line, re.I):
             continue
         amounts.extend(a for a in (parse_money(m) for m in _RUPEE_RE.findall(line)) if a)
+        amounts.extend(a for a in (parse_money(m) for m in _RS_RE.findall(line)) if a)
     return amounts
 
 
@@ -452,6 +499,39 @@ def _train_card_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
     return items
 
 
+def _matches_tokens(name: str, tokens) -> bool:
+    haystack = re.sub(r"[^a-z0-9]", "", name.lower())
+    return any(re.sub(r"[^a-z0-9]", "", t) in haystack for t in tokens if t)
+
+
+def _collect_json_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
+    """Embedded JSON state from all scripts (handles prefixed assignments
+    like Myntra's window.__myx = {...}), deduplicated by name+price."""
+    merged: List[Dict[str, Any]] = []
+    seen = set()
+    for script in soup.find_all("script"):
+        text = script.string or script.get_text() or ""
+        if '"price"' not in text:
+            continue
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            continue
+        try:
+            payload = json.loads(text[start : end + 1])
+        except (ValueError, TypeError):
+            continue
+        for it in items_from_json_payload(payload, fallback_url):
+            key = (it["name"].lower(), it["price"])
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(it)
+            if len(merged) >= 12:
+                return merged
+    return merged
+
+
 def _card_quantity(card_text: str) -> Optional[str]:
     match = re.search(r"\b\d+(?:\.\d+)?\s*(?:ml|g|kg|ltr|litre|litres|l)\b", card_text, re.I)
     return re.sub(r"\s+", " ", match.group(0)).strip() if match else None
@@ -472,8 +552,12 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     items: List[Dict[str, Any]] = []
     seen = set()
     processed_cards = set()
-    for element in soup.find_all(string=lambda t: t and "₹" in t):
+    for element in soup.find_all(
+        string=lambda t: t and ("₹" in t or re.search(r"\bRs[.\s-]*\d", t))
+    ):
         if element.parent is not None and element.parent.name in ("script", "style"):
+            continue
+        if _is_chrome(element):
             continue
         card, card_text = _find_card(element)
         if not card_text or card is None or id(card) in processed_cards:
@@ -484,7 +568,22 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         amounts = _card_amounts(card_text)
         if not amounts:
             continue
-        name = _card_name(card_text)
+        heading = _heading_name(card)
+        candidate = _card_name(card_text)
+        name = heading or candidate
+        # Brand-heading layouts (Myntra: brand h3 + product line beneath):
+        # combine a short heading with the next product line when distinct.
+        if heading and len(heading) < 40:
+            rest = "\n".join(l for l in card_text.splitlines() if l.strip() != heading)
+            product_line = _card_name(rest)
+            if (
+                product_line
+                and product_line != heading
+                and heading not in product_line
+                and product_line not in heading
+                and len(re.findall(r"[A-Za-z]{3,}", product_line)) >= 3
+            ):
+                name = f"{heading} {product_line}"
         if not name:
             continue
         # Selling price is the lowest genuine amount; MRP is a larger struck amount.
@@ -515,13 +614,22 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     # results whose titles use different words than the query).
     tokens = [t for t in re.findall(r"[a-z]{3,}", query.lower()) if t not in ("the", "and", "for")]
     if tokens:
-        matched = [
-            it for it in items if any(token in it["name"].lower() for token in tokens)
-        ]
+        matched = [it for it in items if _matches_tokens(it["name"], tokens)]
         if matched:
             items = matched
     if items:
         return items
+
+    # 1a) Embedded JSON state (e.g. Myntra window.__myx searchData products).
+    # Token-filtered so unrelated widget JSON cannot win over real results.
+    json_items = _collect_json_items(soup, fallback_url)
+    if json_items:
+        if tokens:
+            matched_json = [it for it in json_items if _matches_tokens(it["name"], tokens)]
+            if matched_json:
+                return matched_json[:6]
+        else:
+            return json_items[:6]
 
     # 1b) Bare-integer price cards (e.g. Instamart, where ₹ is a CSS
     #     pseudo-element and DOM text is just "30"). Only used when no
@@ -534,6 +642,8 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         string=lambda t: t and re.fullmatch(r"[0-9][0-9,]*", t.strip() or "")
     ):
         if element.parent is not None and element.parent.name in ("script", "style"):
+            continue
+        if _is_chrome(element):
             continue
         card, card_text = _find_card(element)
         if not card_text or card is None or id(card) in numeric_processed:
@@ -575,9 +685,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         if len(numeric_items) >= 6:
             break
     if tokens:
-        matched_numeric = [
-            it for it in numeric_items if any(token in it["name"].lower() for token in tokens)
-        ]
+        matched_numeric = [it for it in numeric_items if _matches_tokens(it["name"], tokens)]
         if matched_numeric:
             numeric_items = matched_numeric
     if numeric_items:
@@ -597,28 +705,13 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     #     names + links; prices live on detail pages). Honest price=None.
     listing_items = _listing_items(soup, fallback_url)
     if tokens:
-        matched_listings = [
-            it for it in listing_items if any(token in it["name"].lower() for token in tokens)
-        ]
+        matched_listings = [it for it in listing_items if _matches_tokens(it["name"], tokens)]
         if matched_listings:
             listing_items = matched_listings
     if listing_items:
         return listing_items
 
-    # 2) Fallback: embedded JSON state (Next.js data, JSON-LD, etc.).
-    for script in soup.find_all("script"):
-        text = script.string or script.get_text() or ""
-        if '"price"' not in text and "<!--" not in text:
-            continue
-        candidate = text.strip()
-        if candidate.startswith("{") or candidate.startswith("["):
-            try:
-                items = items_from_json_payload(json.loads(candidate), fallback_url)
-            except (ValueError, TypeError):
-                items = []
-            if items:
-                return items
-    return items
+    return []
 
 
 # --------------------------------------------------------------------------
@@ -806,6 +899,14 @@ async def fetch_platform_items(
                 except Exception:
                     pass
                 await page.wait_for_timeout(2_000)
+                # Lazy-rendered result lists (Amazon/Myntra) need scrolling
+                # for below-fold cards to enter the DOM.
+                for _ in range(2):
+                    try:
+                        await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
+                        await page.wait_for_timeout(1_200)
+                    except Exception:
+                        break
                 html = await page.content()
             finally:
                 await context.close()

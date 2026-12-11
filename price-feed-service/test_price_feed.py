@@ -188,7 +188,7 @@ class PlatformConfigTests(unittest.TestCase):
         self.assertEqual(p["blinkit"]["login_url"], "https://blinkit.com/")
         self.assertTrue(p["instamart"]["search_url"].startswith("https://instamart.in/search?query="))
         self.assertEqual(p["instamart"]["login_url"], "https://instamart.in/")
-        self.assertTrue(p["zomato"]["search_url"].startswith("https://www.zomato.com/chennai/delivery"))
+        self.assertTrue(p["zomato"]["search_url"].startswith("https://www.zomato.com/chennai/restaurants?q="))
         self.assertEqual(p["zomato"]["login_url"], "https://www.zomato.com/login")
         self.assertEqual(p["swiggy"]["login_url"], "https://www.swiggy.com/")
         self.assertEqual(p["bookmyshow"]["login_url"], "https://in.bookmyshow.com/explore/home/chennai")
@@ -272,6 +272,76 @@ class TrainCardTests(unittest.TestCase):
         self.assertIn("05:00", items[0]["variant"])
         self.assertIsNone(items[0]["price"])  # fare behind Refresh -> honest None
         self.assertIsNone(items[1]["price"])
+
+
+AMAZON_HTML = """
+<html><body>
+<header><div class="nav-search"><span>Under ₹500 deals</span></div></header>
+<form id="s-search-form">
+<ul>
+  <li data-asin="B0TEST1234">
+    <h2><a href="https://www.amazon.in/dp/B0TEST1234"><span>Noise Buds Mini X Truly Wireless Earbuds</span></a></h2>
+    <div>4.1 out of 5 stars 12,345 ratings | Free delivery tomorrow by Amazon | Great audio quality with long battery backup and deep bass drivers for music lovers everywhere</div>
+    <div><span class="a-price"><span class="a-offscreen">₹1,099</span></span> <span class="a-text-price">₹2,999</span></div>
+  </li>
+</ul>
+</form>
+</body></html>
+"""
+
+ZOMATO_CARD_HTML = """
+<html><body>
+  <div class="wrap">
+    <a href="https://www.zomato.com/chennai/yaghma-kababs">
+      <div>Yaghma Kababs</div>
+      <div>4.4</div>
+      <div>Rolls, Kebab, North Indian, African</div>
+      <div>₹200 for one</div>
+      <div>30-35 min</div>
+    </a>
+  </div>
+</body></html>
+"""
+
+
+class AmazonZomatoCardTests(unittest.TestCase):
+    def test_amazon_data_asin_card_uses_heading_and_skips_chrome(self):
+        items = server.items_from_html(AMAZON_HTML, "wireless earbuds", "https://www.amazon.in/s?k=earbuds")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "Noise Buds Mini X Truly Wireless Earbuds")
+        self.assertEqual(items[0]["price"], 1099.0)
+        self.assertEqual(items[0]["mrp"], 2999.0)
+
+    def test_zomato_anchor_card_name_not_cuisines(self):
+        items = server.items_from_html(ZOMATO_CARD_HTML, "chicken biryani", "https://www.zomato.com/chennai/restaurants?q=x")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "Yaghma Kababs")
+        self.assertEqual(items[0]["price"], 200.0)
+
+
+MYNTRA_HTML = """
+<html><body>
+  <aside class="filters"><div>PRICE</div><div>₹100 - ₹10,100+</div></aside>
+  <ul>
+    <li class="product-base">
+      <a href="https://www.myntra.com/tshirts/brand/123/buy">
+        <h3>Gini and Jony</h3>
+        <div>Boys Printed T-shirt with Shorts</div>
+        <div><span>Rs. 592</span> <span>Rs-1799</span> (67% OFF)</div>
+      </a>
+    </li>
+  </ul>
+</body></html>
+"""
+
+
+class MyntraCardTests(unittest.TestCase):
+    def test_rs_prices_and_brand_plus_product_name(self):
+        items = server.items_from_html(MYNTRA_HTML, "tshirt", "https://www.myntra.com/search?text=tshirt")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "Gini and Jony Boys Printed T-shirt with Shorts")
+        self.assertEqual(items[0]["price"], 592.0)
+        self.assertEqual(items[0]["mrp"], 1799.0)
 
 
 class HttpContractTests(unittest.TestCase):
