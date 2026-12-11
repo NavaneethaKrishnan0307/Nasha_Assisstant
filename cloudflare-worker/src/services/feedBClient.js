@@ -27,6 +27,59 @@ export function getFeedBConfig(env = {}) {
   };
 }
 
+/**
+ * Add an item to the cart inside the logged-in Feed-B browser profile
+ * (zepto/blinkit/instamart). Payment is never touched — the user reviews
+ * the cart and pays in the platform app. Returns null on any failure.
+ */
+export async function fetchFeedBCartAdd({
+  env = {},
+  fetchImpl = fetch,
+  platform,
+  query = "",
+  pincode = "",
+  location = "",
+  timeoutMs = 8000
+} = {}) {
+  const cfg = getFeedBConfig(env);
+  if (!cfg.configured || !platform || !query) return null;
+  try {
+    const url = new URL(cfg.baseUrl);
+    // FEED_B_URL conventionally ends with /search; cart endpoint sits beside it.
+    url.pathname = url.pathname.endsWith("/search")
+      ? `${url.pathname.slice(0, -"/search".length)}/cart/add`
+      : `${url.pathname.replace(/\/$/, "")}/cart/add`;
+    url.search = "";
+    const data = await fetchJsonWithTimeout(
+      url.toString(),
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          "x-api-key": cfg.apiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        body: JSON.stringify({ platform, query, pincode, location })
+      },
+      Math.max(timeoutMs, 90000),
+      fetchImpl
+    );
+    if (!data?.ok) return null;
+    return {
+      added: {
+        name: coerceOptionalString(data?.added?.name) || query,
+        price: coerceOptionalNumber(data?.added?.price)
+      },
+      totalText: coerceOptionalString(data?.totalText) || null,
+      cartUrl: coerceOptionalString(data?.cartUrl) || null,
+      collectedAt: coerceOptionalString(data?.collectedAt) || null
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchFeedBItems({
   env = {},
   fetchImpl = fetch,

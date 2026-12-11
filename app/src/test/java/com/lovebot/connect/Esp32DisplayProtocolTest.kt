@@ -139,6 +139,37 @@ class Esp32DisplayProtocolTest {
     }
 
     @Test
+    fun build_mapsCartSummaryToCartSummaryType() {
+        val payload = RichAssistantPayload(
+            cartSummary = com.lovebot.connect.assistant.model.CartSummaryData(
+                items = listOf(
+                    com.lovebot.connect.assistant.model.CartSummaryItem(
+                        name = "Amul Gold Special Fresh Milk | Pouch",
+                        price = 38.0,
+                        platform = "Zepto"
+                    )
+                ),
+                totalText = "To pay ₹38"
+            )
+        )
+        val json = Esp32DisplayProtocol.build(payload, "added to cart", RobotExpression.HAPPY, "rc1")
+        assertEquals("cart_summary", json.getString("type"))
+        assertEquals("₹38", json.getJSONArray("results").getJSONObject(0).getString("price"))
+    }
+
+    @Test
+    fun parseSuccessBody_parsesCartSummary() {
+        val outcome = NashaAiApiService().parseSuccessBody(
+            """{"reply":"Added to cart","richPayload":{"cartSummary":{"items":[{"name":"Amul Gold","price":38,"platform":"Zepto"}],"totalText":"To pay ₹38","cartUrl":"https://zepto.com/cart"}}}"""
+        )
+        assertTrue(outcome is NashaAiApiService.ApiOutcome.Success)
+        val cart = (outcome as NashaAiApiService.ApiOutcome.Success).richPayload?.cartSummary
+        assertEquals("Amul Gold", cart?.items?.firstOrNull()?.name)
+        assertEquals(38.0, cart?.items?.firstOrNull()?.price ?: -1.0, 0.01)
+        assertEquals("To pay ₹38", cart?.totalText)
+    }
+
+    @Test
     fun client_postsDisplayJsonToEsp32Endpoint() = runTest {
         val server = MockWebServer()
         server.enqueue(MockResponse().setResponseCode(200).setBody("{\"ok\":true}"))

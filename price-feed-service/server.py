@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 from bs4 import BeautifulSoup
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).parent
 PROFILE_ROOT = BASE_DIR / "browser-profiles"
@@ -53,17 +54,20 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
         "name": "Zepto",
         "search_url": "https://zepto.com/search?query={q}",
         "login_url": "https://zepto.com/",
+        "cart_url": "https://zepto.com/cart",
     },
     "blinkit": {
         "name": "Blinkit",
         "search_url": "https://blinkit.com/s/?q={q}",
         "login_url": "https://blinkit.com/",
+        "cart_url": "https://blinkit.com/cart",
     },
     "instamart": {
         "name": "Swiggy Instamart",
         "search_url": "https://instamart.in/search?query={q}",
         # Instamart login is the Swiggy account popup on the homepage.
         "login_url": "https://instamart.in/",
+        "cart_url": "https://instamart.in/cart",
     },
     # --- Food delivery ---
     "zomato": {
@@ -930,6 +934,109 @@ async def fetch_platform_items(
 # HTTP API
 # --------------------------------------------------------------------------
 
+class CartAddRequest(BaseModel):
+    platform: str
+    query: str
+    pincode: str = ""
+    location: str = ""
+
+
+async def _cart_add_impl(platform: str, query: str, pincode: str, location: str) -> Dict[str, Any]:
+    """Add the first exact-match product to the cart in the logged-in
+    persistent browser profile, then read the cart drawer total.
+    Payment itself is NEVER touched — the user completes it in the app."""
+    from playwright.async_api import async_playwright
+    from urllib.parse import quote_plus
+
+    search_url = PLATFORMS[platform]["search_url"].format(q=quote_plus(query))
+    cart_url = PLATFORMS[platform].get("cart_url") or search_url
+    profile_dir = PROFILE_ROOT / platform
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    tokens = [t for t in re.findall(r"[a-z]{3,}", query.lower())]
+    qty_match = re.search(r"(\d+)\s*(ml|g|kg|ltr|litre|l)\b", query.lower())
+    qty_token = (qty_match.group(0).replace(" ", "") if qty_match else "")
+
+    async with _lock_for(platform):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 800},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=6_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(1_500)
+                for _ in range(2):
+                    try:
+                        await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
+                        await page.wait_for_timeout(1_200)
+                    except Exception:
+                        break
+                click_result = await page.evaluate(
+                    """({ tokens, qty }) => {
+                        const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+                        const btns = Array.from(document.querySelectorAll('button')).filter(b => {
+                            const t = (b.innerText || '').trim().toUpperCase();
+                            return t.startsWith('ADD') || t === '+' || (b.getAttribute('aria-label') || '').toLowerCase().includes('add');
+                        });
+                        for (const btn of btns) {
+                            let n = btn; let txt = '';
+                            for (let d = 0; d < 9 && n; d++) {
+                                n = n.parentElement;
+                                if (n && n.innerText && n.innerText.length > 40) { txt = n.innerText; break; }
+                            }
+                            const hay = norm(txt);
+                            const allTokens = tokens.every(tok => hay.includes(norm(tok)));
+                            const qtyOk = !qty || hay.includes(norm(qty));
+                            if (allTokens && qtyOk) {
+                                btn.click();
+                                return { clicked: true, cardText: txt.slice(0, 300) };
+                            }
+                        }
+                        return { clicked: false, total: btns.length };
+                    }""",
+                    {"tokens": tokens, "qty": qty_token},
+                )
+                if not click_result or not click_result.get("clicked"):
+                    return {
+                        "ok": False,
+                        "error": "ITEM_NOT_FOUND",
+                        "message": f"No exact-match product with an ADD button was found for '{query}' on {PLATFORMS[platform]['name']}.",
+                    }
+                card_text = click_result.get("cardText") or ""
+                added_name = _card_name(card_text)
+                amounts = _card_amounts(card_text)
+                added_price = min(amounts) if amounts else None
+                await page.wait_for_timeout(2_500)
+                # Open cart (button preferred; direct cart URL as fallback)
+                try:
+                    await page.get_by_role("button", name="Cart").first.click(timeout=6_000)
+                except Exception:
+                    await page.goto(cart_url, wait_until="domcontentloaded", timeout=30_000)
+                await page.wait_for_timeout(3_500)
+                body_text = await page.locator("body").inner_text()
+                total_text = None
+                for line in body_text.splitlines():
+                    if re.search(r"(to pay|grand total|bill total|total amount)", line, re.I) and "₹" in line:
+                        total_text = re.sub(r"\s+", " ", line).strip()[:160]
+                        break
+                return {
+                    "ok": True,
+                    "added": {"name": added_name, "price": added_price},
+                    "totalText": total_text,
+                    "cartUrl": page.url,
+                    "collectedAt": datetime.now(timezone.utc).isoformat(),
+                }
+            finally:
+                await context.close()
+
+
 app = FastAPI(title="LoveBot Feed-B live price service")
 
 
@@ -997,6 +1104,26 @@ async def search(
             "items": items,
         }
     )
+
+
+@app.post("/cart/add", dependencies=[Depends(require_api_key)])
+async def cart_add(req: CartAddRequest) -> JSONResponse:
+    platform_key = normalize_platform(req.platform)
+    if platform_key not in ("zepto", "blinkit", "instamart"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"cart add not supported for platform '{req.platform}'. Use prepareQuickCommercePurchase handoff instead.",
+        )
+    if not req.query.strip():
+        raise HTTPException(status_code=400, detail="query is required")
+    try:
+        result = await asyncio.wait_for(
+            _cart_add_impl(platform_key, req.query.strip(), req.pincode.strip(), req.location.strip()),
+            timeout=SEARCH_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError:
+        result = {"ok": False, "error": "TIMEOUT", "message": "Cart add timed out; open the platform app to add the item manually."}
+    return JSONResponse({**result, "platform": PLATFORMS[platform_key]["name"], "platformKey": platform_key, "query": req.query.strip()})
 
 
 if __name__ == "__main__":

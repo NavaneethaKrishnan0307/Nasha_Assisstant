@@ -1,6 +1,7 @@
 import { coerceOptionalNumber, coerceOptionalString, fetchJsonWithTimeout } from "../utils.js";
 import { comparePrices, parseProductVariantAttributes } from "./comparisonService.js";
 import { createPriceHistoryStore } from "./priceHistoryStore.js";
+import { fetchFeedBCartAdd } from "./feedBClient.js";
 import { normalizeToCommonProductSchema, PRICE_TYPES } from "./resultNormalizer.js";
 import { createSearchStorageStore, STORAGE_AREAS } from "./searchStorageStore.js";
 import { createSupabaseRepository } from "./supabaseRepository.js";
@@ -580,15 +581,56 @@ export function createQuickCommerceService({
     }
 
     const attrs = parseProductVariantAttributes(query);
+
+    // Optional cart stage (explicit buy intent): add the matched item to the
+    // cart inside the logged-in Feed-B browser. Payment is never automated.
+    let cart = null;
+    if (
+      args.addToCart === true &&
+      ["zepto", "blinkit", "swiggy_instamart"].includes(platformDef.platformKey)
+    ) {
+      cart = await fetchFeedBCartAdd({
+        env,
+        fetchImpl,
+        platform: platformDef.platformKey,
+        query,
+        pincode: loc.pincode || "",
+        location: loc.label,
+        timeoutMs
+      }).catch(() => null);
+    }
+    const cartSummary = cart
+      ? {
+          items: [
+            {
+              name: cart.added?.name || query,
+              price: cart.added?.price ?? null,
+              platform: platformDef.platformName
+            }
+          ],
+          totalText: cart.totalText || null,
+          cartUrl: cart.cartUrl || targetUrl
+        }
+      : null;
+
     const paymentHandoff = {
       stage: "USER_COMPLETES_IN_PROVIDER_APP",
       botCompletesPayment: false,
-      steps: [
-        `Opening ${platformDef.platformName} for "${query}"`,
-        `Tap Add on the ${attrs.quantityLabel || query} pack`,
-        `Tap Checkout in ${platformDef.platformName}`,
-        `Pay by scanning the UPI QR shown by ${platformDef.platformName} at checkout (or choose another payment option there)`
-      ],
+      ...(cart ? { cartAdded: true, cart } : {}),
+      steps: cart
+        ? [
+            `Added ${cart.added?.name || query} to your ${platformDef.platformName} cart`,
+            ...(cart.totalText ? [`Cart: ${cart.totalText}`] : []),
+            `Review your cart in the ${platformDef.platformName} app`,
+            `Tap Checkout in ${platformDef.platformName}`,
+            `Pay by scanning the UPI QR shown by ${platformDef.platformName} at checkout (or choose another payment option there)`
+          ]
+        : [
+            `Opening ${platformDef.platformName} for "${query}"`,
+            `Tap Add on the ${attrs.quantityLabel || query} pack`,
+            `Tap Checkout in ${platformDef.platformName}`,
+            `Pay by scanning the UPI QR shown by ${platformDef.platformName} at checkout (or choose another payment option there)`
+          ],
       qrNote: `${platformDef.platformName} generates the payment QR at its own checkout after you place the order. I can't generate that QR here — please scan the QR shown in the ${platformDef.platformName} app to complete payment.`
     };
 
@@ -612,12 +654,16 @@ export function createQuickCommerceService({
       collected_at: search?.collected_at || buildVerifiedTimestamp(nowProvider).iso,
       bookingState: BOOKING_STATES.OPENING_PROVIDER,
       paymentHandoff,
-      message: `Opening ${platformDef.platformName} for ${query}. Add it to cart and complete payment there by scanning the UPI QR at ${platformDef.platformName} checkout — I won't pay on my own.`,
+      ...(cartSummary ? { cartSummary } : {}),
+      message: cart
+        ? `Added ${cart.added?.name || query} to your ${platformDef.platformName} cart${cart.totalText ? ` (${cart.totalText})` : ""}. Review the cart and complete payment by scanning the UPI QR at ${platformDef.platformName} checkout — I won't pay on my own.`
+        : `Opening ${platformDef.platformName} for ${query}. Add it to cart and complete payment there by scanning the UPI QR at ${platformDef.platformName} checkout — I won't pay on my own.`,
       richPayload: {
         bookingState: BOOKING_STATES.OPENING_PROVIDER,
         verificationStatus: search?.verificationStatus,
         lastCheckedAt: search?.richPayload?.lastCheckedAt || search?.collected_at || null,
         priceComparison: search?.richPayload?.priceComparison || null,
+        ...(cartSummary ? { cartSummary } : {}),
         providerAction: {
           label: `Buy on ${platformDef.platformName}`,
           url: targetUrl,

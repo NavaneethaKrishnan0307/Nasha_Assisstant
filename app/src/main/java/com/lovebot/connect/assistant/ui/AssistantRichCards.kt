@@ -104,6 +104,22 @@ fun AssistantRichPayloadView(
             .padding(top = 6.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        payload.cartSummary?.let { cart ->
+            CartSummaryCard(
+                cart = cart,
+                surfaceColor = surfaceColor,
+                primaryColor = primaryColor,
+                textColor = textColor,
+                mutedText = mutedText,
+                borderColor = borderColor,
+                onOpenCart = {
+                    cart.cartUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                        onOpenProviderUrl(ProviderActionLink("Review Cart", url, "Cart"))
+                    }
+                }
+            )
+        }
+
         if (payload.movies.isNotEmpty()) {
             MovieResultsCard(
                 movies = payload.movies,
@@ -1979,6 +1995,80 @@ private fun PriceRow(
             fontWeight = if (bold) FontWeight.Bold else FontWeight.Medium,
             color = valueColor
         )
+    }
+}
+
+@Composable
+private fun CartSummaryCard(
+    cart: com.lovebot.connect.assistant.model.CartSummaryData,
+    surfaceColor: Color,
+    primaryColor: Color,
+    textColor: Color,
+    mutedText: Color,
+    borderColor: Color,
+    onOpenCart: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = surfaceColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+                text = "Cart Summary",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = primaryColor
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            cart.items.forEach { item ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = item.name,
+                        fontSize = 13.sp,
+                        color = textColor,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = item.price?.let { if (it % 1.0 == 0.0) "₹${it.toLong()}" else "₹$it" } ?: "",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = textColor
+                    )
+                }
+            }
+            cart.totalText?.let { total ->
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(text = total, fontSize = 12.sp, color = mutedText)
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Review your cart and pay in the platform app (UPI QR at checkout).",
+                fontSize = 11.sp,
+                color = mutedText
+            )
+            if (!cart.cartUrl.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = onOpenCart,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = primaryColor,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Review Cart", fontSize = 12.sp)
+                }
+            }
+        }
     }
 }
 

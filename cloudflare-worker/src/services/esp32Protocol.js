@@ -144,6 +144,24 @@ function detailOf(...parts) {
 export function buildDisplayFromRichPayload(richPayload, { speech = "", expression = "speaking", requestId = "", page = 0 } = {}) {
   if (!richPayload || typeof richPayload !== "object") return null;
 
+  if (richPayload.cartSummary && Array.isArray(richPayload.cartSummary.items) && richPayload.cartSummary.items.length > 0) {
+    return buildDisplayMessage({
+      requestId,
+      type: "cart_summary",
+      title: "Cart Summary",
+      expression: "happy",
+      speech,
+      page,
+      results: richPayload.cartSummary.items.map((item) => ({
+        name: item.name,
+        price: item.price ?? null,
+        platform: item.platform || null,
+        availability: richPayload.cartSummary.totalText || null,
+        detail: richPayload.cartSummary.totalText || null
+      }))
+    });
+  }
+
   const comparison = richPayload.priceComparison;
   if (comparison && Array.isArray(comparison.items) && comparison.items.length > 0) {
     const isQuickCommerce = (comparison.domain || "") === "quick_commerce";

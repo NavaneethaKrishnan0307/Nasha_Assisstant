@@ -2366,7 +2366,8 @@ function buildFallbackToolArgs(toolName, message) {
       query: cleaned || String(message || "").trim().slice(0, 120),
       ...(loc ? { location: loc } : {}),
       ...(pincodeMatch?.[1] ? { pincode: pincodeMatch[1] } : {}),
-      track: /\btrack\b/i.test(lower)
+      track: /\btrack\b/i.test(lower),
+      addToCart: /\b(?:buy|order|purchase|add)\b/i.test(lower)
     };
   }
   if (

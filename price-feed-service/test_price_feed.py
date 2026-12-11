@@ -344,6 +344,53 @@ class MyntraCardTests(unittest.TestCase):
         self.assertEqual(items[0]["mrp"], 1799.0)
 
 
+class CartAddTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(server.app)
+        self._saved_key = os.environ.get("PRICE_FEED_API_KEY")
+        os.environ["PRICE_FEED_API_KEY"] = "cart-secret"
+
+    def tearDown(self):
+        if self._saved_key is None:
+            os.environ.pop("PRICE_FEED_API_KEY", None)
+        else:
+            os.environ["PRICE_FEED_API_KEY"] = self._saved_key
+
+    def test_cart_add_requires_key(self):
+        res = self.client.post("/cart/add", json={"platform": "zepto", "query": "milk"})
+        self.assertEqual(res.status_code, 401)
+
+    def test_cart_add_contract_with_mocked_impl(self):
+        impl = AsyncMock(
+            return_value={
+                "ok": True,
+                "added": {"name": "Amul Gold Special Fresh Milk | Pouch", "price": 38.0},
+                "totalText": "To pay ₹38",
+                "cartUrl": "https://zepto.com/cart",
+                "collectedAt": "2026-12-11T10:00:00+00:00",
+            }
+        )
+        with patch.object(server, "_cart_add_impl", impl):
+            res = self.client.post(
+                "/cart/add",
+                json={"platform": "zepto", "query": "Amul Gold Special Fresh Milk 500 ml"},
+                headers={"x-api-key": "cart-secret"},
+            )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["added"]["price"], 38.0)
+        self.assertEqual(body["platformKey"], "zepto")
+
+    def test_cart_add_rejects_unsupported_platform(self):
+        res = self.client.post(
+            "/cart/add",
+            json={"platform": "district", "query": "movie"},
+            headers={"x-api-key": "cart-secret"},
+        )
+        self.assertEqual(res.status_code, 400)
+
+
 class HttpContractTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)

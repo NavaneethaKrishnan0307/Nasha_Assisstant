@@ -756,6 +756,11 @@ export function createCommerceTravelTools({
           track: {
             type: "boolean",
             description: "Set true to also add the item to scheduled price tracking"
+          },
+          addToCart: {
+            type: "boolean",
+            description:
+              "Set true for explicit buy/order intent: adds the matched item to the user's cart in their logged-in platform account (Feed-B browser) and returns the cart summary/total. Payment still happens in the platform app."
           }
         },
         required: ["platform", "query"]

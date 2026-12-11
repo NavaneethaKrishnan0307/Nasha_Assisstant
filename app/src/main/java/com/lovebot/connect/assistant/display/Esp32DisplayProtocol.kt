@@ -106,6 +106,28 @@ object Esp32DisplayProtocol {
     ): JSONObject? {
         if (payload == null) return null
 
+        payload.cartSummary?.let { cart ->
+            if (cart.items.isNotEmpty()) {
+                return buildMessage(
+                    type = "cart_summary",
+                    title = "Cart Summary",
+                    results = cart.items.map { item ->
+                        DisplayResult(
+                            name = item.name,
+                            price = formatPrice(item.price),
+                            platform = item.platform,
+                            availability = cart.totalText,
+                            detail = cart.totalText
+                        )
+                    },
+                    speech = speech,
+                    expression = "happy",
+                    requestId = requestId,
+                    present = true
+                )
+            }
+        }
+
         payload.priceComparison?.let { comparison ->
             if (comparison.items.isNotEmpty()) {
                 val quickCommerce = comparison.domain == "quick_commerce"

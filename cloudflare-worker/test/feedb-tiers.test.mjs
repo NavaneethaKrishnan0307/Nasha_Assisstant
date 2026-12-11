@@ -16,11 +16,26 @@ const FEED_ITEMS = {
   redbus: [{ name: "zingbus plus", price: 855, variant: "21:40 - 06:30", url: "https://www.redbus.in/x", inStock: true }],
   irctc: [{ name: "VAIGAI SF EXP (12635)", price: null, variant: "13:15 | CHENNAI EGMORE", url: "https://www.irctc.co.in/nget/train-search", inStock: true }],
   district: [{ name: "Pushpa 2", price: null, url: "https://www.district.in/movies/pushpa-2", inStock: true }],
-  swiggy: [{ name: "Chicken Biriyani", price: 330, url: "https://www.swiggy.com/search?query=chicken+biryani", inStock: true }]
+  swiggy: [{ name: "Chicken Biriyani", price: 330, url: "https://www.swiggy.com/search?query=chicken+biryani", inStock: true }],
+  zepto: [{ name: "Amul Gold Special Fresh Milk | Pouch", price: 38, quantity: "500 ml", url: "https://zepto.com/search?query=x", inStock: true }]
 };
 
 function mockFetch(url) {
   const u = String(url);
+  if (u.includes("feed.test/cart/add")) {
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          added: { name: "Amul Gold Special Fresh Milk | Pouch", price: 38 },
+          totalText: "To pay ₹38",
+          cartUrl: "https://zepto.com/cart",
+          collectedAt: "2026-12-11T10:00:00.000Z"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+  }
   if (u.includes("feed.test/search")) {
     const platform = new URL(u).searchParams.get("platform");
     const items = FEED_ITEMS[platform] || [];
@@ -152,6 +167,23 @@ test("composed movie tool lists theatres/showtimes honestly without partner feed
   assert.deepEqual(detectClearTier2ToolNames("Book two tickets for Pushpa 2 in Chennai today"), [
     "listMovieTheatresAndShowtimes"
   ]);
+});
+
+test("prepare purchase with addToCart returns cart summary and keeps payment manual", async () => {
+  const byName = buildTools();
+  const res = await byName.get("prepareQuickCommercePurchase").function({
+    platform: "zepto",
+    query: "Amul Gold Special Fresh Milk 500 ml",
+    pincode: "600100",
+    addToCart: true
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.paymentHandoff.cartAdded, true);
+  assert.equal(res.paymentHandoff.botCompletesPayment, false);
+  assert.match(res.paymentHandoff.steps[0], /Added/);
+  assert.equal(res.richPayload.cartSummary.totalText, "To pay ₹38");
+  assert.equal(res.richPayload.cartSummary.items[0].price, 38);
+  assert.match(res.message, /Added/);
 });
 
 test("movie search uses Feed-B District listings", async () => {
