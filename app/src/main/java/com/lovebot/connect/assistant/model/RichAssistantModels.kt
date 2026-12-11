@@ -348,13 +348,21 @@ data class BookingsData(
 data class CartSummaryItem(
     val name: String,
     val price: Double? = null,
-    val platform: String? = null
+    val platform: String? = null,
+    val mrp: Double? = null,
+    val discount: String? = null,
+    val discountPercent: Int? = null,
+    val quantity: String? = null,
+    val imageUrl: String? = null,
+    val productUrl: String? = null
 )
 
 data class CartSummaryData(
     val items: List<CartSummaryItem> = emptyList(),
     val totalText: String? = null,
-    val cartUrl: String? = null
+    val cartUrl: String? = null,
+    val purchaseId: String? = null,
+    val provider: String? = null
 )
 
 data class RichAssistantPayload(
@@ -528,7 +536,13 @@ private fun parseCartSummary(obj: JSONObject?): CartSummaryData? {
             CartSummaryItem(
                 name = name,
                 price = itemObj.optDoubleOrNull("price"),
-                platform = itemObj.optStringOrNull("platform")
+                platform = itemObj.optStringOrNull("platform"),
+                mrp = itemObj.optDoubleOrNull("mrp"),
+                discount = itemObj.optStringOrNull("discount"),
+                discountPercent = itemObj.optIntOrNull("discountPercent"),
+                quantity = itemObj.optStringOrNull("quantity"),
+                imageUrl = itemObj.optStringOrNull("imageUrl"),
+                productUrl = itemObj.optStringOrNull("productUrl")
             )
         )
     }
@@ -536,7 +550,9 @@ private fun parseCartSummary(obj: JSONObject?): CartSummaryData? {
     return CartSummaryData(
         items = items,
         totalText = obj.optStringOrNull("totalText"),
-        cartUrl = obj.optStringOrNull("cartUrl")
+        cartUrl = obj.optStringOrNull("cartUrl"),
+        purchaseId = obj.optStringOrNull("purchaseId"),
+        provider = obj.optStringOrNull("provider")
     )
 }
 

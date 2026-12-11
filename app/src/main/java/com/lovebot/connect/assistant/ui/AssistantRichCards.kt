@@ -77,6 +77,7 @@ import com.lovebot.connect.assistant.model.BusSeatMapData
 import com.lovebot.connect.assistant.model.MovieCardItem
 import com.lovebot.connect.assistant.model.MovieSeatMapData
 import com.lovebot.connect.assistant.model.PriceComparisonData
+import com.lovebot.connect.assistant.model.PriceComparisonItem
 import com.lovebot.connect.assistant.model.PriceHistoryData
 import com.lovebot.connect.assistant.model.ProviderActionLink
 import com.lovebot.connect.assistant.model.RestaurantCardItem
@@ -120,7 +121,8 @@ fun AssistantRichPayloadView(
                     cart.cartUrl?.takeIf { it.isNotBlank() }?.let { url ->
                         onOpenProviderUrl(ProviderActionLink("Review Cart", url, "Cart"))
                     }
-                }
+                },
+                onConfirm = { onSendPrompt("Yes") }
             )
         }
 
@@ -395,6 +397,9 @@ fun AssistantRichPayloadView(
                 borderColor = borderColor,
                 onOpenUrl = { url, platform ->
                     onOpenProviderUrl(ProviderActionLink("Open $platform", url, platform))
+                },
+                onOrderItem = { item ->
+                    onSendPrompt(buildOrderPrompt(item))
                 }
             )
         }
@@ -1484,6 +1489,21 @@ private fun BusSeatLayoutCard(
     }
 }
 
+/**
+ * Sentence the assistant understands as "add this exact product to the real
+ * cart". It carries the product URL and the price the user just saw, so the
+ * provider page can be re-checked before anything is added.
+ */
+private fun buildOrderPrompt(item: PriceComparisonItem): String = buildString {
+    append("Place the order for ")
+    append(item.productName)
+    append(" on ")
+    append(item.platform)
+    item.productPrice?.let { append(" at price ₹").append(if (it % 1.0 == 0.0) it.toLong().toString() else it.toString()) }
+    item.quantity?.takeIf { it.isNotBlank() }?.let { append(" (").append(it).append(")") }
+    item.productUrl?.takeIf { it.isNotBlank() }?.let { append("\n").append(it) }
+}
+
 @Composable
 private fun PriceComparisonTableCard(
     comparison: PriceComparisonData,
@@ -1494,7 +1514,8 @@ private fun PriceComparisonTableCard(
     textColor: Color,
     mutedText: Color,
     borderColor: Color,
-    onOpenUrl: (String, String) -> Unit
+    onOpenUrl: (String, String) -> Unit,
+    onOrderItem: (PriceComparisonItem) -> Unit
 ) {
     val isQuickCommerce = comparison.domain.equals("quick_commerce", ignoreCase = true)
     val icon = if (isQuickCommerce) Icons.Filled.LocalGroceryStore else Icons.Filled.ShoppingBag
@@ -1674,11 +1695,27 @@ private fun PriceComparisonTableCard(
                                 }
                             }
                             if (!item.productUrl.isNullOrBlank()) {
-                                TextButton(
-                                    onClick = { onOpenUrl(item.productUrl, item.platform) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                ) {
-                                    Text("Open", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Column(horizontalAlignment = Alignment.End) {
+                                    TextButton(
+                                        onClick = { onOpenUrl(item.productUrl, item.platform) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Open", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    // "Order this" adds the exact product to that
+                                    // platform's real cart. Payment still happens on
+                                    // the provider's own page after a Yes.
+                                    TextButton(
+                                        onClick = { onOrderItem(item) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            "Order this",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = primaryColor
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2140,7 +2177,8 @@ private fun CartSummaryCard(
     textColor: Color,
     mutedText: Color,
     borderColor: Color,
-    onOpenCart: () -> Unit
+    onOpenCart: () -> Unit,
+    onConfirm: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -2158,20 +2196,48 @@ private fun CartSummaryCard(
             Spacer(modifier = Modifier.height(4.dp))
             cart.items.forEach { item ->
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = item.name,
-                        fontSize = 13.sp,
-                        color = textColor,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (!item.imageUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = item.imageUrl,
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                            contentScale = ContentScale.Crop
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.name,
+                            fontSize = 13.sp,
+                            color = textColor,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        item.quantity?.takeIf { it.isNotBlank() }?.let { qty ->
+                            Text(text = qty, fontSize = 11.sp, color = mutedText)
+                        }
+                        val offerLine = buildString {
+                            item.mrp?.let { append("MRP ${formatInr(it)}") }
+                            val discountLabel = item.discountPercent?.let { "$it% off" } ?: item.discount
+                            if (!discountLabel.isNullOrBlank()) {
+                                if (isNotEmpty()) append("  ")
+                                append(discountLabel)
+                            }
+                        }
+                        if (offerLine.isNotBlank()) {
+                            Text(text = offerLine, fontSize = 11.sp, color = mutedText)
+                        }
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = item.price?.let { if (it % 1.0 == 0.0) "₹${it.toLong()}" else "₹$it" } ?: "",
+                        text = item.price?.let(::formatInr) ?: "",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         color = textColor
@@ -2183,21 +2249,36 @@ private fun CartSummaryCard(
                 Text(text = total, fontSize = 12.sp, color = mutedText)
             }
             Spacer(modifier = Modifier.height(6.dp))
+            val providerLabel = cart.provider?.takeIf { it.isNotBlank() } ?: "the platform"
             Text(
-                text = "Review your cart and pay in the platform app (UPI QR at checkout).",
+                text = if (!cart.purchaseId.isNullOrBlank()) {
+                    "Say Yes (or tap below) to open the official $providerLabel checkout. Payment is completed inside $providerLabel — LoveBot never pays for you."
+                } else {
+                    "Review your cart and pay in the platform app (UPI QR at checkout)."
+                },
                 fontSize = 11.sp,
                 color = mutedText
             )
-            if (!cart.cartUrl.isNullOrBlank()) {
+            if (!cart.purchaseId.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Button(
-                    onClick = onOpenCart,
+                    onClick = onConfirm,
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = primaryColor,
                         contentColor = Color.White
                     )
+                ) {
+                    Text("Yes — continue to payment", fontSize = 12.sp)
+                }
+            }
+            if (!cart.cartUrl.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenCart,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Text("Review Cart", fontSize = 12.sp)
                 }
