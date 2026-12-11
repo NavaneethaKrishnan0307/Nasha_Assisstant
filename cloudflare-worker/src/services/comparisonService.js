@@ -59,7 +59,7 @@ const REQUIRED_BRAND_OR_LINE_RE =
   /\b(iphone|ipad|macbook|airpods|galaxy|pixel|oneplus|sony|boat|airdopes|rockerz|nirvana|jbl|bose|sennheiser|redmi|xiaomi|poco|realme|vivo|oppo|motorola|nothing|amul|oreo|maggi|cadbury|nescafe|mother\s*dairy|nandini)\b/gi;
 
 const LINE_MODEL_NUMBER_RE =
-  /\b(iphone|ipad|pixel|airdopes|rockerz|nord|redmi|poco|realme|oneplus|galaxy)\s+(?:series\s+)?([a-z]?\d{1,4})\b/gi;
+  /\b(iphone|ipad|pixel|airdopes|rockerz|nord|redmi|poco|realme|oneplus|galaxy|edge|moto)\s+(?:series\s+)?([a-z]?\d{1,4})\b/gi;
 
 export function parseProductVariantAttributes(titleOrQuery = "") {
   const text = String(titleOrQuery || "").toLowerCase();
@@ -179,8 +179,21 @@ export function areVariantsCompatible(targetAttrs, candidateAttrs) {
     }
   }
 
+  // Strong model-line match (e.g. "Edge 70" in the candidate): Amazon
+  // titles for Motorola often omit the brand entirely ("Edge 70 Pro 5G…"),
+  // so a missing brand token must not veto an exact line+number match.
+  const strongLineMatch =
+    Array.isArray(targetAttrs.lineModelNumbers) &&
+    targetAttrs.lineModelNumbers.length > 0 &&
+    candidateAttrs.rawText &&
+    targetAttrs.lineModelNumbers.every((pair) => {
+      const [line, num] = pair.split(":");
+      return new RegExp(`\\b${line}\\b[^\\n]{0,24}\\b${num}\\b`, "i").test(candidateAttrs.rawText);
+    });
+
   // -0.5 Reject sponsored / unrelated brand or product-line mismatches (e.g. Nord CE6 for iPhone 16, 3BAAN/bAot for boAt Airdopes 141)
   if (
+    !strongLineMatch &&
     Array.isArray(targetAttrs.brandAndLineTokens) &&
     targetAttrs.brandAndLineTokens.length > 0 &&
     candidateAttrs.rawText
@@ -198,7 +211,8 @@ export function areVariantsCompatible(targetAttrs, candidateAttrs) {
   if (
     Array.isArray(targetAttrs.lineModelNumbers) &&
     targetAttrs.lineModelNumbers.length > 0 &&
-    candidateAttrs.rawText
+    candidateAttrs.rawText &&
+    !strongLineMatch
   ) {
     for (const pair of targetAttrs.lineModelNumbers) {
       const [line, num] = pair.split(":");

@@ -392,6 +392,10 @@ def _card_amounts(card_text: str) -> List[float]:
     for idx, line in enumerate(lines):
         if re.search(r"\boff\b|cashback|wallet|coupon", line, re.I):
             continue
+        # Unit-price lines ("₹19.9/100 g", "₹40.7/100g", "per 100ml") are not
+        # selling prices — picking them produced the ₹99-style artifacts.
+        if re.search(r"/\s*(100\s*g|100\s*ml|serving|unit|pc)\b|per\s+(100|serving|unit)", line, re.I):
+            continue
         # Discount badges often split across lines ("₹1" / "OFF") — the
         # amount line alone looks like a price; skip only when the next
         # line is exactly the OFF fragment (not "(67% OFF)" MRP lines).

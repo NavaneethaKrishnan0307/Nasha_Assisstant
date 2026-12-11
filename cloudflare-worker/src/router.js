@@ -327,7 +327,7 @@ const PRICE_HISTORY_INTENT_PATTERN =
   /\b(?:price\s+history|price\s+trend|historical\s+prices?|track\s+(?:the\s+)?price(?:\s+(?:of|for))?|price\s+drop\s+(?:history|alert))\b/i;
 
 const QUICK_COMMERCE_PATTERN =
-  /\b(?:zepto|blinkit|instamart|swiggy\s+instamart|quick\s+commerce|grocery|groceries)\b|^(?!.*\b(?:recipes?|zomato|restaurant|restaurants)\b).*\b(?:compare|cheapest|lowest\s+price|buy|order|find|get|check)\s+.*\b(?:milk|bread|eggs?|curd|yogurt|paneer|butter|ghee|oil|rice|atta|flour|coffee|tea|sugar|dal|vegetables?|fruits?|snacks?)\b/i;
+  /\b(?:zepto|blinkit|instamart|swiggy\s+instamart|quick\s+commerce|grocery|groceries)\b|^(?!.*\b(?:recipes?|zomato|restaurant|restaurants)\b).*\b(?:compare|cheapest|lowest\s+price|buy|order|find|get|check)\s+.*\b(?:milk|bread|eggs?|curd|yogurt|paneer|butter|ghee|oil|rice|atta|flour|coffee|tea|sugar|dal|vegetables?|fruits?|snacks?|oats?|cereals?|muesli|granola|cornflakes?|dalia|poha)\b/i;
 
 const ZOMATO_DELIVERY_PATTERN =
   /\b(?:zomato|order\s+.*\b(?:on|from)\s+zomato|restaurant\s+menu|delivery\s+charge|restaurants?\s+(?:in|near|under)|compare\s+restaurants?)\b/i;
@@ -748,6 +748,14 @@ function matchDirectAdvancedToolNames(
     LIVE_OFFICEHOLDER_PATTERN.test(text) && !HISTORICAL_OR_STATIC_OFFICE_GUARD.test(text);
   const wantsRealtimeSearch = REALTIME_SEARCH_INTENT_PATTERN.test(text) || wantsLiveOfficeholder;
   const needsSearchBackupWithUrl = SPECS_OR_DETAILS_WITH_URL_PATTERN.test(text);
+
+  // Movie seat check must precede the generic URL branch: the app's
+  // "Check seats for show district|...|https://..." message contains a URL.
+  if (/\bcheck\s+seats?\b/i.test(text) || (/district\|/i.test(text) && /\bseats?\b/i.test(text))) {
+    matched.add("getMovieSeatAvailability");
+    matched.add("validateMovieSeatSelection");
+    return [...matched];
+  }
 
   if (wantsWebpageBrowse) {
     matched.add("fetchWebpage");

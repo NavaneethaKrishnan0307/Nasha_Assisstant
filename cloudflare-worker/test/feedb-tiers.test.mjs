@@ -467,6 +467,39 @@ test("router direct args for cancel extract platform/ref/confirmation", () => {
   assert.equal(unconfirmed.confirmed, false);
 });
 
+test("motorola edge listings without brand in title stay compatible; redmi rejected", async () => {
+  const { comparePrices, parseProductVariantAttributes, areVariantsCompatible } = await import(
+    "../src/services/comparisonService.js"
+  );
+  const target = parseProductVariantAttributes("motorola edge 70 pro");
+  const edge = parseProductVariantAttributes("Edge 70 Pro 5G (Satin-Luxe Pantone Tea Green, 12GB RAM, 256GB Storage)");
+  assert.equal(areVariantsCompatible(target, edge).compatible, true);
+  const redmi = parseProductVariantAttributes("Redmi Note 17 Pro 5G (Stealth Black, 8GB RAM, 128GB ROM)");
+  assert.equal(areVariantsCompatible(target, redmi).compatible, false);
+  const comparison = comparePrices(
+    [
+      { platform: "Amazon India", productName: "Edge 70 Pro 5G (Tea Green, 12GB RAM, 256GB)", productPrice: 46950, verificationStatus: "LIVE_VERIFIED" },
+      { platform: "Amazon India", productName: "Redmi Note 17 Pro 5G", productPrice: 40999, verificationStatus: "LIVE_VERIFIED" }
+    ],
+    { query: "motorola edge 70 pro", domain: "shopping", nowProvider }
+  );
+  const names = JSON.stringify(comparison.items || comparison.comparableItems || []);
+  assert.match(names, /Edge 70 Pro/);
+});
+
+test("router routes grocery oats compare to quick commerce, seat-check to seat tools", () => {
+  assert.deepEqual(
+    detectClearTier2ToolNames("Compare Yoga Bar protein oats 1 kg prices in Chennai"),
+    ["compareGroceryPrices"]
+  );
+  assert.deepEqual(
+    detectClearTier2ToolNames(
+      "Check seats for show district|11:30 AM|Makkal Kaavalan|https://www.district.in/movies/idream-CD1 at 11:30 AM"
+    ),
+    ["getMovieSeatAvailability", "validateMovieSeatSelection"]
+  );
+});
+
 test("router routes seat-layout requests to the seat tools", () => {
   assert.deepEqual(
     detectClearTier2ToolNames("Show seat layout for ATS Travels bus from Chennai to Salem on 2026-12-12"),

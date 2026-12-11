@@ -80,6 +80,13 @@ class ParseMoneyTests(unittest.TestCase):
         amounts = server._card_amounts("ADD\n₹249\n₹250\n₹1\nOFF\nAmul Fresh Cream")
         self.assertEqual(amounts, [249.0, 250.0])
 
+    def test_card_amounts_skip_unit_price_lines(self):
+        # "₹19.9/100 g" unit pricing must never become the selling price.
+        amounts = server._card_amounts("Yoga Bar High Protein Oats\n₹407\n₹490\n₹40.7/100 g")
+        self.assertEqual(amounts, [407.0, 490.0])
+        amounts2 = server._card_amounts("Oats 1 Kg\n₹19.9/100g\n₹1,299")
+        self.assertEqual(amounts2, [1299.0])
+
     def test_parse_money(self):
         self.assertEqual(server.parse_money("₹1,299"), 1299.0)
         self.assertEqual(server.parse_money("MRP 28"), 28.0)
