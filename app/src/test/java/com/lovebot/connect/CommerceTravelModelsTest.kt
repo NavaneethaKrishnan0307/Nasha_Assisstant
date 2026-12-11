@@ -223,7 +223,8 @@ class CommerceTravelModelsTest {
                   "label": "Continue to Official PVR INOX",
                   "url": "https://www.pvrcinemas.com/",
                   "provider": "PVR INOX",
-                  "autoOpen": true
+                  "autoOpen": true,
+                  "packageName": "com.zeptoconsumerapp"
                 }
               }
             }
@@ -241,6 +242,7 @@ class CommerceTravelModelsTest {
         assertEquals("Buhari Hotel", rp.restaurants.first().name)
         assertEquals(915.0, rp.bookingSummary!!.totalAmount!!, 0.01)
         assertTrue(rp.providerAction!!.autoOpen)
+        assertEquals("com.zeptoconsumerapp", rp.providerAction!!.packageName)
     }
 
     @Test

@@ -311,7 +311,9 @@ data class ProviderActionLink(
     val label: String,
     val url: String,
     val provider: String,
-    val autoOpen: Boolean = false
+    val autoOpen: Boolean = false,
+    /** Optional Android package (e.g. Zepto) to open the URL inside that app first. */
+    val packageName: String? = null
 )
 
 data class RichAssistantPayload(
@@ -831,6 +833,7 @@ private fun parseProviderAction(obj: JSONObject?): ProviderActionLink? {
         label = label,
         url = url,
         provider = provider,
-        autoOpen = obj.optBoolean("autoOpen", false)
+        autoOpen = obj.optBoolean("autoOpen", false),
+        packageName = obj.optStringOrNull("packageName")
     )
 }

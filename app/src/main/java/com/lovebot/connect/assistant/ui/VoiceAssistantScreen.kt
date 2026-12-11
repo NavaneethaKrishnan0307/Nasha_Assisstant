@@ -213,7 +213,8 @@ fun VoiceAssistantScreen(
     }
 
     val openProviderAction: (ProviderActionLink) -> Unit = { action ->
-        if (openProviderUrl(context, action.url)) {
+        val openedInApp = action.packageName?.let { openProviderInApp(context, action.url, it) } ?: false
+        if (openedInApp || openProviderUrl(context, action.url)) {
             viewModel.markProviderOpened(action)
         }
     }
@@ -1005,4 +1006,30 @@ private fun openAppSettings(context: Context) {
 
 private fun openProviderUrl(context: Context, rawUrl: String): Boolean {
     return openOfficialCustomTab(context, rawUrl)
+}
+
+/**
+ * Opens [rawUrl] inside a specific provider app (e.g. Zepto product search for
+ * "buy 500ml milk on Zepto") so checkout/payment stays in that app — the
+ * platform shows its own payment QR there. Returns false when the app is not
+ * installed or cannot handle the link, letting callers fall back gracefully.
+ */
+private fun openProviderInApp(context: Context, rawUrl: String, packageName: String): Boolean {
+    val uri = try {
+        Uri.parse(rawUrl.trim())
+    } catch (_: Exception) {
+        return false
+    }
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "https" && scheme != "http") return false
+    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+        setPackage(packageName)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return try {
+        context.startActivity(intent)
+        true
+    } catch (_: Exception) {
+        false
+    }
 }
