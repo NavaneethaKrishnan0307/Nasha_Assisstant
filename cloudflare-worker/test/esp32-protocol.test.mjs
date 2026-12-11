@@ -33,7 +33,7 @@ test("price comparison maps to product_results with pagination", () => {
   assert.equal(display.type, "product_results");
   assert.equal(display.status, "success");
   assert.equal(display.requestId, "req-1");
-  assert.equal(display.results.length, 4);
+  assert.equal(display.results.length, 9);
   assert.equal(display.results[0].price, "₹27");
   assert.equal(display.results[0].platform, "Zepto");
   assert.deepEqual(display.pagination, { page: 0, totalPages: 3, hasMore: true, nextPage: 1 });

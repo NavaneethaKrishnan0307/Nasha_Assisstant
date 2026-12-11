@@ -300,7 +300,8 @@ object Esp32DisplayProtocol {
         json.put("title", clean(title, 48) ?: "LoveBot")
         json.put("requestId", clean(requestId, 40) ?: "")
         val array = JSONArray()
-        cleaned.take(PAGE_SIZE).forEach { r ->
+        // Send up to MAX_RESULTS; firmware paginates 4-per-screen locally.
+        cleaned.forEach { r ->
             val obj = JSONObject()
             obj.put("name", r.name)
             r.price?.let { obj.put("price", it) }

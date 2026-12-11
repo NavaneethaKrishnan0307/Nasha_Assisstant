@@ -89,7 +89,16 @@ export function buildDisplayMessage({
   status = null,
   page = 0
 } = {}) {
-  const { results: pageResults, totalResults, pagination } = paginateResults(results, page);
+  // Send up to MAX_RESULTS; the ESP32 firmware paginates 4-per-screen locally
+  // (GET /display/next|prev), so pagination metadata uses DISPLAY_PAGE_SIZE.
+  const { results: pageResults, totalResults } = paginateResults(results, 0, MAX_RESULTS);
+  const totalPages = Math.max(1, Math.ceil(totalResults / DISPLAY_PAGE_SIZE));
+  const pagination = {
+    page: 0,
+    totalPages,
+    hasMore: totalPages > 1,
+    ...(totalPages > 1 ? { nextPage: 1 } : {})
+  };
   const resolvedStatus =
     status || (totalResults === 0 && type !== "general" ? "empty" : "success");
   return {

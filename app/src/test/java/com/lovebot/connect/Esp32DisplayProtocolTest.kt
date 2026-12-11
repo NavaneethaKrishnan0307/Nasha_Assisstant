@@ -101,7 +101,7 @@ class Esp32DisplayProtocolTest {
             RichAssistantPayload(priceComparison = PriceComparisonData(domain = "shopping", items = items)),
             "many", RobotExpression.HAPPY, "r4"
         )
-        assertEquals(Esp32DisplayProtocol.PAGE_SIZE, json.getJSONArray("results").length())
+        assertEquals(9, json.getJSONArray("results").length())
         val pagination = json.getJSONObject("pagination")
         assertEquals(3, pagination.getInt("totalPages"))
         assertTrue(pagination.getBoolean("hasMore"))
