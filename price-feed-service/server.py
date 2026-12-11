@@ -20,6 +20,7 @@ Expose: cloudflared tunnel --url http://localhost:17861   (free)
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -42,6 +43,18 @@ LISTEN_PORT = int(os.environ.get("PRICE_FEED_PORT", "17861"))
 # headless on platforms that allow it.
 HEADLESS = os.environ.get("PRICE_FEED_HEADLESS", "0") in ("1", "true", "yes")
 SEARCH_TIMEOUT_S = float(os.environ.get("PRICE_FEED_SEARCH_TIMEOUT_S", "90"))
+# "All results" is bounded by what each site exposes. We scroll/paginate until
+# the page stops growing, then cap per platform so one request cannot run
+# forever. The cap is disclosed to callers (hasMore/capReached) - never
+# presented as the complete catalogue.
+MAX_ITEMS_PER_PLATFORM = int(os.environ.get("PRICE_FEED_MAX_ITEMS", "100"))
+MAX_SCROLLS = int(os.environ.get("PRICE_FEED_MAX_SCROLLS", "8"))
+MAX_PAGES = int(os.environ.get("PRICE_FEED_MAX_PAGES", "2"))
+# Multi-platform fan-out returns partial results rather than letting one slow
+# site hold the whole answer past the caller's patience.
+FANOUT_TIMEOUT_S = float(os.environ.get("PRICE_FEED_FANOUT_TIMEOUT_S", "45"))
+# Default fan-out for "price of X" when the user names no platform.
+ALL_SEARCH_PLATFORMS = ("blinkit", "instamart", "zepto", "amazon", "flipkart")
 
 # Exact platform URLs (single source of truth for Feed-B). Search patterns
 # were verified live where possible (Zepto, Instamart, District). Login uses
@@ -157,7 +170,7 @@ async def require_api_key(
     presented = (x_api_key or "").strip()
     if not presented and authorization and authorization.lower().startswith("bearer "):
         presented = authorization[7:].strip()
-    if presented != expected:
+    if not hmac.compare_digest(presented, expected):
         raise HTTPException(status_code=401, detail="invalid or missing API key")
 
 
@@ -254,14 +267,22 @@ def items_from_json_payload(payload: Any, fallback_url: str) -> List[Dict[str, A
             continue
         seen.add(dedupe_key)
         url = _first_value(raw, _URL_KEYS)
+        mrp = parse_money(_first_value(raw, _MRP_KEYS))
+        raw_percent = parse_money(_first_value(raw, ("discountPercent", "discount_percent", "discount")))
+        percent = round(raw_percent) if raw_percent and 0 < raw_percent < 100 else None
+        if percent is None and mrp and mrp > price:
+            percent = round(((mrp - price) / mrp) * 100)
         items.append(
             {
                 "name": name[:160],
                 "price": price,
-                "mrp": parse_money(_first_value(raw, _MRP_KEYS)),
+                "mrp": mrp,
+                "discount": f"{percent}% off" if percent else None,
+                "discountPercent": percent,
                 "quantity": _first_value(raw, ("quantity", "packSize", "pack_size", "weight", "unit")),
                 "brand": _first_value(raw, ("brand",)),
                 "url": _abs_url(fallback_url, url if isinstance(url, str) else None),
+                "urlConfidence": "product",
                 "imageUrl": next(
                     (v for v in (_first_value(raw, ("imageUrl", "image_url", "thumbnail", "thumbnailUrl", "searchImage")),) if isinstance(v, str) and v.startswith("http")),
                     None,
@@ -447,11 +468,16 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
                 "name": cleaned,
                 "price": None,
                 "mrp": None,
+                "discount": None,
+                "discountPercent": None,
                 "quantity": None,
                 "brand": None,
                 "variant": subline,
                 "url": url,
+                "urlConfidence": "product",
+                "imageUrl": _card_image_url(card, fallback_url),
                 "inStock": True,
+                "matchConfidence": "tokens",
             }
         )
 
@@ -469,7 +495,7 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
         lines = [l.strip() for l in card.get_text("\n").splitlines() if l.strip()]
         subline = next((l for l in lines if l != name.strip() and len(l) <= 120), None)
         _add(name, card, subline)
-        if len(items) >= 30:
+        if len(items) >= MAX_ITEMS_PER_PLATFORM:
             return items
 
     if not items:
@@ -480,7 +506,7 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
             if len(lines) < 2:
                 continue
             _add(lines[0], anchor, lines[1] if len(lines) > 1 else None)
-            if len(items) >= 30:
+            if len(items) >= MAX_ITEMS_PER_PLATFORM:
                 break
     return items
 
@@ -585,18 +611,140 @@ def _token_variants(token: str):
     variants = [t]
     if t.endswith("oes") and len(t) > 4:
         variants.append(t[:-2])
+    elif t.endswith("ies") and len(t) > 4:
+        variants.append(t[:-3] + "y")
     elif t.endswith("s") and len(t) > 3:
         variants.append(t[:-1])
     return variants
 
 
 def _matches_tokens(name: str, tokens) -> bool:
+    """Lenient token match used for non-shopping listings (movies, buses,
+    restaurants) where a title need not contain every query word."""
     haystack = re.sub(r"[^a-z0-9]", "", name.lower())
     return any(
         variant in haystack
         for t in tokens if t
         for variant in _token_variants(t)
     )
+
+
+# Words that describe the request, not the product. Stripping them is what
+# makes "what is the price of pintola protein oats" match only Pintola oats
+# instead of every oats listing on the page.
+_QUERY_STOPWORDS = frozenset(
+    {
+        "what", "whats", "is", "the", "a", "an", "of", "for", "on", "in", "at",
+        "to", "me", "my", "please", "price", "prices", "cost", "costs", "buy",
+        "purchase", "order", "online", "india", "indian", "show", "find",
+        "search", "get", "how", "much", "does", "do", "available",
+        "availability", "best", "cheapest", "lowest", "compare", "vs", "and",
+        "with", "near", "nearby", "delivery", "today", "now", "rupees", "rs",
+        "inr", "rate", "rates", "mrp", "discount", "offer", "offers",
+        # platform names are search filters, never product-name tokens
+        "zepto", "blinkit", "instamart", "swiggy", "amazon", "flipkart",
+        "meesho", "myntra", "bigbasket", "jiomart", "dmart",
+        "size", "colour", "color", "pack", "packet",
+        # pack-size units are parsed separately; they are not name tokens
+        "kg", "kgs", "g", "gm", "gms", "gram", "grams", "ml", "l", "ltr",
+        "ltrs", "litre", "litres", "pcs", "pc", "piece", "pieces",
+    }
+)
+
+_QUANTITY_SPEC_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|grams?|ml|l|ltr|litre|litres?|ltrs?|pcs?|pieces?)\b",
+    re.I,
+)
+
+
+def _normalize_quantity(amount: float, unit: str):
+    u = unit.lower()
+    if u.startswith("kg"):
+        return ("mass", amount * 1000.0)
+    if u in ("g", "gm", "gms", "gram", "grams"):
+        return ("mass", amount)
+    if u in ("l", "ltr", "ltrs", "litre", "litres"):
+        return ("volume", amount * 1000.0)
+    if u == "ml":
+        return ("volume", amount)
+    if u.startswith("pc") or u.startswith("piece"):
+        return ("count", amount)
+    return (u, amount)
+
+
+def _quantity_specs(text: str):
+    """Normalized pack sizes in a query/title so '1 kg' matches '1000 g'."""
+    specs = []
+    for match in _QUANTITY_SPEC_RE.finditer(text or ""):
+        try:
+            specs.append(_normalize_quantity(float(match.group(1)), match.group(2)))
+        except ValueError:
+            continue
+    return specs
+
+
+def _query_tokens(query: str):
+    """Significant product tokens in request order, stopwords removed."""
+    tokens = []
+    # Pack sizes are compared separately, so "1 kg" must not become a name
+    # token that a "1000 g" listing can never contain.
+    text = _QUANTITY_SPEC_RE.sub(" ", query or "")
+    for word in re.findall(r"[A-Za-z0-9]+", text):
+        low = word.lower()
+        if len(low) < 2 or low in _QUERY_STOPWORDS:
+            continue
+        if low.isdigit() and len(low) < 2:
+            continue
+        tokens.append(low)
+    return list(dict.fromkeys(tokens))
+
+
+def _strict_product_matches(name: str, query: str) -> bool:
+    """True only when the title contains EVERY significant query token
+    (with plural/size variants) and, when the user gave a pack size, the
+    title's pack size is compatible. This is the fix for 'Pintola protein
+    oats' returning unrelated oats."""
+    tokens = _query_tokens(query)
+    if not tokens:
+        return True
+    haystack = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    if not all(
+        any(variant in haystack for variant in _token_variants(token))
+        for token in tokens
+    ):
+        return False
+    specs = _quantity_specs(query)
+    if specs:
+        name_specs = _quantity_specs(name)
+        # A listing without a visible pack size can still be the product; it
+        # is shown but marked quantity-unverified. A conflicting size is not.
+        if name_specs:
+            available = {(kind, round(amount, 3)) for kind, amount in name_specs}
+            return all((kind, round(amount, 3)) in available for kind, amount in specs)
+    return True
+
+
+def _match_confidence(name: str, query: str) -> str:
+    tokens = _query_tokens(query)
+    if not tokens:
+        return "unknown"
+    normalized = re.sub(r"[^a-z0-9 ]", " ", (name or "").lower())
+    phrase = " ".join(tokens)
+    if phrase in re.sub(r"\s+", " ", normalized):
+        return "exact"
+    haystack = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    if all(any(v in haystack for v in _token_variants(t)) for t in tokens):
+        return "tokens"
+    return "related"
+
+
+def _matches_query(name: str, query: str, fallback_url: str) -> bool:
+    """Shopping pages are filtered strictly; other listings stay lenient so
+    movie/bus/train parsing is not broken by product-only rules."""
+    if _is_shopping_url(fallback_url):
+        return _strict_product_matches(name, query)
+    tokens = [t for t in re.findall(r"[a-z]{3,}", (query or "").lower())]
+    return _matches_tokens(name, tokens)
 
 
 _JUNK_NAME_PREFIXES = (
@@ -621,7 +769,12 @@ def _is_junk_name(name: Any) -> bool:
         return True
     if "स्वागत" in low or "welcome to irctc" in low:
         return True
-    if low in ("live tracking", "global sites", "our partners", "book"):
+    if low in (
+        "live tracking", "global sites", "our partners", "book",
+        "add", "buy now", "view all", "see all", "show more", "load more",
+        "sponsored", "ad", "ads", "results", "sort", "sort by", "filters",
+        "popular", "recommended", "similar products", "more",
+    ):
         return True
     return any(
         low == p or low.startswith(p + " ") or low.startswith(p + "·") or low.startswith(p + ":")
@@ -775,7 +928,7 @@ def _collect_json_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
                 continue
             seen.add(key)
             merged.append(it)
-            if len(merged) >= 40:
+            if len(merged) >= MAX_ITEMS_PER_PLATFORM * 3:
                 return merged
     return merged
 
@@ -803,17 +956,100 @@ def _abs_url(base: str, href) -> str:
     return joined if joined.startswith("http") else base
 
 
-def _card_image_url(card):
+def _resolve_asset_url(value: Any, base_url: str) -> Optional[str]:
+    if not value or not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or value.startswith("data:"):
+        return None
+    from urllib.parse import urljoin
+
+    resolved = urljoin(base_url or "", value)
+    return resolved if resolved.startswith("http") else None
+
+
+def _srcset_first_url(value: str) -> Optional[str]:
+    """First candidate of a srcset ('a.jpg 1x, b.jpg 2x')."""
+    if not value or not isinstance(value, str):
+        return None
+    first = value.split(",")[0].strip().split(" ")[0].strip()
+    return first or None
+
+
+def _card_image_url(card, base_url: str = ""):
+    """Product image across common lazy-loading layouts. Zepto/Blinkit/
+    Instamart/Amazon/Flipkart all use at least one of these attributes, and
+    several use relative or srcset URLs."""
     if card is None or isinstance(card, str) or not hasattr(card, "find"):
         return None
     img = card.find("img")
-    if img is None:
-        return None
-    for attr in ("src", "data-src"):
-        value = img.get(attr)
-        if value and isinstance(value, str) and value.startswith("http"):
-            return value
+    candidates = []
+    if img is not None:
+        for attr in ("src", "data-src", "data-lazy-src", "data-original", "data-old-hires"):
+            value = img.get(attr)
+            # Some sites put a whole srcset into data-src.
+            if value and isinstance(value, str) and re.search(r"\s\d+(?:\.\d+)?x\b", value):
+                value = _srcset_first_url(value)
+            candidates.append(value)
+        for attr in ("srcset", "data-srcset"):
+            candidates.append(_srcset_first_url(img.get(attr) or ""))
+    for source in card.find_all("source"):
+        candidates.append(_srcset_first_url(source.get("srcset") or source.get("data-srcset") or ""))
+    for candidate in candidates:
+        resolved = _resolve_asset_url(candidate, base_url)
+        if resolved:
+            return resolved
     return None
+
+
+_PRODUCT_URL_PATTERNS: Dict[str, tuple] = {
+    "zepto": (r"/product/",),
+    "blinkit": (r"/prid/",),
+    "instamart": (r"/product/",),
+    "amazon": (r"/dp/", r"/gp/product/"),
+    "flipkart": (r"/p/",),
+    "meesho": (r"/product/", r"/p/"),
+    "myntra": (r"/buy/", r"/product/"),
+}
+
+
+def _valid_product_url(platform: str, url: str) -> bool:
+    if not url or not url.startswith("http"):
+        return False
+    patterns = _PRODUCT_URL_PATTERNS.get(str(platform or "").lower())
+    if not patterns:
+        return True
+    path = re.sub(r"^https?://[^/]+", "", url.split("?")[0])
+    return any(re.search(pattern, path, re.I) for pattern in patterns)
+
+
+def _best_product_url(card, fallback_url: str, platform: str) -> str:
+    """The exact product-detail URL from the card when one exists.
+
+    Cards often contain several anchors (image, promo, rating). Prefer one
+    whose path is that platform's product pattern; fall back to the card's
+    first anchor resolved against the search page, and ultimately to the
+    search page itself. Callers mark the latter as search-confidence.
+    """
+    from urllib.parse import urljoin
+
+    if card is None or isinstance(card, str) or not hasattr(card, "find_all"):
+        return fallback_url
+    anchors = [card] if getattr(card, "name", None) == "a" else []
+    anchors.extend(card.find_all("a", href=True))
+    first_absolute = None
+    for anchor in anchors:
+        href = anchor.get("href") if hasattr(anchor, "get") else None
+        if not href:
+            continue
+        joined = urljoin(fallback_url, href)
+        if not joined.startswith("http"):
+            continue
+        if first_absolute is None:
+            first_absolute = joined
+        if _valid_product_url(platform, joined):
+            return joined
+    return first_absolute or fallback_url
 
 
 def _card_anchor(card):
@@ -822,12 +1058,66 @@ def _card_anchor(card):
     return card if getattr(card, "name", None) == "a" else card.find("a", href=True)
 
 
+_DISCOUNT_PCT_RE = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*%\s*(?:off|discount)", re.I)
+_DISCOUNT_AMT_RE = re.compile(r"(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)\s*off\b", re.I)
+
+
+def _card_discount(card_text: str, price: Optional[float], mrp: Optional[float]):
+    """(display text, percent) from the card when present, else derived from
+    MRP. Never invents a discount when neither source exists."""
+    text = card_text or ""
+    percent = None
+    match = _DISCOUNT_PCT_RE.search(text)
+    if match:
+        try:
+            percent = round(float(match.group(1)))
+        except ValueError:
+            percent = None
+    label = None
+    amount_match = _DISCOUNT_AMT_RE.search(text)
+    if amount_match:
+        label = f"₹{amount_match.group(1)} off"
+    if percent is None and price and mrp and mrp > price:
+        percent = round(((mrp - price) / mrp) * 100)
+    if percent is not None and not (0 < percent < 100):
+        percent = None
+    if not label and percent:
+        label = f"{percent}% off"
+    return label, percent
+
+
 def _card_quantity(card_text: str) -> Optional[str]:
     match = re.search(r"\b\d+(?:\.\d+)?\s*(?:ml|g|kg|ltr|litre|litres|l)\b", card_text, re.I)
     return re.sub(r"\s+", " ", match.group(0)).strip() if match else None
 
 
-def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, Any]]:
+_HOST_PLATFORM_HINTS = (
+    ("zeptonow", "zepto"),
+    ("zepto", "zepto"),
+    ("blinkit", "blinkit"),
+    ("instamart", "instamart"),
+    ("amazon", "amazon"),
+    ("flipkart", "flipkart"),
+    ("meesho", "meesho"),
+    ("myntra", "myntra"),
+    ("district", "district"),
+    ("zomato", "zomato"),
+    ("redbus", "redbus"),
+    ("irctc", "irctc"),
+)
+
+
+def _infer_platform(url: str) -> str:
+    haystack = (url or "").lower()
+    for needle, platform in _HOST_PLATFORM_HINTS:
+        if needle in haystack:
+            return platform
+    return ""
+
+
+def items_from_html(
+    html: str, query: str, fallback_url: str, platform: str = ""
+) -> List[Dict[str, Any]]:
     """Extract priced product cards from a rendered search page. Live page only.
 
     DOM search-result cards are authoritative for the query, so they are
@@ -835,6 +1125,7 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     unrelated recommendation widgets whose products must not win.
     """
     soup = BeautifulSoup(html, "html.parser")
+    platform = platform or _infer_platform(fallback_url)
 
     # 1) DOM cards containing a ₹ price. A product card is typically an <a>
     #    wrapping ADD + ₹price + name + pack size + rating; stop climbing at
@@ -881,52 +1172,66 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
         # Selling price is the lowest genuine amount; MRP is a larger struck amount.
         price = min(amounts)
         mrp = max(amounts) if len(amounts) > 1 and max(amounts) > price else None
+        discount, discount_percent = _card_discount(card_text, price, mrp)
         dedupe_key = (name.lower(), price)
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
-        anchor = _card_anchor(card)
-        url = _abs_url(fallback_url, anchor.get("href") if anchor else None)
+        product_url = _best_product_url(card, fallback_url, platform)
         items.append(
             {
                 "name": name,
                 "price": price,
                 "mrp": mrp,
+                "discount": discount,
+                "discountPercent": discount_percent,
                 "quantity": _card_quantity(card_text),
                 "variant": _card_time_range(card_text),
                 "brand": None,
-                "url": url,
-                "imageUrl": _card_image_url(card),
+                "url": product_url,
+                "urlConfidence": "product" if _valid_product_url(platform, product_url) else "search",
+                "imageUrl": _card_image_url(card, fallback_url),
                 "inStock": "out of stock" not in card_text.lower(),
+                "matchConfidence": _match_confidence(name, query),
                 "_cardLen": len(card_text),
             }
         )
-        if len(items) >= 40:
+        if len(items) >= MAX_ITEMS_PER_PLATFORM * 3:
             break
 
-    # Prefer items that actually match the query tokens (promo-labeled cards
-    # are already excluded as names, so an unmatched list here is genuine
-    # results whose titles use different words than the query).
+    # Prefer items that actually match the query (promo-labeled cards are
+    # already excluded as names, so an unmatched list here is genuine results
+    # whose titles use different words than the query).
     tokens = [t for t in re.findall(r"[a-z]{3,}", query.lower()) if t not in ("the", "and", "for")]
     # Real product cards are small; merged containers (SEO text, filter bars,
     # whole grids) are large. Rank by card size so genuine cards win the cap.
     items.sort(key=lambda it: it.get("_cardLen", 9999))
     if tokens:
-        # Name-token match wins. Time-range cards (bus/train departures) are
-        # also trusted — operator names never contain route tokens. Small
-        # related-product rails (groceries) must NOT pass on size alone.
+        # Time-range cards (bus/train departures) are trusted: operator names
+        # never contain route tokens. Shopping pages use the strict matcher.
         matched = [
             it for it in items
-            if _matches_tokens(it["name"], tokens) or it.get("variant")
+            if _matches_query(it["name"], query, fallback_url) or it.get("variant")
         ]
         if matched:
             items = matched
         elif _is_shopping_url(fallback_url):
-            # Nothing on a shopping/grocery results page matches the query:
+            # Nothing on a shopping/grocery results page matches the request:
             # report honestly empty instead of unrelated products/prices.
             return []
     if items:
-        items = items[:30]
+        # Relevance first, then the cheapest exact match. No 10/20-result cap:
+        # return every unique card the live page exposed, up to the
+        # configurable per-platform ceiling.
+        confidence_rank = {"exact": 0, "tokens": 1, "related": 2, "unknown": 3}
+        items.sort(
+            key=lambda it: (
+                confidence_rank.get(it.get("matchConfidence"), 3),
+                it.get("price") if it.get("price") is not None else 10**9,
+                it.get("_cardLen", 9999),
+            )
+        )
+        items = items[:MAX_ITEMS_PER_PLATFORM]
         for it in items:
             it.pop("_cardLen", None)
         return items
@@ -936,11 +1241,13 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     json_items = _collect_json_items(soup, fallback_url)
     if json_items:
         if tokens:
-            matched_json = [it for it in json_items if _matches_tokens(it["name"], tokens)]
+            matched_json = [
+                it for it in json_items if _matches_query(it["name"], query, fallback_url)
+            ]
             if matched_json:
-                return matched_json[:30]
+                return matched_json[:MAX_ITEMS_PER_PLATFORM]
         else:
-            return json_items[:30]
+            return json_items[:MAX_ITEMS_PER_PLATFORM]
 
     # 1b) Bare-integer price cards (e.g. Instamart, where ₹ is a CSS
     #     pseudo-element and DOM text is just "30"). Only used when no
@@ -979,40 +1286,44 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
             continue
         price = min(amounts)
         mrp = max(amounts) if len(amounts) > 1 and max(amounts) > price else None
+        discount, discount_percent = _card_discount(card_text, price, mrp)
         dedupe_key = (name.lower(), price)
         if dedupe_key in numeric_seen:
             continue
         numeric_seen.add(dedupe_key)
-        anchor = _card_anchor(card)
-        url = _abs_url(fallback_url, anchor.get("href") if anchor else None)
+        product_url = _best_product_url(card, fallback_url, platform)
         numeric_items.append(
             {
                 "name": name,
                 "price": price,
                 "mrp": mrp,
+                "discount": discount,
+                "discountPercent": discount_percent,
                 "quantity": _card_quantity(card_text),
                 "variant": _card_time_range(card_text),
                 "brand": None,
-                "url": url,
-                "imageUrl": _card_image_url(card),
+                "url": product_url,
+                "urlConfidence": "product" if _valid_product_url(platform, product_url) else "search",
+                "imageUrl": _card_image_url(card, fallback_url),
                 "inStock": "out of stock" not in card_text.lower(),
+                "matchConfidence": _match_confidence(name, query),
                 "_cardLen": len(card_text),
             }
         )
-        if len(numeric_items) >= 40:
+        if len(numeric_items) >= MAX_ITEMS_PER_PLATFORM * 3:
             break
     numeric_items.sort(key=lambda it: it.get("_cardLen", 9999))
     if tokens:
         matched_numeric = [
             it for it in numeric_items
-            if _matches_tokens(it["name"], tokens) or it.get("variant")
+            if _matches_query(it["name"], query, fallback_url) or it.get("variant")
         ]
         if matched_numeric:
             numeric_items = matched_numeric
         elif _is_shopping_url(fallback_url):
             numeric_items = []
     if numeric_items:
-        numeric_items = numeric_items[:30]
+        numeric_items = numeric_items[:MAX_ITEMS_PER_PLATFORM]
         for it in numeric_items:
             it.pop("_cardLen", None)
         return numeric_items
@@ -1031,7 +1342,9 @@ def items_from_html(html: str, query: str, fallback_url: str) -> List[Dict[str, 
     #     names + links; prices live on detail pages). Honest price=None.
     listing_items = _listing_items(soup, fallback_url)
     if tokens:
-        matched_listings = [it for it in listing_items if _matches_tokens(it["name"], tokens)]
+        matched_listings = [
+            it for it in listing_items if _matches_query(it["name"], query, fallback_url)
+        ]
         if matched_listings:
             listing_items = matched_listings
     if listing_items:
@@ -1247,6 +1560,127 @@ async def _verify_top_item_price(page, url: str) -> Optional[float]:
         return None
 
 
+async def _verify_product_page(page, url: str) -> Dict[str, Any]:
+    """Open a PDP and return its real title/price/image so a listing price
+    can be corrected only when the page is the same product (title tokens
+    match). Never substitutes a different variant."""
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=6_000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(1_000)
+        data = await page.evaluate(
+            """() => {
+                const pick = (sels) => {
+                    for (const s of sels) {
+                        const el = document.querySelector(s);
+                        const t = el ? (el.innerText || el.textContent || '').trim() : '';
+                        if (t) return t;
+                    }
+                    return '';
+                };
+                const title = pick(['#productTitle', 'h1', 'h1 span', '[class*="product-title"]', '[class*="ProductTitle"]']);
+                const price = pick([
+                    '#corePriceDisplay_desktop_feature_div .a-offscreen',
+                    '#apex_desktop .a-offscreen',
+                    '#priceblock_ourprice', '#priceblock_dealprice',
+                    '.a-price .a-offscreen', '[class*="price"] .a-offscreen',
+                    '[class*="Price"]', '[class*="price"]'
+                ]);
+                const img = document.querySelector('meta[property="og:image"]');
+                return { title: title.slice(0, 220), price, imageUrl: img ? img.content : '' };
+            }"""
+        )
+        price = parse_money(data.get("price"))
+        if not price:
+            price = await _verify_top_item_price(page, url)
+        return {
+            "title": str(data.get("title") or "").strip(),
+            "price": price,
+            "imageUrl": _resolve_asset_url(data.get("imageUrl"), page.url),
+            "url": page.url,
+        }
+    except Exception:
+        return {}
+
+
+async def _scroll_results(page, max_scrolls: int = 0) -> None:
+    """Scroll the live results page until it stops growing. This is what
+    replaces the old fixed 2-scroll batch and lets every below-fold card
+    enter the DOM (up to the per-platform ceiling)."""
+    limit = max_scrolls or MAX_SCROLLS
+    stable = 0
+    last_height = -1
+    for _ in range(limit):
+        try:
+            height = await page.evaluate(
+                "() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)"
+            )
+            await page.evaluate("() => window.scrollBy(0, Math.floor(window.innerHeight * 0.9))")
+            await page.wait_for_timeout(700)
+            new_height = await page.evaluate(
+                "() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)"
+            )
+        except Exception:
+            break
+        if new_height <= last_height:
+            stable += 1
+            if stable >= 2:
+                break
+        else:
+            stable = 0
+        last_height = new_height
+
+
+async def _click_next_page(page) -> bool:
+    """Best-effort next-page click (Amazon pagination and Flipkart 'Next')."""
+    selectors = (
+        "a.s-pagination-next:not(.s-pagination-disabled)",
+        "a[aria-label='Next']",
+        "a[rel='next']",
+        "a[aria-label='Next page']",
+    )
+    for selector in selectors:
+        try:
+            locator = page.locator(selector).first
+            if await locator.count() == 0:
+                continue
+            await locator.scroll_into_view_if_needed(timeout=2_000)
+            await locator.click(timeout=5_000)
+            return True
+        except Exception:
+            continue
+    try:
+        locator = page.get_by_role("link", name=re.compile(r"^\s*next\s*$", re.I)).first
+        if await locator.count() == 0:
+            return False
+        await locator.click(timeout=4_000)
+        return True
+    except Exception:
+        return False
+
+
+def _merge_items(groups: List[List[Dict[str, Any]]], cap: int) -> List[Dict[str, Any]]:
+    """Merge pages/platform groups, de-duplicating by canonical product URL
+    (falling back to name+price) and preserving first-seen order."""
+    merged: List[Dict[str, Any]] = []
+    seen = set()
+    for group in groups:
+        for item in group or []:
+            url = str(item.get("url") or "").split("?")[0]
+            key = url if item.get("urlConfidence") == "product" and url else (
+                str(item.get("name") or "").lower(),
+                item.get("price"),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+    return merged[:cap]
+
+
 async def fetch_platform_items(
     platform: str,
     query: str,
@@ -1255,8 +1689,11 @@ async def fetch_platform_items(
     from_station: str = "",
     to_station: str = "",
     date_iso: str = "",
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     platform = normalize_platform(platform)
+    diag = diagnostics if diagnostics is not None else {}
+    diag.setdefault("platformKey", platform)
     try:
         from playwright.async_api import async_playwright
     except ImportError as exc:  # pragma: no cover - environment dependent
@@ -1280,6 +1717,8 @@ async def fetch_platform_items(
     profile_dir = PROFILE_ROOT / platform
     profile_dir.mkdir(parents=True, exist_ok=True)
     verified_items = None
+    extra_pages_html: List[str] = []
+    final_url = search_url
 
     async with _lock_for(platform):
         async with async_playwright() as pw:
@@ -1312,36 +1751,61 @@ async def fetch_platform_items(
                 except Exception:
                     pass
                 await page.wait_for_timeout(800)
-                # Lazy-rendered result lists (Amazon/Myntra) need scrolling
-                # for below-fold cards to enter the DOM.
-                if platform in ("amazon", "myntra", "redbus"):
-                    for _ in range(2):
-                        try:
-                            await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
-                            await page.wait_for_timeout(1_200)
-                        except Exception:
-                            break
+                # Lazy-rendered result lists: scroll until the page stops
+                # growing so every available card enters the DOM. The old
+                # fixed 2-scroll batch was why only the first ~10-20 results
+                # were ever visible.
+                if platform in (
+                    "amazon", "flipkart", "myntra", "meesho",
+                    "zepto", "blinkit", "instamart", "redbus",
+                ):
+                    await _scroll_results(page)
                 html = await page.content()
-                # Price verification (spec §5.5): for Amazon/Flipkart, open
-                # the top result's actual product page in this same session
-                # and correct its price when the product page disagrees
-                # with the search listing (never present a promo starting
-                # price as the product's price).
+                # Amazon/Flipkart paginate instead of infinite-scrolling;
+                # collect the next page(s) too so the result list is not
+                # limited to one page.
+                if platform in ("amazon", "flipkart"):
+                    for _ in range(max(0, MAX_PAGES - 1)):
+                        if not await _click_next_page(page):
+                            break
+                        try:
+                            await page.wait_for_load_state("domcontentloaded", timeout=15_000)
+                        except Exception:
+                            pass
+                        await page.wait_for_timeout(1_200)
+                        await _scroll_results(page)
+                        extra_pages_html.append(await page.content())
+                final_url = page.url
+                # Price verification (spec §5.5): open the top results' actual
+                # product pages and correct a listing price only when the PDP
+                # title still matches the requested product. A different
+                # variant is flagged, never relabelled as the request.
                 if platform in ("amazon", "flipkart"):
                     try:
-                        prefetched = items_from_html(html, query, search_url)
+                        prefetched = items_from_html(html, query, search_url, platform)
                         if platform == "amazon":
                             for _item in prefetched:
                                 _clean = normalize_amazon_url(_item.get("url"))
                                 if _clean:
                                     _item["url"] = _clean
-                        if prefetched and prefetched[0].get("url"):
-                            verified = await _verify_top_item_price(page, prefetched[0]["url"])
-                            if verified:
-                                if prefetched[0].get("price") and abs(verified - prefetched[0]["price"]) > 0.5:
-                                    prefetched[0]["searchPrice"] = prefetched[0]["price"]
-                                prefetched[0]["price"] = verified
-                                prefetched[0]["priceVerifiedAt"] = datetime.now(timezone.utc).isoformat()
+                        for candidate in prefetched[:3]:
+                            candidate_url = candidate.get("url")
+                            if not candidate_url or not _valid_product_url(platform, candidate_url):
+                                continue
+                            page_data = await _verify_product_page(page, candidate_url)
+                            page_price = page_data.get("price")
+                            if not page_price:
+                                continue
+                            page_title = page_data.get("title") or ""
+                            if page_title and not _strict_product_matches(page_title, query):
+                                candidate["variantMismatch"] = True
+                                continue
+                            if candidate.get("price") and abs(page_price - candidate["price"]) > 0.5:
+                                candidate["searchPrice"] = candidate["price"]
+                            candidate["price"] = page_price
+                            candidate["priceVerifiedAt"] = datetime.now(timezone.utc).isoformat()
+                            if page_data.get("imageUrl") and not candidate.get("imageUrl"):
+                                candidate["imageUrl"] = page_data["imageUrl"]
                         verified_items = prefetched
                     except Exception:
                         verified_items = None
@@ -1352,10 +1816,17 @@ async def fetch_platform_items(
     # empty — never listings scraped from the block page itself.
     html_low = html.lower()
     if "you have been blocked" in html_low or "sorry, you have been blocked" in html_low:
+        diag["status"] = "BLOCKED"
+        diag["finalUrl"] = final_url
         return []
+    page_groups: List[List[Dict[str, Any]]] = []
     if verified_items is not None:
-        return verified_items
-    items = items_from_html(html, query, search_url)
+        page_groups.append(verified_items)
+    else:
+        page_groups.append(items_from_html(html, query, search_url, platform))
+    for extra_html in extra_pages_html:
+        page_groups.append(items_from_html(extra_html, query, search_url, platform))
+    items = _merge_items(page_groups, MAX_ITEMS_PER_PLATFORM)
     if platform == "amazon":
         # Sponsored-ad click URLs are useless for opening/reviews/cart;
         # normalize every item to its clean /dp/<ASIN> product page.
@@ -1363,6 +1834,15 @@ async def fetch_platform_items(
             clean = normalize_amazon_url(item.get("url"))
             if clean:
                 item["url"] = clean
+                item["urlConfidence"] = "product"
+    diag["finalUrl"] = final_url
+    diag["itemCount"] = len(items)
+    if items:
+        diag["status"] = "OK"
+    elif looks_like_login_wall(final_url, html):
+        diag["status"] = "LOGIN_REQUIRED"
+    else:
+        diag["status"] = "EMPTY"
     return items
 
 
@@ -2071,6 +2551,7 @@ async def search(
         )
     if not query.strip():
         raise HTTPException(status_code=400, detail="query is required")
+    diagnostics: Dict[str, Any] = {}
     try:
         items = await asyncio.wait_for(
             fetch_platform_items(
@@ -2081,6 +2562,7 @@ async def search(
                 from_station.strip(),
                 to_station.strip(),
                 date.strip(),
+                diagnostics=diagnostics,
             ),
             timeout=SEARCH_TIMEOUT_S,
         )
@@ -2095,8 +2577,121 @@ async def search(
             "pincode": pincode.strip() or None,
             "location": location.strip() or None,
             "source": f"Feed-B {PLATFORMS[platform_key]['name']} (local browser)",
+            "status": diagnostics.get("status") or ("OK" if items else "EMPTY"),
             "collectedAt": datetime.now(timezone.utc).isoformat(),
             "items": items,
+        }
+    )
+
+
+class SearchAllRequest(BaseModel):
+    query: str
+    platforms: List[str] = []
+    pincode: str = ""
+    location: str = ""
+    maxPerPlatform: int = 0
+
+
+async def _search_one_platform(
+    platform_key: str,
+    query: str,
+    pincode: str,
+    location: str,
+    semaphore: asyncio.Semaphore,
+) -> Dict[str, Any]:
+    diagnostics: Dict[str, Any] = {}
+    async with semaphore:
+        try:
+            items = await asyncio.wait_for(
+                fetch_platform_items(
+                    platform_key,
+                    query,
+                    pincode,
+                    location,
+                    diagnostics=diagnostics,
+                ),
+                timeout=FANOUT_TIMEOUT_S,
+            )
+            status = diagnostics.get("status") or ("OK" if items else "EMPTY")
+        except asyncio.TimeoutError:
+            items, status = [], "TIMEOUT"
+            diagnostics["error"] = f"exceeded {FANOUT_TIMEOUT_S:.0f}s"
+        except Exception as exc:  # honest per-platform failure, never fatal
+            items, status = [], "ERROR"
+            diagnostics["error"] = str(exc)[:200]
+    return {
+        "platformKey": platform_key,
+        "platform": PLATFORMS[platform_key]["name"],
+        "status": status,
+        "items": items,
+        "finalUrl": diagnostics.get("finalUrl"),
+        "error": diagnostics.get("error"),
+    }
+
+
+@app.post("/search-all", dependencies=[Depends(require_api_key)])
+async def search_all(req: SearchAllRequest) -> JSONResponse:
+    """Search several live platforms in parallel for one product query.
+
+    If platforms are omitted, the default is every product platform the
+    Worker compares (Blinkit, Instamart, Zepto, Amazon, Flipkart). Each
+    platform reports its own status, and a slow/failed site never hides the
+    others' results.
+    """
+    query = (req.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query is required")
+    requested = [normalize_platform(p) for p in (req.platforms or [])]
+    requested = list(dict.fromkeys(requested)) or list(ALL_SEARCH_PLATFORMS)
+    unsupported = [p for p in requested if p not in PLATFORMS]
+    if unsupported:
+        raise HTTPException(
+            status_code=400,
+            detail=f"unsupported platforms {unsupported}. Supported: {sorted(PLATFORMS)}",
+        )
+    cap = req.maxPerPlatform or MAX_ITEMS_PER_PLATFORM
+    semaphore = asyncio.Semaphore(4)
+    results = await asyncio.gather(
+        *[
+            _search_one_platform(
+                platform_key, query, (req.pincode or "").strip(), (req.location or "").strip(), semaphore
+            )
+            for platform_key in requested
+        ]
+    )
+    flat: List[Dict[str, Any]] = []
+    platform_reports: List[Dict[str, Any]] = []
+    collected_at = datetime.now(timezone.utc).isoformat()
+    for result in results:
+        items = result["items"][:cap]
+        for item in items:
+            item["platform"] = result["platform"]
+            item["platformKey"] = result["platformKey"]
+            flat.append(item)
+        platform_reports.append(
+            {
+                "platformKey": result["platformKey"],
+                "platform": result["platform"],
+                "status": result["status"],
+                "itemCount": len(items),
+                "reportedCount": len(result["items"]),
+                "capReached": len(result["items"]) >= cap,
+                "finalUrl": result.get("finalUrl"),
+                "error": result.get("error"),
+            }
+        )
+    return JSONResponse(
+        {
+            "ok": True,
+            "query": query,
+            "pincode": (req.pincode or "").strip() or None,
+            "location": (req.location or "").strip() or None,
+            "collectedAt": collected_at,
+            "source": "Feed-B (live local browser)",
+            "platforms": platform_reports,
+            "total": len(flat),
+            "hasMore": any(report["capReached"] for report in platform_reports),
+            "items": flat,
         }
     )
 

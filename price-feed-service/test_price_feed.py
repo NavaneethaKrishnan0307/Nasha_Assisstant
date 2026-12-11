@@ -867,5 +867,164 @@ class HttpContractTests(unittest.TestCase):
         self.assertEqual(allowed.status_code, 200)
 
 
+class StrictProductMatchTests(unittest.TestCase):
+    def test_pintola_query_only_accepts_pintola_oats(self):
+        query = "What is the price of Pintola protein oats"
+        self.assertTrue(
+            server._strict_product_matches("Pintola High Protein Oats 1 kg", query)
+        )
+        # Same category, wrong brand -> must not be shown as the requested item.
+        self.assertFalse(server._strict_product_matches("Quaker Oats 1 kg", query))
+        # Same brand, wrong product -> must not be shown.
+        self.assertFalse(
+            server._strict_product_matches("Pintola All Natural Peanut Butter 1 kg", query)
+        )
+
+    def test_pack_size_must_not_conflict(self):
+        self.assertFalse(server._strict_product_matches("Tomato 1 kg", "tomato 500 g"))
+        self.assertTrue(server._strict_product_matches("Tomato Local 500g", "tomato 500 g"))
+        self.assertTrue(server._strict_product_matches("Tomato Local 1000 g", "tomato 1 kg"))
+
+    def test_plural_and_instructions_are_normalized(self):
+        self.assertTrue(server._strict_product_matches("Farm Eggs 12 pieces", "price of eggs"))
+        self.assertEqual(server._query_tokens("what is the price of Pintola protein oats on Blinkit"),
+                         ["pintola", "protein", "oats"])
+
+    def test_match_confidence(self):
+        self.assertEqual(
+            server._match_confidence("Pintola Protein Oats 1 kg", "pintola protein oats"),
+            "exact",
+        )
+        self.assertEqual(server._match_confidence("Pintola Oats Protein 1 kg", "pintola protein oats"), "tokens")
+
+    def test_discount_from_text_and_mrp(self):
+        self.assertEqual(server._card_discount("₹499 ₹599 20% off", 499, 599), ("20% off", 20))
+        label, percent = server._card_discount("₹499 ₹599", 499, 599)
+        self.assertEqual((label, percent), ("17% off", 17))
+
+    def test_image_srcset_relative_and_lazy(self):
+        from bs4 import BeautifulSoup
+
+        card = BeautifulSoup(
+            '<div><img data-src="/img/pintola.jpg 1x, /img/pintola@2x.jpg 2x"></div>',
+            "html.parser",
+        ).find("div")
+        self.assertEqual(
+            server._card_image_url(card, "https://www.zeptonow.com/search"),
+            "https://www.zeptonow.com/img/pintola.jpg",
+        )
+
+    def test_best_product_url_prefers_real_pdp(self):
+        from bs4 import BeautifulSoup
+
+        card = BeautifulSoup(
+            '<div><a href="/search?q=x">x</a><a href="/product/pintola-oats/p1">Pintola</a></div>',
+            "html.parser",
+        )
+        self.assertEqual(
+            server._best_product_url(card, "https://www.zeptonow.com/search", "zepto"),
+            "https://www.zeptonow.com/product/pintola-oats/p1",
+        )
+
+    def test_shopping_page_rejects_unrelated_products(self):
+        html = """
+        <html><body>
+          <div class="card"><div>Pintola High Protein Oats 1 kg</div><div>₹449</div></div>
+          <div class="card"><div>Quaker Oats 1 kg</div><div>₹199</div></div>
+        </body></html>
+        """
+        items = server.items_from_html(
+            html,
+            "pintola protein oats",
+            "https://www.zeptonow.com/search?query=pintola",
+            "zepto",
+        )
+        self.assertEqual([item["name"] for item in items], ["Pintola High Protein Oats 1 kg"])
+
+    def test_shopping_cards_carry_image_discount_and_product_link(self):
+        html = """
+        <html><body>
+          <div class="card">
+            <a href="/product/pintola-oats/p1"><img data-src="/img/p1.jpg"></a>
+            <a href="/product/pintola-oats/p1">Pintola High Protein Oats 1 kg</a>
+            <div>1 kg</div><div>₹449</div><div>₹599</div><div>25% off</div>
+          </div>
+        </body></html>
+        """
+        items = server.items_from_html(
+            html,
+            "pintola protein oats",
+            "https://www.zeptonow.com/search?query=pintola",
+            "zepto",
+        )
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["imageUrl"], "https://www.zeptonow.com/img/p1.jpg")
+        self.assertEqual(item["discountPercent"], 25)
+        self.assertEqual(item["url"], "https://www.zeptonow.com/product/pintola-oats/p1")
+        self.assertEqual(item["urlConfidence"], "product")
+
+
+class SearchAllEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(server.app)
+        self._saved_key = os.environ.get("PRICE_FEED_API_KEY")
+        os.environ["PRICE_FEED_API_KEY"] = "fanout-secret"
+
+    def tearDown(self):
+        if self._saved_key is None:
+            os.environ.pop("PRICE_FEED_API_KEY", None)
+        else:
+            os.environ["PRICE_FEED_API_KEY"] = self._saved_key
+
+    def test_default_platforms_and_partial_status(self):
+        async def fake(platform, query, pincode, location, **kwargs):
+            diagnostics = kwargs.get("diagnostics")
+            if platform == "amazon":
+                if diagnostics is not None:
+                    diagnostics["status"] = "EMPTY"
+                return []
+            if diagnostics is not None:
+                diagnostics["status"] = "OK"
+            return [
+                {
+                    "name": f"{platform} Pintola High Protein Oats 1 kg",
+                    "price": 449,
+                    "url": f"https://{platform}.example/product/p1",
+                }
+            ]
+
+        with patch.object(server, "fetch_platform_items", AsyncMock(side_effect=fake)):
+            res = self.client.post(
+                "/search-all",
+                json={"query": "pintola protein oats"},
+                headers={"x-api-key": "fanout-secret"},
+            )
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(
+            {report["platformKey"] for report in body["platforms"]},
+            {"blinkit", "instamart", "zepto", "amazon", "flipkart"},
+        )
+        statuses = {report["platformKey"]: report["status"] for report in body["platforms"]}
+        self.assertEqual(statuses["amazon"], "EMPTY")
+        self.assertEqual(statuses["blinkit"], "OK")
+        self.assertEqual(body["total"], 4)
+        self.assertTrue(all("platformKey" in item for item in body["items"]))
+
+    def test_platform_filter_searches_only_that_platform(self):
+        fetcher = AsyncMock(return_value=[])
+        with patch.object(server, "fetch_platform_items", fetcher):
+            res = self.client.post(
+                "/search-all",
+                json={"query": "pintola protein oats", "platforms": ["blinkit"]},
+                headers={"x-api-key": "fanout-secret"},
+            )
+        self.assertEqual(res.status_code, 200)
+        called = [call.args[0] for call in fetcher.call_args_list]
+        self.assertEqual(called, ["blinkit"])
+
+
 if __name__ == "__main__":
     unittest.main()
