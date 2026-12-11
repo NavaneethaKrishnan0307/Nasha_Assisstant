@@ -637,6 +637,36 @@ class JunkNameFilterTests(unittest.TestCase):
         self.assertEqual(len(items), 10)
 
 
+class RouteQueryAndListingJunkTests(unittest.TestCase):
+    def test_parse_route_query_strips_itinerary_tail(self):
+        self.assertEqual(
+            server._parse_route_query("Chennai to Salem buses 2026-12-13"),
+            ("Chennai", "Salem"),
+        )
+        self.assertEqual(
+            server._parse_route_query("show buses from Chennai to Madurai tomorrow"),
+            ("Chennai", "Madurai"),
+        )
+        self.assertEqual(server._parse_route_query("Chennai"), ("Chennai", ""))
+
+    def test_listing_footer_headings_are_not_results(self):
+        # Regression: a failed redBus search returned footer headings
+        # (About us / Support & Legal / Explore...) as bus listings.
+        html = (
+            "<html><body>"
+            "<h3>About us</h3><h3>Support &amp; Legal</h3><h3>Explore</h3>"
+            "<h3>ATS Travels</h3>"
+            "</body></html>"
+        )
+        items = server.items_from_html(
+            html, "ATS Travels", "https://www.redbus.in/search?from=CMA&to=SAL"
+        )
+        names = [i["name"] for i in items]
+        self.assertIn("ATS Travels", names)
+        for junk in ("About us", "Support & Legal", "Explore"):
+            self.assertNotIn(junk, names)
+
+
 class HttpContractTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)

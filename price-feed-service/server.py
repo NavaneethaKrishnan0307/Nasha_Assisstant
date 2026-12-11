@@ -413,6 +413,15 @@ def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
             return
         if _is_junk_name(cleaned):
             return
+        # Footer/nav headings from listing pages are never results.
+        if cleaned.lower() in (
+            "about us", "support & legal", "support", "explore", "apps",
+            "traveller tools", "company", "policies", "redbus", "book",
+            "sorry, you have been blocked", "you are unable to access bookmyshow.com",
+            "why have i been blocked?", "what can i do to resolve this?",
+            "attention required! | cloudflare",
+        ):
+            return
         # IRCTC page headings ("Welcome to IRCTC", ...) are not trains:
         # a genuine train listing name carries its number or EXP marker.
         if "irctc" in (fallback_url or "") and not (
@@ -922,10 +931,30 @@ def _redbus_search_url(from_city: str, to_city: str, date_iso: str) -> str:
     return f"https://www.redbus.in/bus-tickets/{_slugify(from_city)}-to-{_slugify(to_city)}?onward={onward}"
 
 
+def _clean_city_name(text: str) -> str:
+    """Strip trailing itinerary words/dates a free-text route query adds
+    after the city ('Salem buses 2026-12-13' -> 'Salem')."""
+    cleaned = re.sub(
+        r"\b(buses?|bus tickets?|tickets?|trains?|tomorrow|today|tonight)\b.*$",
+        "",
+        text.strip(),
+        flags=re.I,
+    )
+    cleaned = re.sub(r"\b\d{4}-\d{2}-\d{2}\b.*$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+(on|for|from)\s*$", "", cleaned, flags=re.I).strip()
+    return re.sub(r"\s+", " ", cleaned).strip(" ,-")
+
+
 def _parse_route_query(query: str):
     match = re.match(r"^(.+?)\s+to\s+(.+)$", query.strip(), re.I)
     if match:
-        return match.group(1).strip(), match.group(2).strip()
+        src = re.sub(
+            r"^(show|find|search|get|book)?\s*(buses?|trains?)?\s*(from\s+)?",
+            "",
+            match.group(1).strip(),
+            flags=re.I,
+        )
+        return _clean_city_name(src), _clean_city_name(match.group(2))
     return query.strip(), ""
 
 
@@ -1105,6 +1134,11 @@ async def fetch_platform_items(
             finally:
                 await context.close()
 
+    # Anti-bot block pages (e.g. BookMyShow Cloudflare) must yield honest
+    # empty — never listings scraped from the block page itself.
+    html_low = html.lower()
+    if "you have been blocked" in html_low or "sorry, you have been blocked" in html_low:
+        return []
     items = items_from_html(html, query, search_url)
     if platform == "amazon":
         # Sponsored-ad click URLs are useless for opening/reviews/cart;
