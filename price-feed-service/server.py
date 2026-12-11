@@ -351,8 +351,15 @@ def _card_amounts(card_text: str) -> List[float]:
     so a discount value is never mistaken for the selling price. Also accepts
     'Rs. 592' / 'Rs-1799' spellings used by Myntra-style cards."""
     amounts: List[float] = []
-    for line in card_text.splitlines():
+    lines = card_text.splitlines()
+    for idx, line in enumerate(lines):
         if re.search(r"\boff\b|cashback|wallet|coupon", line, re.I):
+            continue
+        # Discount badges often split across lines ("₹1" / "OFF") — the
+        # amount line alone looks like a price; skip only when the next
+        # line is exactly the OFF fragment (not "(67% OFF)" MRP lines).
+        next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+        if next_line.strip().upper() == "OFF":
             continue
         amounts.extend(a for a in (parse_money(m) for m in _RUPEE_RE.findall(line)) if a)
         amounts.extend(a for a in (parse_money(m) for m in _RS_RE.findall(line)) if a)

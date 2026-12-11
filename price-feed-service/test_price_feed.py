@@ -75,6 +75,11 @@ class ParseMoneyTests(unittest.TestCase):
         amounts = server._card_amounts("₹32\nRs2 cashback offer\nRs500 OFF")
         self.assertEqual(amounts, [32.0])
 
+    def test_card_amounts_skip_split_off_badge(self):
+        # Zepto discount badge splits as "₹1" / "OFF" on separate lines.
+        amounts = server._card_amounts("ADD\n₹249\n₹250\n₹1\nOFF\nAmul Fresh Cream")
+        self.assertEqual(amounts, [249.0, 250.0])
+
     def test_parse_money(self):
         self.assertEqual(server.parse_money("₹1,299"), 1299.0)
         self.assertEqual(server.parse_money("MRP 28"), 28.0)
