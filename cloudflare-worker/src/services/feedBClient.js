@@ -136,6 +136,61 @@ export async function fetchFeedBSeatmap({
   }
 }
 
+/**
+ * Genuine customer reviews from a live product page via Feed-B
+ * (Amazon structured review cards; Flipkart best-effort containers).
+ * Returns { positives, negatives, url, collectedAt } or null.
+ */
+export async function fetchFeedBReviews({
+  env = {},
+  fetchImpl = fetch,
+  platform,
+  url,
+  timeoutMs = 8000
+} = {}) {
+  const cfg = getFeedBConfig(env);
+  if (!cfg.configured || !platform || !url) return null;
+  try {
+    const endpoint = new URL(cfg.baseUrl);
+    endpoint.pathname = endpoint.pathname.endsWith("/search")
+      ? `${endpoint.pathname.slice(0, -"/search".length)}/reviews`
+      : `${endpoint.pathname.replace(/\/$/, "")}/reviews`;
+    endpoint.search = "";
+    const data = await fetchJsonWithTimeout(
+      endpoint.toString(),
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          "x-api-key": cfg.apiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        body: JSON.stringify({ platform, url })
+      },
+      Math.max(timeoutMs, 90000),
+      fetchImpl
+    );
+    if (!data?.ok) return null;
+    const cleanList = (list) =>
+      (Array.isArray(list) ? list : [])
+        .map((r) => ({
+          rating: coerceOptionalNumber(r?.rating),
+          title: coerceOptionalString(r?.title) || null,
+          text: coerceOptionalString(r?.text) || ""
+        }))
+        .filter((r) => r.text);
+    return {
+      positives: cleanList(data.positives),
+      negatives: cleanList(data.negatives),
+      url: coerceOptionalString(data.url) || url,
+      collectedAt: coerceOptionalString(data.collectedAt) || null
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchFeedBItems({
   env = {},
   fetchImpl = fetch,

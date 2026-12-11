@@ -317,6 +317,19 @@ data class ProviderActionLink(
     val packageName: String? = null
 )
 
+data class ProductReviewItem(
+    val rating: Double? = null,
+    val title: String? = null,
+    val text: String
+)
+
+data class ProductReviewsData(
+    val platform: String? = null,
+    val url: String? = null,
+    val positives: List<ProductReviewItem> = emptyList(),
+    val negatives: List<ProductReviewItem> = emptyList()
+)
+
 data class CartSummaryItem(
     val name: String,
     val price: Double? = null,
@@ -344,7 +357,8 @@ data class RichAssistantPayload(
     val restaurants: List<RestaurantCardItem> = emptyList(),
     val bookingSummary: BookingSummaryData? = null,
     val providerAction: ProviderActionLink? = null,
-    val cartSummary: CartSummaryData? = null
+    val cartSummary: CartSummaryData? = null,
+    val reviews: ProductReviewsData? = null
 ) {
     val hasAnyVisualContent: Boolean
         get() = movies.isNotEmpty() ||
@@ -358,7 +372,8 @@ data class RichAssistantPayload(
             restaurants.isNotEmpty() ||
             bookingSummary != null ||
             providerAction != null ||
-            cartSummary != null
+            cartSummary != null ||
+            reviews != null
 }
 
 private fun JSONObject.optStringOrNull(key: String): String? {
@@ -406,6 +421,7 @@ fun parseRichAssistantPayload(json: JSONObject?): RichAssistantPayload? {
     val bookingSummary = parseBookingSummary(json.optJSONObject("bookingSummary"))
     val providerAction = parseProviderAction(json.optJSONObject("providerAction"))
     val cartSummary = parseCartSummary(json.optJSONObject("cartSummary"))
+    val reviews = parseProductReviews(json.optJSONObject("reviews"))
 
     val payload = RichAssistantPayload(
         bookingState = AssistedBookingState.fromRaw(json.optStringOrNull("bookingState")),
@@ -423,10 +439,40 @@ fun parseRichAssistantPayload(json: JSONObject?): RichAssistantPayload? {
         restaurants = restaurants,
         bookingSummary = bookingSummary,
         providerAction = providerAction,
-        cartSummary = cartSummary
+        cartSummary = cartSummary,
+        reviews = reviews
     )
 
     return if (payload.hasAnyVisualContent || payload.bookingState != null) payload else null
+}
+
+private fun parseProductReviews(obj: JSONObject?): ProductReviewsData? {
+    if (obj == null) return null
+    fun parseList(key: String): List<ProductReviewItem> {
+        val arr = obj.optJSONArray(key) ?: return emptyList()
+        val out = ArrayList<ProductReviewItem>()
+        for (i in 0 until arr.length()) {
+            val itemObj = arr.optJSONObject(i) ?: continue
+            val text = itemObj.optStringOrNull("text") ?: continue
+            out.add(
+                ProductReviewItem(
+                    rating = itemObj.optDoubleOrNull("rating"),
+                    title = itemObj.optStringOrNull("title"),
+                    text = text
+                )
+            )
+        }
+        return out
+    }
+    val positives = parseList("positives")
+    val negatives = parseList("negatives")
+    if (positives.isEmpty() && negatives.isEmpty()) return null
+    return ProductReviewsData(
+        platform = obj.optStringOrNull("platform"),
+        url = obj.optStringOrNull("url"),
+        positives = positives,
+        negatives = negatives
+    )
 }
 
 private fun parseCartSummary(obj: JSONObject?): CartSummaryData? {

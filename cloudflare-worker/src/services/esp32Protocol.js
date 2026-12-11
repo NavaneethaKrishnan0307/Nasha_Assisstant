@@ -183,6 +183,33 @@ export function buildDisplayFromRichPayload(richPayload, { speech = "", expressi
     });
   }
 
+  if (
+    richPayload.reviews &&
+    (Array.isArray(richPayload.reviews.positives) || Array.isArray(richPayload.reviews.negatives))
+  ) {
+    const all = [
+      ...(richPayload.reviews.positives || []).map((r) => ({ r, label: "Positive" })),
+      ...(richPayload.reviews.negatives || []).map((r) => ({ r, label: "Negative" }))
+    ];
+    if (all.length > 0) {
+      return buildDisplayMessage({
+        requestId,
+        type: "product_reviews",
+        title: `Reviews${richPayload.reviews.platform ? ` • ${richPayload.reviews.platform}` : ""}`,
+        expression: "happy",
+        speech,
+        page,
+        results: all.map(({ r, label }) => ({
+          name: r.title || String(r.text || "").slice(0, 48) || "Review",
+          price: null,
+          platform: richPayload.reviews.platform || null,
+          availability: r.rating ? `★${r.rating} ${label}` : label,
+          detail: r.text || null
+        }))
+      });
+    }
+  }
+
   const comparison = richPayload.priceComparison;
   if (comparison && Array.isArray(comparison.items) && comparison.items.length > 0) {
     const isQuickCommerce = (comparison.domain || "") === "quick_commerce";

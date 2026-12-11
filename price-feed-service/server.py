@@ -1021,6 +1021,110 @@ async def fetch_platform_items(
 # HTTP API
 # --------------------------------------------------------------------------
 
+class ReviewsRequest(BaseModel):
+    platform: str
+    url: str
+
+
+async def _reviews_impl(platform: str, url: str) -> Dict[str, Any]:
+    """Extract genuine customer reviews from a live product page.
+    Amazon: structured review cards (rating/title/body from data-hooks).
+    Flipkart: best-effort generic containers containing a star rating."""
+    from playwright.async_api import async_playwright
+
+    profile_dir = PROFILE_ROOT / platform
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    async with _lock_for(platform):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 800},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=10_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_000)
+                # Scroll toward the reviews section so lazy content renders.
+                try:
+                    anchor = page.locator("#reviewsMedley, #productReviews").first
+                    if await anchor.count() > 0:
+                        await anchor.scroll_into_view_if_needed(timeout=8_000)
+                    else:
+                        await page.evaluate("() => window.scrollBy(0, document.body.scrollHeight * 0.6)")
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_500)
+                if platform == "amazon":
+                    raw_reviews = await page.evaluate(
+                        """() => {
+                            const cards = Array.from(document.querySelectorAll('[data-hook="review"]'));
+                            return cards.slice(0, 20).map(c => {
+                                const ratingEl = c.querySelector('[data-hook="review-star-rating"]');
+                                const aria = ratingEl ? (ratingEl.getAttribute('aria-label') || ratingEl.innerText || '') : '';
+                                const rm = aria.match(/([0-9.]+)\\s*out of 5/i);
+                                const titleEl = c.querySelector('[data-hook="reviewTitle"]');
+                                const bodyEl = c.querySelector('[data-hook="reviewRichContentContainer"]') || c.querySelector('[data-hook="reviewText"]');
+                                return {
+                                    rating: rm ? parseFloat(rm[1]) : null,
+                                    title: titleEl ? (titleEl.innerText || '').trim().slice(0, 160) : '',
+                                    text: bodyEl ? (bodyEl.innerText || '').trim().slice(0, 600) : ''
+                                };
+                            });
+                        }"""
+                    )
+                else:
+                    raw_reviews = await page.evaluate(
+                        """() => {
+                            const out = [];
+                            const seen = new Set();
+                            const all = Array.from(document.querySelectorAll('div, span, p'));
+                            for (const el of all) {
+                                const cls = String(el.className || '').toLowerCase();
+                                if (!cls.includes('review')) continue;
+                                const txt = (el.innerText || '').trim();
+                                if (txt.length < 60 || txt.length > 900 || seen.has(txt)) continue;
+                                const rm = txt.match(/([0-9]+(?:\\.[0-9])?)\\s*★/);
+                                if (!rm) continue;
+                                seen.add(txt);
+                                out.push({ rating: parseFloat(rm[1]), title: '', text: txt.slice(0, 600) });
+                                if (out.length >= 12) break;
+                            }
+                            return out;
+                        }"""
+                    )
+                final_url = page.url
+            finally:
+                await context.close()
+
+    positives: List[Dict[str, Any]] = []
+    negatives: List[Dict[str, Any]] = []
+    for r in raw_reviews or []:
+        rating = r.get("rating")
+        text = (r.get("text") or "").strip()
+        if rating is None or not text:
+            continue
+        item = {"rating": rating, "title": (r.get("title") or "").strip(), "text": text}
+        if rating >= 4 and len(positives) < 2:
+            positives.append(item)
+        elif rating <= 2 and len(negatives) < 2:
+            negatives.append(item)
+    return {
+        "ok": True,
+        "platform": platform,
+        "url": final_url,
+        "positives": positives,
+        "negatives": negatives,
+        "totalCollected": len(raw_reviews or []),
+        "collectedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 class SeatmapRequest(BaseModel):
     platform: str
     query: str = ""
@@ -1366,6 +1470,27 @@ async def search(
             "items": items,
         }
     )
+
+
+@app.post("/reviews", dependencies=[Depends(require_api_key)])
+async def reviews(req: ReviewsRequest) -> JSONResponse:
+    platform_key = normalize_platform(req.platform)
+    if platform_key not in ("amazon", "flipkart"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"reviews not supported for platform '{req.platform}'. Use amazon or flipkart.",
+        )
+    url = (req.url or "").strip()
+    expected_host = "amazon.in" if platform_key == "amazon" else "flipkart.com"
+    if expected_host not in url:
+        raise HTTPException(status_code=400, detail=f"url must be a {expected_host} product page")
+    try:
+        result = await asyncio.wait_for(
+            _reviews_impl(platform_key, url), timeout=SEARCH_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        result = {"ok": False, "error": "TIMEOUT", "message": "Review fetch timed out; open the product page to read reviews."}
+    return JSONResponse({**result, "platformKey": platform_key})
 
 
 @app.post("/seatmap", dependencies=[Depends(require_api_key)])

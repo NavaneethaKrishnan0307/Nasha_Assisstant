@@ -680,6 +680,21 @@ export function createCommerceTravelTools({
       function: wrap(shoppingService.compareProductPrices)
     },
     {
+      name: "getProductReviews",
+      description:
+        "Fetch GENUINE customer reviews (2 positive + 2 negative when available) for an Amazon or Flipkart product via the live Feed-B browser. Pass the product page url when known, otherwise query to resolve it. Never invent reviews; if none load, say so honestly.",
+      parameters: {
+        type: "object",
+        properties: {
+          platform: { type: "string", description: "amazon or flipkart" },
+          url: { type: "string", description: "Direct product page URL when known" },
+          query: { type: "string", description: "Product name/variant to search when no URL" }
+        },
+        required: ["platform"]
+      },
+      function: wrap(shoppingService.getProductReviews)
+    },
+    {
       name: "getPriceHistory",
       description:
         "Retrieve real stored historical price snapshots for a product (never fabricates history from a single scrape). Optionally adds the product to periodic tracking.",

@@ -4,7 +4,7 @@ import { createApifyClient } from "./apifyClient.js";
 import { areVariantsCompatible, comparePrices, parseProductVariantAttributes } from "./comparisonService.js";
 import { inspectPublicPage, inspectTopCandidateUrls } from "./pageInspector.js";
 import { createPriceHistoryStore } from "./priceHistoryStore.js";
-import { fetchFeedBItems } from "./feedBClient.js";
+import { fetchFeedBItems, fetchFeedBReviews } from "./feedBClient.js";
 import {
   normalizeAmazonJungleeItems,
   normalizeEcommerceActorItems,
@@ -1027,12 +1027,76 @@ export function createShoppingService({
     };
   }
 
+  async function getProductReviews(args = {}) {
+    const query = coerceOptionalString(args.query || args.product);
+    let platformKey = coerceOptionalString(args.platform).toLowerCase();
+    let url = coerceOptionalString(args.url);
+    if (url.includes("flipkart.")) platformKey = "flipkart";
+    else if (url.includes("amazon.")) platformKey = "amazon";
+    if (platformKey !== "amazon" && platformKey !== "flipkart") {
+      return {
+        ok: false,
+        error: "UNSUPPORTED_REVIEW_PLATFORM",
+        message: "Reviews are available for Amazon and Flipkart product pages."
+      };
+    }
+    const platformName = platformKey === "amazon" ? "Amazon India" : "Flipkart";
+    if (!url && query) {
+      const searched =
+        platformKey === "amazon"
+          ? await searchAmazonProducts({ query })
+          : await searchFlipkartProducts({ query });
+      const candidates = Array.isArray(searched?.items) ? searched.items : [];
+      const first =
+        candidates.find((i) => i.productUrl && /\/(dp|p)\//.test(i.productUrl)) || candidates[0];
+      url = coerceOptionalString(first?.productUrl);
+    }
+    if (!url) {
+      return {
+        ok: false,
+        error: "MISSING_PRODUCT_URL",
+        message: `Tell me which ${platformName} product (or paste its link) to read reviews for.`
+      };
+    }
+    const feed = await fetchFeedBReviews({ env, fetchImpl, platform: platformKey, url, timeoutMs });
+    if (!feed) {
+      return {
+        ok: false,
+        error: "REVIEWS_UNAVAILABLE",
+        platform: platformName,
+        url,
+        message: `Could not load live ${platformName} reviews right now — open the product page to read them.`
+      };
+    }
+    const reviews = {
+      platform: platformName,
+      url: feed.url,
+      positives: feed.positives,
+      negatives: feed.negatives
+    };
+    return {
+      ok: true,
+      source: `Feed-B (${platformName} local browser)`,
+      platform: platformName,
+      url: feed.url,
+      query: query || null,
+      positives: feed.positives,
+      negatives: feed.negatives,
+      verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+      richPayload: {
+        verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+        reviews
+      }
+    };
+  }
+
   return {
     searchAmazonProducts,
     searchFlipkartProducts,
     searchMyntraProducts,
     searchMeeshoProducts,
     compareProductPrices,
-    getPriceHistory
+    getPriceHistory,
+    getProductReviews
   };
 }

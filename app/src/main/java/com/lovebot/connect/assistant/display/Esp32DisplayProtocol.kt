@@ -132,6 +132,29 @@ object Esp32DisplayProtocol {
             }
         }
 
+        payload.reviews?.let { reviews ->
+            val all = reviews.positives.map { it to "Positive" } + reviews.negatives.map { it to "Negative" }
+            if (all.isNotEmpty()) {
+                return buildMessage(
+                    type = "product_reviews",
+                    title = listOfNotNull("Reviews", reviews.platform).joinToString(" • "),
+                    results = all.map { (review, label) ->
+                        DisplayResult(
+                            name = review.title ?: review.text.take(48),
+                            price = null,
+                            platform = reviews.platform,
+                            availability = listOfNotNull(review.rating?.let { "★$it" }, label).joinToString(" "),
+                            detail = review.text
+                        )
+                    },
+                    speech = speech,
+                    expression = "happy",
+                    requestId = requestId,
+                    present = true
+                )
+            }
+        }
+
         payload.cartSummary?.let { cart ->
             if (cart.items.isNotEmpty()) {
                 return buildMessage(

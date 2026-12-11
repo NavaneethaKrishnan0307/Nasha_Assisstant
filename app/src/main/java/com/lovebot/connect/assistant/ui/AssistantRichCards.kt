@@ -124,6 +124,57 @@ fun AssistantRichPayloadView(
             )
         }
 
+        payload.reviews?.let { reviews ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = surfaceColor,
+                border = BorderStroke(1.dp, borderColor),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text(
+                        text = listOfNotNull("Reviews", reviews.platform).joinToString(" • "),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = primaryColor
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    reviews.positives.forEach { review ->
+                        Text(
+                            text = "★ Positive${review.rating?.let { " $it" } ?: ""}${review.title?.let { ": $it" } ?: ""}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = textColor
+                        )
+                        Text(
+                            text = review.text,
+                            fontSize = 12.sp,
+                            color = mutedText,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                    reviews.negatives.forEach { review ->
+                        Text(
+                            text = "★ Negative${review.rating?.let { " $it" } ?: ""}${review.title?.let { ": $it" } ?: ""}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = textColor
+                        )
+                        Text(
+                            text = review.text,
+                            fontSize = 12.sp,
+                            color = mutedText,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                }
+            }
+        }
+
         if (payload.movies.isNotEmpty()) {
             MovieResultsCard(
                 movies = payload.movies,

@@ -22,6 +22,20 @@ const FEED_ITEMS = {
 
 function mockFetch(url) {
   const u = String(url);
+  if (u.includes("feed.test/reviews")) {
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          positives: [{ rating: 5, title: "Great sound", text: "Loved the earbuds" }],
+          negatives: [{ rating: 1, title: "Poor battery", text: "Battery drains fast" }],
+          url: "https://www.amazon.in/dp/B0TEST",
+          collectedAt: "2026-12-11T10:00:00.000Z"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+  }
   if (u.includes("feed.test/seatmap")) {
     return Promise.resolve(
       new Response(
@@ -234,6 +248,19 @@ test("selection state: bus search context fills seat-layout follow-up", async ()
   const seat = await byName.get("getBusSeatLayout").function({ operator: "ATS Travels" });
   assert.equal(seat.ok, true);
   assert.equal(seat.seatLayout.seats[0].seatNumber, "4W");
+});
+
+test("product reviews come from Feed-B live product page", async () => {
+  const byName = buildTools();
+  const res = await byName.get("getProductReviews").function({
+    platform: "amazon",
+    url: "https://www.amazon.in/dp/B0TEST"
+  });
+  assert.equal(res.ok, true);
+  assert.match(res.source, /Feed-B/);
+  assert.equal(res.positives[0].title, "Great sound");
+  assert.equal(res.negatives[0].rating, 1);
+  assert.equal(res.richPayload.reviews.platform, "Amazon India");
 });
 
 test("router routes seat-layout requests to the seat tools", () => {

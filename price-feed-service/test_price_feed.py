@@ -480,6 +480,58 @@ class SeatmapTests(unittest.TestCase):
         self.assertEqual(body["platformKey"], "redbus")
 
 
+class ReviewsTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(server.app)
+        self._saved_key = os.environ.get("PRICE_FEED_API_KEY")
+        os.environ["PRICE_FEED_API_KEY"] = "rev-secret"
+
+    def tearDown(self):
+        if self._saved_key is None:
+            os.environ.pop("PRICE_FEED_API_KEY", None)
+        else:
+            os.environ["PRICE_FEED_API_KEY"] = self._saved_key
+
+    def test_reviews_requires_key(self):
+        res = self.client.post(
+            "/reviews",
+            json={"platform": "amazon", "url": "https://www.amazon.in/dp/B0TEST"},
+        )
+        self.assertEqual(res.status_code, 401)
+
+    def test_reviews_rejects_unsupported_platform(self):
+        res = self.client.post(
+            "/reviews",
+            json={"platform": "zepto", "url": "https://www.amazon.in/dp/B0TEST"},
+            headers={"x-api-key": "rev-secret"},
+        )
+        self.assertEqual(res.status_code, 400)
+
+    def test_reviews_contract_with_mocked_impl(self):
+        impl = AsyncMock(
+            return_value={
+                "ok": True,
+                "platform": "amazon",
+                "url": "https://www.amazon.in/dp/B0TEST?th=1",
+                "positives": [{"rating": 5.0, "title": "Great", "text": "Loved it"}],
+                "negatives": [{"rating": 1.0, "title": "Bad", "text": "Battery poor"}],
+                "totalCollected": 9,
+                "collectedAt": "2026-12-11T10:00:00+00:00",
+            }
+        )
+        with patch.object(server, "_reviews_impl", impl):
+            res = self.client.post(
+                "/reviews",
+                json={"platform": "amazon", "url": "https://www.amazon.in/dp/B0TEST"},
+                headers={"x-api-key": "rev-secret"},
+            )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["positives"][0]["title"], "Great")
+        self.assertEqual(body["platformKey"], "amazon")
+
+
 class HttpContractTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)

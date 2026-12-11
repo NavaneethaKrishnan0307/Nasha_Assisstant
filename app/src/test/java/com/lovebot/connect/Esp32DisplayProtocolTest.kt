@@ -182,6 +182,19 @@ class Esp32DisplayProtocolTest {
     }
 
     @Test
+    fun parseSuccessBody_parsesReviewsAndBuilderMapsThem() {
+        val outcome = NashaAiApiService().parseSuccessBody(
+            """{"reply":"reviews","richPayload":{"reviews":{"platform":"Amazon India","url":"https://www.amazon.in/dp/B0TEST","positives":[{"rating":5,"title":"Great sound","text":"Loved it"}],"negatives":[{"rating":1,"title":"Poor battery","text":"Drains fast"}]}}}"""
+        )
+        assertTrue(outcome is NashaAiApiService.ApiOutcome.Success)
+        val success = outcome as NashaAiApiService.ApiOutcome.Success
+        assertEquals("Great sound", success.richPayload?.reviews?.positives?.firstOrNull()?.title)
+        val display = Esp32DisplayProtocol.build(success.richPayload, "reviews", RobotExpression.HAPPY, "rr1")
+        assertEquals("product_reviews", display.getString("type"))
+        assertEquals("Great sound", display.getJSONArray("results").getJSONObject(0).getString("name"))
+    }
+
+    @Test
     fun client_postsDisplayJsonToEsp32Endpoint() = runTest {
         val server = MockWebServer()
         server.enqueue(MockResponse().setResponseCode(200).setBody("{\"ok\":true}"))

@@ -804,6 +804,12 @@ function matchDirectAdvancedToolNames(
     return [...matched];
   }
 
+  // 0g. Product Reviews (Amazon/Flipkart live review extraction)
+  if (/\breviews?\b/i.test(text) && /\b(amazon|flipkart)\b/i.test(text)) {
+    matched.add("getProductReviews");
+    return [...matched];
+  }
+
   // 1. Online Shopping Comparison (Amazon India, Flipkart, Myntra, Meesho)
   const hasAmazon = /\bamazon(?:\.in)?\b/i.test(text);
   const hasFlipkart = /\bflipkart\b/i.test(text);
@@ -2395,6 +2401,24 @@ function buildFallbackToolArgs(toolName, message) {
       query: cleaned || String(message || "").trim().slice(0, 120),
       ...(loc ? { location: loc } : {}),
       ...(pincodeMatch?.[1] ? { pincode: pincodeMatch[1] } : {})
+    };
+  }
+  if (toolName === "getProductReviews") {
+    const urlMatch = String(message || "").match(/https?:\/\/\S+/i);
+    const platform = /flipkart/i.test(lower)
+      ? "flipkart"
+      : /amazon/i.test(lower)
+        ? "amazon"
+        : "";
+    const cleaned = String(message || "")
+      .replace(/https?:\/\/\S+/i, "")
+      .replace(/\b(reviews?|ratings?|pros|cons|amazon|flipkart)\b/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      ...(platform ? { platform } : {}),
+      ...(urlMatch ? { url: urlMatch[0].replace(/[?!.]+$/, "") } : {}),
+      ...(cleaned ? { query: cleaned } : {})
     };
   }
   if (
