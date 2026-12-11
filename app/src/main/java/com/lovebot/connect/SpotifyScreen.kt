@@ -69,7 +69,7 @@ fun SpotifyScreen(
     val anyReceiverListening = receiverState.isListening || localRxState.isListening
 
     var isReceiverTestMode by remember { mutableStateOf(false) }
-    var receiverTransportMode by remember { mutableStateOf(AudioTransportMode.CLOUDFLARE_RELAY) }
+    var receiverTransportMode by remember { mutableStateOf(AudioTransportMode.LOCAL_WIFI_UDP) }
     var showFirmwareDialog by remember { mutableStateOf(false) }
     var firmwareTabCloudflare by remember { mutableStateOf(true) }
     var idlePlaybackDetected by remember { mutableStateOf(false) }
@@ -510,7 +510,7 @@ fun SpotifyScreen(
         Spacer(modifier = Modifier.height(16.dp))
 
         // ------------------------------------------------------------------
-        // SECTION 2: AUDIO STREAMING (CLOUDFLARE INTERNET RELAY)
+        // SECTION 2: AUDIO STREAMING (SAME WI-FI LAN DEFAULT / CLOUDFLARE RELAY OPTIONAL)
         // ------------------------------------------------------------------
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -554,7 +554,7 @@ fun SpotifyScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Transport Mode Selector (Cloudflare Internet Relay primary vs Local Wi-Fi Direct)
+                // Transport Mode Selector (Same Wi-Fi LAN default vs Cloudflare Internet Relay for different networks)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1062,7 +1062,7 @@ fun SpotifyScreen(
             }
         }
         } else {
-        // Receiver Transport Mode Switcher: Cloudflare Internet Relay vs Local Wi-Fi Direct
+        // Receiver Transport Mode Switcher: Same Wi-Fi LAN (default) vs Cloudflare Internet Relay
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)

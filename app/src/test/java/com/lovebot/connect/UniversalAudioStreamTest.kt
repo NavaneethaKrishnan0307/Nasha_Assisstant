@@ -1,6 +1,8 @@
 package com.lovebot.connect
 
 import com.lovebot.connect.audio.AudioStreamProtocol
+import com.lovebot.connect.audio.AudioStreamingState
+import com.lovebot.connect.audio.AudioTransportMode
 import com.lovebot.connect.audio.CloudflareAudioReceiverClient
 import com.lovebot.connect.audio.CloudflareAudioRelayClient
 import com.lovebot.connect.audio.Esp32AudioReceiverFirmware
@@ -775,5 +777,17 @@ class UniversalAudioStreamTest {
         assertTrue(ino.contains("receiver_telemetry"))
         assertFalse("Firmware must not use Bluetooth", ino.contains("Bluetooth", ignoreCase = true))
         assertFalse("Firmware must not use A2DP", ino.contains("A2DP", ignoreCase = true))
+    }
+
+    @Test
+    fun audioStreaming_defaultsToSameNetworkLocalWifi() {
+        // Same-network LAN streaming is the default/testing path; the
+        // Cloudflare relay remains an explicit opt-in for different networks.
+        assertEquals(AudioTransportMode.LOCAL_WIFI_UDP, AudioStreamingState().transportMode)
+        assertEquals(AudioTransportMode.LOCAL_WIFI_UDP, AudioTransportMode.entries.first())
+        assertEquals(
+            listOf(AudioTransportMode.LOCAL_WIFI_UDP, AudioTransportMode.CLOUDFLARE_RELAY),
+            AudioTransportMode.entries.toList()
+        )
     }
 }

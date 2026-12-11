@@ -42,8 +42,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Foreground service hosting Android AudioPlaybackCapture (MediaProjection + AudioRecord)
- * and real-time audio streaming to LoveBot ESP32-S3 via Cloudflare Internet Audio Relay (WSS)
- * or optional Local Wi-Fi Direct UDP (zero Bluetooth/A2DP).
+ * and real-time audio streaming to LoveBot ESP32-S3 via Local Wi-Fi Direct UDP (default,
+ * same network) or Cloudflare Internet Audio Relay (WSS, optional cross-network).
  */
 class UniversalAudioCaptureService : Service() {
 
@@ -88,7 +88,7 @@ class UniversalAudioCaptureService : Service() {
                 }
                 val modeName = intent.getStringExtra(EXTRA_TRANSPORT_MODE)
                 val transportMode = AudioTransportMode.entries.firstOrNull { it.name == modeName }
-                    ?: AudioTransportMode.CLOUDFLARE_RELAY
+                    ?: AudioTransportMode.LOCAL_WIFI_UDP
 
                 val targetSampleRate = intent.getIntExtra(
                     EXTRA_SAMPLE_RATE,

@@ -19,8 +19,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class AudioTransportMode(val label: String) {
-    CLOUDFLARE_RELAY("Cloudflare Internet Relay"),
-    LOCAL_WIFI_UDP("Local Wi-Fi Direct")
+    LOCAL_WIFI_UDP("Same Wi-Fi (LAN)"),
+    CLOUDFLARE_RELAY("Cloudflare Relay")
 }
 
 enum class StreamingStatus(val label: String) {
@@ -34,7 +34,7 @@ enum class StreamingStatus(val label: String) {
 }
 
 data class AudioStreamingState(
-    val transportMode: AudioTransportMode = AudioTransportMode.CLOUDFLARE_RELAY,
+    val transportMode: AudioTransportMode = AudioTransportMode.LOCAL_WIFI_UDP,
     val relayEndpointUrl: String = CloudflareAudioRelayClient.DEFAULT_BASE_URL,
     val pairedDevices: List<PairedLoveBotDevice> = emptyList(),
     val selectedDeviceId: String = "",
@@ -65,7 +65,7 @@ data class AudioStreamingState(
     val reconnectAttempt: Int = 0,
     val quotaExceeded: Boolean = false,
     val audioLevelNorm: Float = 0f,
-    val statusMessage: String = "Pair LoveBot once using its 6-character code, then stream from any network over Cloudflare.",
+    val statusMessage: String = "Same-network streaming: put phone and LoveBot on the same Wi-Fi, then Start Streaming. Cloudflare Relay is optional for different networks.",
     val errorMessage: String? = null,
     val unsupportedWarning: String? = null
 ) {
@@ -81,7 +81,7 @@ data class AudioStreamingState(
 
 /**
  * Shared state & lifecycle coordinator for universal Android AudioPlaybackCapture streaming
- * via Cloudflare Internet Relay (primary cross-network WSS) or optional Local Wi-Fi Direct UDP.
+ * via Local Wi-Fi Direct UDP (default, same network) or Cloudflare Internet Relay (optional cross-network WSS).
  */
 object UniversalAudioCaptureManager {
 
@@ -132,9 +132,9 @@ object UniversalAudioCaptureManager {
             ).getString("esp32_host", "192.168.4.1")
             ?: "192.168.4.1"
 
-        val modeName = prefs.getString(PREF_TRANSPORT_MODE, AudioTransportMode.CLOUDFLARE_RELAY.name)
+        val modeName = prefs.getString(PREF_TRANSPORT_MODE, AudioTransportMode.LOCAL_WIFI_UDP.name)
         val transportMode = AudioTransportMode.entries.firstOrNull { it.name == modeName }
-            ?: AudioTransportMode.CLOUDFLARE_RELAY
+            ?: AudioTransportMode.LOCAL_WIFI_UDP
 
         val savedRate = prefs.getInt(
             PREF_RELAY_SAMPLE_RATE,
