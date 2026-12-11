@@ -23,6 +23,7 @@ const PLATFORM_DEFS = Object.freeze({
     buildSearchUrl: (q) => `https://www.zeptonow.com/search?query=${encodeURIComponent(q)}`,
     envUrlKey: "ZEPTO_API_URL",
     envApiKey: "ZEPTO_API_KEY",
+    envActorIdKey: "ZEPTO_APIFY_ACTOR_ID",
     rateBucket: "zepto"
   },
   blinkit: {
@@ -32,6 +33,7 @@ const PLATFORM_DEFS = Object.freeze({
     buildSearchUrl: (q) => `https://blinkit.com/s/?q=${encodeURIComponent(q)}`,
     envUrlKey: "BLINKIT_API_URL",
     envApiKey: "BLINKIT_API_KEY",
+    envActorIdKey: "BLINKIT_APIFY_ACTOR_ID",
     rateBucket: "blinkit"
   },
   swiggy_instamart: {
@@ -41,6 +43,7 @@ const PLATFORM_DEFS = Object.freeze({
     buildSearchUrl: (q) => `https://www.swiggy.com/instamart/search?query=${encodeURIComponent(q)}`,
     envUrlKey: "INSTAMART_API_URL",
     envApiKey: "INSTAMART_API_KEY",
+    envActorIdKey: "INSTAMART_APIFY_ACTOR_ID",
     rateBucket: "instamart"
   }
 });
@@ -118,7 +121,8 @@ export async function searchQuickCommerce(
     timeoutMs = 8000,
     preferenceStore = null,
     profileId = "default",
-    pincode = ""
+    pincode = "",
+    apifyClient = null
   } = {}
 ) {
   const platformDef = resolvePlatformDef(platform);
@@ -276,6 +280,133 @@ export async function searchQuickCommerce(
     }
   }
 
+  // 1b. Free-tier Apify quick-commerce Actor (run live per query; cacheTtlMs 0 so
+  // stale datasets are never served as live prices). Only when the user has
+  // configured a platform actor id (e.g. ZEPTO_APIFY_ACTOR_ID) + APIFY token.
+  const actorId = coerceOptionalString(env?.[platformDef.envActorIdKey]);
+  if (apifyClient && typeof apifyClient.runActorAndGetDataset === "function" && actorId) {
+    try {
+      const runRes = await apifyClient.runActorAndGetDataset({
+        platformKey: platformDef.platformKey,
+        actorId,
+        input: {
+          query: cleanQuery,
+          searchQuery: cleanQuery,
+          search_query: cleanQuery,
+          keyword: cleanQuery,
+          pincode: loc.pincode || undefined,
+          location: loc.label,
+          maxResults: 5,
+          results_wanted: 5,
+          resultsWanted: 5,
+          maxItems: 5
+        },
+        query: cleanQuery,
+        maxItems: 6,
+        cacheTtlMs: 0
+      });
+      const rawItems = runRes?.ok && Array.isArray(runRes.items) ? runRes.items : [];
+      const items = rawItems
+        .map((item) => {
+          const price = coerceOptionalNumber(
+            item?.price ?? item?.sellingPrice ?? item?.selling_price ?? item?.currentPrice ?? item?.salePrice
+          );
+          if (price === null || price <= 0) return null;
+          const mrp = coerceOptionalNumber(item?.mrp ?? item?.originalPrice ?? item?.mrpPrice ?? item?.retailPrice);
+          const productUrl =
+            coerceOptionalString(item?.url || item?.link || item?.productUrl || item?.product_url) || officialUrl;
+          return {
+            platform: platformDef.platformName,
+            productName:
+              coerceOptionalString(item?.name || item?.title || item?.productName || item?.product) || cleanQuery,
+            brand: coerceOptionalString(item?.brand) || null,
+            variant: coerceOptionalString(item?.variant) || null,
+            quantity:
+              coerceOptionalString(item?.quantity || item?.packSize || item?.pack_size || item?.weight || item?.unit) ||
+              attrs.quantityLabel,
+            productPrice: price,
+            mrp,
+            deliveryFee: coerceOptionalNumber(item?.deliveryFee ?? item?.delivery_charge),
+            currency: "INR",
+            availability:
+              item?.inStock === false || item?.in_stock === false
+                ? "Out of Stock"
+                : coerceOptionalString(item?.stock || item?.availability) || "In Stock",
+            deliveryEstimate: coerceOptionalString(item?.deliveryEstimate || item?.eta) || null,
+            productUrl,
+            lastCheckedAt: timestamp.iso,
+            priceType: PRICE_TYPES.VERIFIED_LIVE,
+            priceVerified: true,
+            verificationStatus: DATA_VERIFICATION_STATUS.PROVIDER_REPORTED,
+            productSchema: normalizeToCommonProductSchema({
+              platform: platformDef.platformName,
+              productName:
+                coerceOptionalString(item?.name || item?.title || item?.productName || item?.product) || cleanQuery,
+              brand: coerceOptionalString(item?.brand) || "",
+              variant: coerceOptionalString(item?.variant) || "",
+              quantity:
+                coerceOptionalString(item?.quantity || item?.packSize || item?.pack_size || item?.weight || item?.unit) ||
+                attrs.quantityLabel ||
+                "",
+              mrp,
+              sellingPrice: price,
+              currency: "INR",
+              availability:
+                item?.inStock === false || item?.in_stock === false
+                  ? "Out of Stock"
+                  : coerceOptionalString(item?.stock || item?.availability) || "In Stock",
+              productUrl,
+              source: `${platformDef.platformName} Apify Actor`,
+              collectedAt: timestamp.iso,
+              priceVerified: true,
+              priceType: PRICE_TYPES.VERIFIED_LIVE
+            })
+          };
+        })
+        .filter(Boolean)
+        .slice(0, 6);
+
+      if (items.length > 0) {
+        const lead = items[0];
+        const comparison = comparePrices(items, {
+          query: cleanQuery,
+          domain: "quick_commerce",
+          location: loc.label,
+          nowProvider
+        });
+        return {
+          ok: true,
+          source: `${platformDef.platformName} Apify Actor`,
+          missingProvider: false,
+          platform: platformDef.platformName,
+          product: lead.productName,
+          brand: lead.brand,
+          variant: lead.variant,
+          quantity: lead.quantity,
+          selling_price: lead.productPrice,
+          mrp: lead.mrp,
+          stock: lead.availability,
+          delivery_location: loc.label,
+          delivery_charge: lead.deliveryFee,
+          product_url: lead.productUrl,
+          collected_at: timestamp.iso,
+          query: cleanQuery,
+          location: loc.label,
+          items: comparison.items.length > 0 ? comparison.items : items,
+          officialSearchUrl: officialUrl,
+          verificationStatus: lead.verificationStatus,
+          richPayload: {
+            verificationStatus: lead.verificationStatus,
+            lastCheckedAt: comparison.lastCheckedLabel,
+            priceComparison: comparison
+          }
+        };
+      }
+    } catch {
+      // Fall through cleanly to honest missing-provider response
+    }
+  }
+
   // 2. Honest missing-integration response (no fabricated prices/stock, no food-delivery-scraper abuse)
   const unavailableNote = `${platformDef.platformName} live inventory & pincode pricing requires an authorized ${platformDef.platformName} API or dedicated verified quick-commerce Actor (e-commerce/food-delivery-scraper does not support ${platformDef.platformName}).`;
   const unavailableItem = {
@@ -342,7 +473,8 @@ export function createQuickCommerceService({
   timeoutMs = 8000,
   preferenceStore = null,
   profileId = "default",
-  priceHistoryStore = null
+  priceHistoryStore = null,
+  apifyClient = null
 } = {}) {
   const activeHistoryStore =
     priceHistoryStore ||
@@ -366,7 +498,8 @@ export function createQuickCommerceService({
       timeoutMs,
       preferenceStore,
       profileId,
-      pincode: coerceOptionalString(args.pincode)
+      pincode: coerceOptionalString(args.pincode),
+      apifyClient
     });
   }
 
@@ -501,7 +634,8 @@ export function createQuickCommerceService({
         timeoutMs,
         preferenceStore,
         profileId,
-        pincode: coerceOptionalString(extra?.pincode)
+        pincode: coerceOptionalString(extra?.pincode),
+        apifyClient
       });
     },
 

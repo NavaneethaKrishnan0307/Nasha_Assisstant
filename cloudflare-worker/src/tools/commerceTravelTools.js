@@ -750,7 +750,7 @@ export function createCommerceTravelTools({
     {
       name: "searchZomatoRestaurants",
       description:
-        "Search restaurants, dishes, cuisines, ratings, and budget options on Zomato for a locality or city.",
+        "Search restaurants, dishes, cuisines, ratings, and budget options on Zomato for a locality or city. Only quote dish prices that appear in tool results; if none are returned, say the price is not verified instead of giving a range.",
       parameters: {
         type: "object",
         properties: {

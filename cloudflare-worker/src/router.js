@@ -26,7 +26,7 @@ import { coerceOptionalString, stripMarkdownForVoice } from "./utils.js";
 
 export const VOICE_SYSTEM_PROMPT = [
   "You are Nasha, LoveBotConnect's voice assistant. Reply in concise spoken sentences for TTS with no Markdown, asterisks, bullets, headings, or code; phrase units naturally.",
-  "For webSearch, recommendCosmetics, or compareProducts: summarize verified results only, cite title and plain URL, prefer official sites, explain disagreements.",
+  "For webSearch, recommendCosmetics, or compareProducts: verified results only, cite title/URL, prefer official sites, explain disagreements. Never state any price not in tool results.",
   "Never guess live date, time, weather, gold/stock prices, FX, holidays, officials, sports, product prices, showtimes, seats, train/bus schedules, or grocery stock; call tools first or state unavailable.",
   "Use webSearch (2-5 keywords, no domains) for live info; fetchWebpage for URLs; getWikiSummary only for static topics.",
   "Fashion: neutral tone, 2-3 ideas, ask occasion/budget. Food: if Saved food region exists, never ask location; exclude allergies; if FOOD_LOCATION_REQUIRED/EXPIRED, reply only 'Please tell me your state or city so I can suggest food popular in your region.'. Cosmetics: cite live prices/URLs, NO medical claims. Preferences: confirm (confirmed=true) unless asked to change; never claim retraining.",
@@ -926,16 +926,21 @@ function matchDirectAdvancedToolNames(
       matched.add("getTrainBookingDetails");
       return [...matched];
     }
+    const hasTrainNumber = /\b\d{5}\b/.test(text);
+    const isRouteSearch = /\btrains?\s+(?:from|between)\b/i.test(text);
     if (/\b(?:schedule|route|stations|stops)\b/i.test(text)) {
       matched.add("getTrainSchedule");
     }
-    if (/\b(?:fare|ticket\s+price)\b/i.test(text)) {
+    // Fare/availability tools need a specific train number; a route query
+    // ("trains from X to Y, what is the fare?") must search first, not stall
+    // asking for a train number.
+    if (hasTrainNumber && /\b(?:fare|ticket\s+price)\b/i.test(text)) {
       matched.add("getTrainFare");
     }
-    if (/\b(?:availability|seats?|rac|waitlist|3a|2a|1a|sl|cc)\b/i.test(text)) {
+    if (hasTrainNumber && /\b(?:availability|seats?|rac|waitlist|3a|2a|1a|sl|cc)\b/i.test(text)) {
       matched.add("getTrainSeatAvailability");
     }
-    if (!/\b(?:schedule|fare)\b/i.test(text) || matched.size === 0) {
+    if (isRouteSearch || matched.size === 0) {
       matched.add("searchTrains");
     }
     return [...matched].slice(0, 3);
