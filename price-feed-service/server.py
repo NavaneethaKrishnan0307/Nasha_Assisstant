@@ -1844,13 +1844,22 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
     from playwright.async_api import async_playwright
     from urllib.parse import quote_plus
 
-    search_url = PLATFORMS[platform]["search_url"].format(q=quote_plus(query))
+    qty_match = re.search(r"(\d+)\s*(ml|g|kg|ltr|litre|l)\b", query.lower())
+    qty_token = (qty_match.group(0).replace(" ", "") if qty_match else "")
+    # Blinkit-only: search without the quantity phrase — its ranking drops
+    # the exact card when "1 ltr" is in the query text (verified live),
+    # while the matcher below still enforces quantity on the card itself.
+    # Zepto ranks correctly with the full query, so keep it there.
+    search_query = query
+    if qty_match and platform == "blinkit":
+        stripped = re.sub(r"\s*\d+\s*(ml|g|kg|ltr|litre|l)\b", "", query, flags=re.I).strip(" ,-")
+        if stripped:
+            search_query = stripped
+    search_url = PLATFORMS[platform]["search_url"].format(q=quote_plus(search_query))
     cart_url = PLATFORMS[platform].get("cart_url") or search_url
     profile_dir = PROFILE_ROOT / platform
     profile_dir.mkdir(parents=True, exist_ok=True)
-    tokens = [t for t in re.findall(r"[a-z]{3,}", query.lower())]
-    qty_match = re.search(r"(\d+)\s*(ml|g|kg|ltr|litre|l)\b", query.lower())
-    qty_token = (qty_match.group(0).replace(" ", "") if qty_match else "")
+    tokens = [t for t in re.findall(r"[a-z]{3,}", search_query.lower())]
 
     async with _lock_for(platform):
         async with async_playwright() as pw:
@@ -1871,31 +1880,70 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                 # Scroll-and-scan: exact variants (e.g. Cold Coffee vs Badam)
                 # can rank below the first viewport batch.
                 click_result = {"clicked": False}
-                for _attempt in range(5):
+                for _attempt in range(6):
+                    # Strict single-ADD-card match first (Blinkit rows),
+                    # then loose smallest-match (Zepto-style cards).
+                    strict = _attempt < 3
                     click_result = await page.evaluate(
-                    """({ tokens, qty }) => {
+                    """({ tokens, qty, strict }) => {
                         const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-                        const btns = Array.from(document.querySelectorAll('button')).filter(b => {
+                        const btns = Array.from(document.querySelectorAll('button, a, [role="button"], div')).filter(b => {
                             const t = (b.innerText || '').trim().toUpperCase();
-                            return t.startsWith('ADD') || t === '+' || (b.getAttribute('aria-label') || '').toLowerCase().includes('add');
+                            if (!(t.startsWith('ADD') || t === '+' || (b.getAttribute('aria-label') || '').toLowerCase().includes('add'))) return false;
+                            // Skip large containers that merely start with the word.
+                            return t.length <= 12 || b.tagName === 'BUTTON';
                         });
+                        const isAddControl = b => {
+                            const t = (b.innerText || '').trim().toUpperCase();
+                            return (t.startsWith('ADD') || t === '+' || (b.getAttribute('aria-label') || '').toLowerCase().includes('add')) && (t.length <= 12 || b.tagName === 'BUTTON');
+                        };
+                        let fallbackCard = '';
                         for (const btn of btns) {
-                            let n = btn; let txt = '';
-                            for (let d = 0; d < 9 && n; d++) {
+                            // Smallest card-sized ancestor that contains every
+                            // token AND exactly one ADD control: looser matches
+                            // overshoot into row/grid containers on Blinkit
+                            // and click the wrong product's button.
+                            let n = btn; let best = '';
+                            for (let d = 0; d < 10 && n; d++) {
                                 n = n.parentElement;
-                                if (n && n.innerText && n.innerText.length > 40) { txt = n.innerText; break; }
+                                if (!n || !n.innerText) continue;
+                                const txt = n.innerText;
+                                if (txt.length > 900) break;
+                                if (txt.length < 25) continue;
+                                const hay = norm(txt);
+                                const allTokens = tokens.every(tok => hay.includes(norm(tok)));
+                                const qtyOk = !qty || hay.includes(norm(qty));
+                                if (!allTokens || !qtyOk) continue;
+                                const addMatches = Array.from(n.querySelectorAll('button, a, [role="button"], div')).filter(isAddControl);
+                                const addCount = addMatches.filter(el => !addMatches.some(o => o !== el && o.contains(el))).length;
+                                if ((!strict || addCount === 1) && (!best || txt.length < best.length)) best = txt;
+                                // Already-in-cart cards show a stepper instead
+                                // of ADD: remember the exact-match card so we
+                                // can report it honestly instead of NOT_FOUND.
+                                if (addCount === 0 && /(?:\\n|\\|)\\s*\\d+\\s*$/.test(txt.trim()) && (!fallbackCard || txt.length < fallbackCard.length)) fallbackCard = txt;
                             }
-                            const hay = norm(txt);
-                            const allTokens = tokens.every(tok => hay.includes(norm(tok)));
-                            const qtyOk = !qty || hay.includes(norm(qty));
-                            if (allTokens && qtyOk) {
+                            if (best) {
                                 btn.click();
-                                return { clicked: true, cardText: txt.slice(0, 300) };
+                                return { clicked: true, cardText: best.slice(0, 300) };
                             }
                         }
-                        return { clicked: false, total: btns.length };
+                        if (!fallbackCard) {
+                            for (const d of Array.from(document.querySelectorAll('div'))) {
+                                const txt = d.innerText || '';
+                                if (txt.length < 25 || txt.length > 400) continue;
+                                const hay = norm(txt);
+                                if (!tokens.every(tok => hay.includes(norm(tok)))) continue;
+                                if (qty && !hay.includes(norm(qty))) continue;
+                                const addMatches = Array.from(d.querySelectorAll('button, a, [role="button"], div')).filter(isAddControl);
+                                const innermost = addMatches.filter(el => !addMatches.some(o => o !== el && o.contains(el))).length;
+                                if (innermost === 0 && /(?:\\n|\\|)\\s*\\d+\\s*$/.test(txt.trim())) {
+                                    if (!fallbackCard || txt.length < fallbackCard.length) fallbackCard = txt;
+                                }
+                            }
+                        }
+                        return { clicked: false, total: btns.length, alreadyInCartCard: fallbackCard.slice(0, 300) };
                     }""",
-                    {"tokens": tokens, "qty": qty_token},
+                    {"tokens": tokens, "qty": qty_token, "strict": strict},
                 )
                     if click_result and click_result.get("clicked"):
                         break
@@ -1905,6 +1953,20 @@ async def _cart_add_impl(platform: str, query: str, pincode: str, location: str)
                     except Exception:
                         break
                 if not click_result or not click_result.get("clicked"):
+                    already_card = (click_result or {}).get("alreadyInCartCard") or ""
+                    if already_card:
+                        already_amounts = _card_amounts(already_card)
+                        return {
+                            "ok": True,
+                            "added": {
+                                "name": _card_name(already_card) or query,
+                                "price": min(already_amounts) if already_amounts else None,
+                            },
+                            "alreadyInCart": True,
+                            "totalText": None,
+                            "cartUrl": page.url,
+                            "collectedAt": datetime.now(timezone.utc).isoformat(),
+                        }
                     return {
                         "ok": False,
                         "error": "ITEM_NOT_FOUND",
