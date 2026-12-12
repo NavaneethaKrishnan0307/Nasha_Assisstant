@@ -24,6 +24,7 @@ import hmac
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -42,17 +43,23 @@ LISTEN_PORT = int(os.environ.get("PRICE_FEED_PORT", "17861"))
 # the real search results with prices. Set PRICE_FEED_HEADLESS=1 to try
 # headless on platforms that allow it.
 HEADLESS = os.environ.get("PRICE_FEED_HEADLESS", "0") in ("1", "true", "yes")
-SEARCH_TIMEOUT_S = float(os.environ.get("PRICE_FEED_SEARCH_TIMEOUT_S", "90"))
+# The public tunnel (Cloudflare) cuts a single HTTP request at ~100 s, so every
+# browser operation must finish inside that window. A per-platform search is
+# capped below it and returns a TIMEOUT part instead of hanging.
+SEARCH_TIMEOUT_S = float(os.environ.get("PRICE_FEED_SEARCH_TIMEOUT_S", "75"))
 # "All results" is bounded by what each site exposes. We scroll/paginate until
 # the page stops growing, then cap per platform so one request cannot run
 # forever. The cap is disclosed to callers (hasMore/capReached) - never
 # presented as the complete catalogue.
 MAX_ITEMS_PER_PLATFORM = int(os.environ.get("PRICE_FEED_MAX_ITEMS", "100"))
-MAX_SCROLLS = int(os.environ.get("PRICE_FEED_MAX_SCROLLS", "8"))
+MAX_SCROLLS = int(os.environ.get("PRICE_FEED_MAX_SCROLLS", "3"))
 MAX_PAGES = int(os.environ.get("PRICE_FEED_MAX_PAGES", "2"))
 # Multi-platform fan-out returns partial results rather than letting one slow
-# site hold the whole answer past the caller's patience.
-FANOUT_TIMEOUT_S = float(os.environ.get("PRICE_FEED_FANOUT_TIMEOUT_S", "220"))
+# site hold the whole answer past the caller's patience. The public tunnel cuts
+# a request at ~100 s, so a platform gets BUDGET s of work and the fan-out
+# waits a little longer for an honest per-platform timeout.
+PLATFORM_BUDGET_S = float(os.environ.get("PRICE_FEED_PLATFORM_BUDGET_S", "60"))
+FANOUT_TIMEOUT_S = float(os.environ.get("PRICE_FEED_FANOUT_TIMEOUT_S", "80"))
 # Default fan-out for "price of X" when the user names no platform.
 ALL_SEARCH_PLATFORMS = ("blinkit", "instamart", "zepto", "amazon", "flipkart")
 
@@ -389,6 +396,48 @@ def _is_chrome(element) -> bool:
     return False
 
 
+def _brand_line(card_text: str, heading: str) -> Optional[str]:
+    """A short brand line printed above a product heading (Amazon ad cards).
+
+    Amazon renders the brand on its own line immediately before the <h2>
+    title. The heading alone ("26g High Protein Masala Oats 750g") then
+    misses the brand token, so a strict Pintola query wrongly drops a real
+    Pintola product. Only a single brand-like word is accepted; UI labels
+    such as ADD / Sponsored are rejected.
+    """
+    heading_norm = re.sub(r"\s+", " ", heading or "").strip().lower()
+    if not heading_norm:
+        return None
+    lines = [re.sub(r"\s+", " ", line).strip() for line in card_text.splitlines()]
+    lines = [line for line in lines if line]
+    ui_words = {
+        "add", "buy", "cart", "sponsored", "ad", "offer", "deal", "new",
+        "save", "free", "prime", "best", "seller", "choice", "open", "view",
+        "best seller", "amazon's choice", "amazon\u2019s choice",
+    }
+    for idx, line in enumerate(lines):
+        if heading_norm in line.lower():
+            for prev in reversed(lines[max(0, idx - 4):idx]):
+                low = prev.lower().strip(" .:|")
+                if low in ui_words or low.startswith("you are seeing"):
+                    continue
+                # Amazon rank labels ("Best seller", "in Porridge") sit above
+                # the brand line and are not brands.
+                if re.match(r"^(?:in|#\d+\s+in)\s+", low):
+                    continue
+                if _is_junk_name(prev):
+                    continue
+                if not re.fullmatch(r"[A-Za-z][A-Za-z&'’.\- ]{2,24}", prev):
+                    return None
+                if len(prev.split()) > 3 or prev.isupper() and low not in ui_words and len(prev) < 5:
+                    return None
+                if low in ui_words:
+                    return None
+                return prev
+            return None
+    return None
+
+
 def _heading_name(card) -> Optional[str]:
     """Prefer a real heading (h1-h6) as the product name when present."""
     if card is None or not hasattr(card, "find_all"):
@@ -411,14 +460,42 @@ def _card_amounts(card_text: str) -> List[float]:
     so a discount value is never mistaken for the selling price. Also accepts
     'Rs. 592' / 'Rs-1799' spellings used by Myntra-style cards."""
     amounts: List[float] = []
+    # A unit price often spans lines inside parentheses:
+    #   ( ₹657.50 ₹657.50 / kg )
+    # Remove the whole group before looking for a selling price, otherwise the
+    # per-kg figure becomes a fake 60%-off MRP.
+    card_text = re.sub(
+        r"\([^()]*?/\s*(?:kg|g|gm|gms|grams?|ml|l|ltr|litre|litres?|serving|unit|pc|piece|pieces|count)\b[^()]*?\)",
+        " ",
+        card_text,
+        flags=re.I,
+    )
     lines = card_text.splitlines()
     for idx, line in enumerate(lines):
         if re.search(r"\boff\b|cashback|wallet|coupon", line, re.I):
             continue
-        # Unit-price lines ("₹19.9/100 g", "₹40.7/100g", "per 100ml") are not
-        # selling prices — picking them produced the ₹99-style artifacts.
-        if re.search(r"/\s*(100\s*g|100\s*ml|serving|unit|pc)\b|per\s+(100|serving|unit)", line, re.I):
-            continue
+        # "FREE delivery on orders over ₹149" is a delivery threshold, not a
+        # product price; taking it made an ad card look like a ₹149 item.
+        # Strip the clause instead of the whole line so a genuine price that
+        # shares the line still counts.
+        line = re.sub(
+            r"(?:free\s+)?delivery[^.\n]*?₹\s*[\d,.]+|"
+            r"(?:on\s+)?orders?\s+over\s+₹\s*[\d,.]+|"
+            r"shipping[^.\n]*?₹\s*[\d,.]+",
+            " ",
+            line,
+            flags=re.I,
+        )
+        # Unit-price fragments ("₹19.9/100 g", "₹657.50 / kg", "per 100ml")
+        # are not selling prices — picking them produced the ₹99-style
+        # artifacts and inflated the MRP. Remove just the fragment.
+        line = re.sub(
+            r"₹\s*[\d,.]+\s*(?:/|per)\s*(?:\d+\s*)?"
+            r"(?:kg|g|gm|gms|grams?|ml|l|ltr|litre|litres?|serving|unit|pc|piece|pieces|count)\b",
+            " ",
+            line,
+            flags=re.I,
+        )
         # Discount badges often split across lines ("₹1" / "OFF") — the
         # amount line alone looks like a price; skip only when the next
         # line is exactly the OFF fragment (not "(67% OFF)" MRP lines).
@@ -430,7 +507,7 @@ def _card_amounts(card_text: str) -> List[float]:
     return amounts
 
 
-def _looks_multi_product(card_text: str) -> bool:
+def _looks_multi_product(card, card_text: str) -> bool:
     """True when the parsed container actually holds several product cards.
 
     Search grids sometimes sit between a stray price (variant dropdown, quick
@@ -439,8 +516,31 @@ def _looks_multi_product(card_text: str) -> bool:
     1 kg tub. A real single card has one selling price plus at most a struck
     MRP; it never has many distinct pack sizes and rupee amounts.
     """
-    distinct_sizes = {(kind, round(amount, 3)) for kind, amount in _quantity_specs(card_text)}
-    amounts = _card_amounts(card_text)
+    # The most reliable signal: the container links to more than one product.
+    if card is not None and hasattr(card, "find_all"):
+        product_links = set()
+        for anchor in card.find_all("a", href=True):
+            href = str(anchor.get("href") or "")
+            if any(token in href for token in ("/pn/", "/prid/", "/item/", "/dp/", "/p/")):
+                product_links.add(href.split("?")[0])
+        if len(product_links) >= 2:
+            return True
+        asins = {
+            str(node.get("data-asin") or "")
+            for node in card.find_all(attrs={"data-asin": True})
+        }
+        if len({a for a in asins if a}) >= 2:
+            return True
+    # Content grams ("26g protein", "9.6g fibre") are not pack sizes; only
+    # count plausible package sizes so a 1 kg oats tub is not misread.
+    distinct_sizes = {
+        (kind, round(amount, 3))
+        for kind, amount in _quantity_specs(card_text)
+        if (kind == "mass" and amount >= 50)
+        or (kind == "volume" and amount >= 100)
+        or (kind == "count" and amount >= 2)
+    }
+    amounts = {round(a, 2) for a in _card_amounts(card_text)}
     return len(distinct_sizes) >= 3 or len(amounts) >= 5
 
 
@@ -1198,9 +1298,28 @@ def parse_cart_snapshot(
     return rows
 
 
-def _card_quantity(card_text: str) -> Optional[str]:
-    match = re.search(r"\b\d+(?:\.\d+)?\s*(?:ml|g|kg|ltr|litre|litres|l)\b", card_text, re.I)
-    return re.sub(r"\s+", " ", match.group(0)).strip() if match else None
+def _card_quantity(card_text: str, name: str = "") -> Optional[str]:
+    """Pack size of the product, not the protein/fibre content.
+
+    Amazon titles read "26g High Protein ... 400g"; taking the first spec
+    reported "26g" for a 400 g pack. Prefer the largest pack-like size in the
+    product name, falling back to the whole card.
+    """
+    specs = []
+    for source in (name, card_text):
+        for match in _QUANTITY_SPEC_RE.finditer(source or ""):
+            try:
+                kind, amount = _normalize_quantity(float(match.group(1)), match.group(2))
+            except ValueError:
+                continue
+            if (kind == "mass" and amount >= 10) or kind in ("volume", "count"):
+                specs.append(((kind, amount), match.group(0)))
+        # Keep collecting from both sources: the title may mention only
+        # "26g protein" while the pack size ("1 kg") sits on the next line.
+    if specs:
+        _, raw = max(specs, key=lambda pair: pair[0][1])
+        return re.sub(r"\s+", " ", raw).strip()
+    return None
 
 
 _HOST_PLATFORM_HINTS = (
@@ -1258,7 +1377,7 @@ def items_from_html(
         processed_cards.add(id(card))
         # On shopping hosts the climb can land on a grid fragment holding
         # several products; its mixed prices must never become one price.
-        if _is_shopping_url(fallback_url) and _looks_multi_product(card_text):
+        if _is_shopping_url(fallback_url) and _looks_multi_product(card, card_text):
             continue
         # Prices come from the whole card (selling + struck MRP), not one span.
         # Only ₹-prefixed amounts on non-offer lines count.
@@ -1270,6 +1389,13 @@ def items_from_html(
         if heading and _is_junk_name(heading):
             heading = None
         name = heading or candidate
+        # Amazon/Flipkart ad cards print the brand on its own line just above
+        # the title. Without it a real Pintola item fails the strict query
+        # matcher ("Pintola protein oats" needs the brand token).
+        if heading:
+            brand = _brand_line(card_text, heading)
+            if brand and brand.lower() not in heading.lower():
+                name = f"{brand} {heading}"
         # Brand-heading layouts (Myntra: brand h3 + product line beneath):
         # combine a short heading with the next product line when distinct.
         if heading and len(heading) < 40:
@@ -1301,7 +1427,7 @@ def items_from_html(
                 "mrp": mrp,
                 "discount": discount,
                 "discountPercent": discount_percent,
-                "quantity": _card_quantity(card_text),
+                "quantity": _card_quantity(card_text, name),
                 "variant": _card_time_range(card_text),
                 "brand": None,
                 "url": product_url,
@@ -1722,7 +1848,7 @@ async def _verify_product_page(page, url: str) -> Dict[str, Any]:
         return {}
 
 
-async def _scroll_results(page, max_scrolls: int = 0) -> None:
+async def _scroll_results(page, max_scrolls: int = 0, deadline: float = 0.0) -> None:
     """Scroll the live results page until it stops growing. This is what
     replaces the old fixed 2-scroll batch and lets every below-fold card
     enter the DOM (up to the per-platform ceiling)."""
@@ -1730,6 +1856,8 @@ async def _scroll_results(page, max_scrolls: int = 0) -> None:
     stable = 0
     last_height = -1
     for _ in range(limit):
+        if deadline and time.time() > deadline - 4:
+            break
         try:
             height = await page.evaluate(
                 "() => Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)"
@@ -1806,10 +1934,21 @@ async def fetch_platform_items(
     to_station: str = "",
     date_iso: str = "",
     diagnostics: Optional[Dict[str, Any]] = None,
+    deadline: float = 0.0,
+    deep: bool = True,
 ) -> List[Dict[str, Any]]:
     platform = normalize_platform(platform)
     diag = diagnostics if diagnostics is not None else {}
     diag.setdefault("platformKey", platform)
+    started_at = time.time()
+
+    def mark(label: str) -> None:
+        diag.setdefault("timings", []).append([label, round(time.time() - started_at, 1)])
+
+    def remaining() -> float:
+        """Seconds left in this platform's budget (large when unbounded)."""
+        return (deadline - time.time()) if deadline else 10_000.0
+
     try:
         from playwright.async_api import async_playwright
     except ImportError as exc:  # pragma: no cover - environment dependent
@@ -1846,7 +1985,12 @@ async def fetch_platform_items(
             )
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
-                await page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
+                # Amazon/Flipkart serve heavy pages; under the 5-platform
+                # fan-out their main document can need >30 s of CPU. The
+                # budget checks below still bound the total work.
+                search_goto_timeout = 45_000 if platform in ("amazon", "flipkart") else 30_000
+                await page.goto(search_url, wait_until="domcontentloaded", timeout=search_goto_timeout)
+                mark("goto")
                 if platform == "irctc":
                     try:
                         await _irctc_fill_and_search(page, from_city, to_city, journey_date)
@@ -1855,48 +1999,73 @@ async def fetch_platform_items(
                 # Give the SPA time to render live prices for this exact query.
                 # Keep waits tight: pages with analytics polling never reach
                 # networkidle, and every extra second risks Worker timeouts.
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=6_000)
-                except Exception:
-                    pass
-                try:
-                    await page.wait_for_function(
-                        "() => document.body && document.body.innerText && document.body.innerText.length > 500",
-                        timeout=8_000,
-                    )
-                except Exception:
-                    pass
+                marketplace = platform in ("amazon", "flipkart")
+                if marketplace:
+                    # Amazon/Flipkart poll forever; wait for the result cards
+                    # instead of a network state that never arrives.
+                    try:
+                        await page.wait_for_selector(
+                            "div[data-component-type='s-search-result'], div[data-id]",
+                            timeout=max(2_000, min(12_000, int(remaining() * 1_000) - 6_000)),
+                        )
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        await page.wait_for_load_state(
+                            "networkidle", timeout=max(1_000, min(6_000, int(remaining() * 1_000) - 4_000))
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        await page.wait_for_function(
+                            "() => document.body && document.body.innerText && document.body.innerText.length > 500",
+                            timeout=max(1_000, min(8_000, int(remaining() * 1_000) - 2_000)),
+                        )
+                    except Exception:
+                        pass
                 await page.wait_for_timeout(800)
+                mark("render")
                 # Lazy-rendered result lists: scroll until the page stops
-                # growing so every available card enters the DOM. The old
-                # fixed 2-scroll batch was why only the first ~10-20 results
-                # were ever visible.
+                # growing so every available card enters the DOM. Amazon and
+                # Flipkart render their whole first page up front, and a
+                # scroll triggers a 30-50 s main-thread freeze there, so they
+                # use pagination instead (deep mode).
                 if platform in (
-                    "amazon", "flipkart", "myntra", "meesho",
-                    "zepto", "blinkit", "instamart", "redbus",
+                    "myntra", "meesho", "zepto", "blinkit", "instamart", "redbus",
                 ):
-                    await _scroll_results(page)
+                    await _scroll_results(page, deadline=deadline)
                 html = await page.content()
+                mark("content")
                 # Amazon/Flipkart paginate instead of infinite-scrolling;
                 # collect the next page(s) too so the result list is not
-                # limited to one page.
-                if platform in ("amazon", "flipkart"):
+                # limited to one page. Only for deep single-platform searches
+                # with a healthy budget — a fan-out must stay inside the
+                # tunnel window.
+                if platform in ("amazon", "flipkart") and deep and remaining() > 30:
                     for _ in range(max(0, MAX_PAGES - 1)):
+                        if remaining() < 25:
+                            break
                         if not await _click_next_page(page):
                             break
                         try:
-                            await page.wait_for_load_state("domcontentloaded", timeout=15_000)
+                            await page.wait_for_load_state(
+                                "domcontentloaded",
+                                timeout=max(3_000, min(10_000, int(remaining() * 1_000) - 8_000)),
+                            )
                         except Exception:
                             pass
                         await page.wait_for_timeout(1_200)
-                        await _scroll_results(page)
+                        await _scroll_results(page, deadline=deadline)
                         extra_pages_html.append(await page.content())
+                mark("pagination")
                 final_url = page.url
                 # Price verification (spec §5.5): open the top results' actual
                 # product pages and correct a listing price only when the PDP
                 # title still matches the requested product. A different
-                # variant is flagged, never relabelled as the request.
-                if platform in ("amazon", "flipkart"):
+                # variant is flagged, never relabelled as the request. Only a
+                # bounded number of candidates: a PDP visit is ~10-30 s.
+                if platform in ("amazon", "flipkart") and deep and remaining() > 25:
                     try:
                         prefetched = items_from_html(html, query, search_url, platform)
                         if platform == "amazon":
@@ -1904,11 +2073,20 @@ async def fetch_platform_items(
                                 _clean = normalize_amazon_url(_item.get("url"))
                                 if _clean:
                                     _item["url"] = _clean
-                        for candidate in prefetched[:3]:
+                        verify_limit = 1 if platform == "amazon" else 2
+                        for candidate in prefetched[:verify_limit]:
+                            if remaining() < 22:
+                                break
                             candidate_url = candidate.get("url")
                             if not candidate_url or not _valid_product_url(platform, candidate_url):
                                 continue
-                            page_data = await _verify_product_page(page, candidate_url)
+                            try:
+                                page_data = await asyncio.wait_for(
+                                    _verify_product_page(page, candidate_url),
+                                    timeout=max(8, min(15, remaining() - 8)),
+                                )
+                            except (asyncio.TimeoutError, Exception):
+                                continue
                             page_price = page_data.get("price")
                             if not page_price:
                                 continue
@@ -1925,8 +2103,13 @@ async def fetch_platform_items(
                         verified_items = prefetched
                     except Exception:
                         verified_items = None
+                mark("verify")
             finally:
-                await context.close()
+                try:
+                    await asyncio.wait_for(context.close(), timeout=8)
+                except Exception:
+                    pass
+                mark("closed")
 
     # Anti-bot block pages (e.g. BookMyShow Cloudflare) must yield honest
     # empty — never listings scraped from the block page itself.
@@ -2660,12 +2843,14 @@ async def _cart_add_from_product_url(
     amounts = _card_amounts(body_text[:30_000])
     page_price = min(amounts) if amounts else None
     if expect_price and amounts and not any(_price_matches(a, expect_price) for a in amounts):
+        shown = f"₹{page_price:g}" if page_price else "a different price"
         return {
             "ok": False,
             "error": "PRICE_CHANGED",
             "message": (
-                f"The live {PLATFORMS[platform]['name']} page does not show the approved "
-                f"₹{expect_price:g} price. Nothing was added to the cart."
+                f"The live {PLATFORMS[platform]['name']} page shows {shown}, not the "
+                f"approved ₹{expect_price:g} (different pack size or a price change). "
+                f"Nothing was added to the cart."
             ),
             "expectedPrice": expect_price,
             "actualPrice": page_price,
@@ -3167,6 +3352,7 @@ async def search(
                 to_station.strip(),
                 date.strip(),
                 diagnostics=diagnostics,
+                deadline=time.time() + max(10, SEARCH_TIMEOUT_S - 6),
             ),
             timeout=SEARCH_TIMEOUT_S,
         )
@@ -3202,9 +3388,14 @@ async def _search_one_platform(
     pincode: str,
     location: str,
     semaphore: asyncio.Semaphore,
+    deadline: float = 0.0,
+    deep: bool = True,
 ) -> Dict[str, Any]:
     diagnostics: Dict[str, Any] = {}
     async with semaphore:
+        timeout = FANOUT_TIMEOUT_S
+        if deadline:
+            timeout = max(12.0, min(FANOUT_TIMEOUT_S, deadline - time.time() + 10))
         try:
             items = await asyncio.wait_for(
                 fetch_platform_items(
@@ -3213,13 +3404,15 @@ async def _search_one_platform(
                     pincode,
                     location,
                     diagnostics=diagnostics,
+                    deadline=deadline,
+                    deep=deep,
                 ),
-                timeout=FANOUT_TIMEOUT_S,
+                timeout=timeout,
             )
             status = diagnostics.get("status") or ("OK" if items else "EMPTY")
         except asyncio.TimeoutError:
             items, status = [], "TIMEOUT"
-            diagnostics["error"] = f"exceeded {FANOUT_TIMEOUT_S:.0f}s"
+            diagnostics["error"] = f"exceeded {timeout:.0f}s"
         except Exception as exc:  # honest per-platform failure, never fatal
             items, status = [], "ERROR"
             diagnostics["error"] = str(exc)[:200]
@@ -3254,17 +3447,30 @@ async def search_all(req: SearchAllRequest) -> JSONResponse:
             detail=f"unsupported platforms {unsupported}. Supported: {sorted(PLATFORMS)}",
         )
     cap = req.maxPerPlatform or MAX_ITEMS_PER_PLATFORM
-    # 3 browsers at a time: 4-5 concurrent Chromium contexts starve the CPU
-    # and turn real pages into false timeouts.
-    semaphore = asyncio.Semaphore(3)
-    results = await asyncio.gather(
+    # All five platforms must fit inside the ~100 s tunnel window. Heavy
+    # marketplaces start first so their slow first paint still falls inside
+    # the shared budget; the fast grocery sites finish in one wave. A starved
+    # browser returns TIMEOUT for that platform instead of blocking the answer.
+    deadline = time.time() + PLATFORM_BUDGET_S
+    priority = {"amazon": 0, "flipkart": 1, "blinkit": 2, "zepto": 3, "instamart": 4}
+    order = {key: index for index, key in enumerate(requested)}
+    scheduled = sorted(requested, key=lambda key: (priority.get(key, 9), order[key]))
+    semaphore = asyncio.Semaphore(int(os.environ.get("PRICE_FEED_FANOUT_CONCURRENCY", "3")))
+    gathered = await asyncio.gather(
         *[
             _search_one_platform(
-                platform_key, query, (req.pincode or "").strip(), (req.location or "").strip(), semaphore
+                platform_key,
+                query,
+                (req.pincode or "").strip(),
+                (req.location or "").strip(),
+                semaphore,
+                deadline,
+                deep=False,
             )
-            for platform_key in requested
+            for platform_key in scheduled
         ]
     )
+    results = sorted(gathered, key=lambda row: order.get(row["platformKey"], 99))
     flat: List[Dict[str, Any]] = []
     platform_reports: List[Dict[str, Any]] = []
     collected_at = datetime.now(timezone.utc).isoformat()

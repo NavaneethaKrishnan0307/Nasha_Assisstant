@@ -952,9 +952,46 @@ class StrictProductMatchTests(unittest.TestCase):
             "₹525\n₹620\nPintola Dark 1 kg\nADD\n"
             "₹19\n₹40\nPintola Choco 40 g"
         )
-        self.assertTrue(server._looks_multi_product(merged))
+        self.assertTrue(server._looks_multi_product(None, merged))
         single = "₹270\n₹310\nPintola Dark Chocolate Oats\n400 g"
-        self.assertFalse(server._looks_multi_product(single))
+        self.assertFalse(server._looks_multi_product(None, single))
+
+    def test_card_amounts_skip_delivery_threshold(self):
+        amounts = server._card_amounts(
+            "Pintola Muesli 400g\n₹284\nM.R.P: ₹325\n"
+            "FREE delivery on orders over ₹149\nAdd to cart"
+        )
+        self.assertEqual(amounts, [284.0, 325.0])
+
+    def test_card_amounts_skip_parenthesized_unit_price(self):
+        amounts = server._card_amounts(
+            "Pintola Oats 400g\n₹263.00\n₹\n263\n.00\n(\n₹657.50\n₹657.50\n /  kg)"
+        )
+        self.assertEqual(amounts, [263.0])
+
+    def test_card_quantity_prefers_pack_size_over_protein(self):
+        self.assertEqual(
+            server._card_quantity(
+                "Pintola 26g High Protein Oats 400g, No Refined Sugar",
+                "Pintola 26g High Protein Oats 400g",
+            ),
+            "400g",
+        )
+        self.assertEqual(
+            server._card_quantity("Pintola 26g High Protein Oats 1kg", "Pintola 26g High Protein Oats 1kg"),
+            "1kg",
+        )
+
+    def test_brand_line_supplies_missing_amazon_brand(self):
+        card_text = (
+            "Sponsored\nYou are seeing this ad\nPintola\n"
+            "26g High Protein Masala Oats 750g, Magic Masala\n"
+            "₹375\nM.R.P: ₹425"
+        )
+        self.assertEqual(
+            server._brand_line(card_text, "26g High Protein Masala Oats 750g, Magic Masala"),
+            "Pintola",
+        )
 
     def test_discount_from_text_and_mrp(self):
         self.assertEqual(server._card_discount("₹499 ₹599 20% off", 499, 599), ("20% off", 20))
