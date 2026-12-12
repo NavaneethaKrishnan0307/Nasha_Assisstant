@@ -160,10 +160,10 @@ function normalizeCartSummaryItems(cart = {}) {
     {
       name,
       price: coerceOptionalNumber(added.price),
-      mrp: null,
-      discount: null,
-      discountPercent: null,
-      quantity: null,
+      mrp: coerceOptionalNumber(added.mrp),
+      discount: coerceOptionalString(added.discount) || null,
+      discountPercent: coerceOptionalNumber(added.discountPercent),
+      quantity: coerceOptionalString(added.quantity) || null,
       imageUrl: coerceOptionalString(added.imageUrl) || null,
       productUrl: coerceOptionalString(added.productUrl) || null
     }
@@ -264,6 +264,7 @@ export function createProductSearchService({
           urlConfidence: coerceOptionalString(item?.urlConfidence) || null,
           matchConfidence: coerceOptionalString(item?.matchConfidence) || null,
           availability: item?.inStock === false ? "Out of Stock" : "In Stock",
+          inStock: item?.inStock !== false,
           verificationStatus:
             price !== null
               ? DATA_VERIFICATION_STATUS.LIVE_VERIFIED
@@ -334,6 +335,8 @@ export function createProductSearchService({
               productName: item.productName,
               price: item.productPrice,
               mrp: item.mrp,
+              discount: item.discount,
+              discountPercent: item.discountPercent,
               imageUrl: item.imageUrl,
               productUrl: item.productUrl,
               quantity: item.quantity
@@ -469,14 +472,30 @@ export function createProductSearchService({
 
     const purchaseId = `pur_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const cartUrl = cart.cartUrl || CART_URLS[platform];
+    // Cart rows may be unreadable (drawer shells); when the provider only
+    // confirmed via its cart badge, fill MRP/discount from the exact item the
+    // user selected in the live search. Never invent values.
+    const selectedOffer = selection?.items?.find(
+      (item) => url && item.productUrl && item.productUrl === url
+    );
+    const enrichedAdded = cart.added
+      ? {
+          ...cart.added,
+          mrp: cart.added.mrp ?? selectedOffer?.mrp ?? null,
+          discount: cart.added.discount ?? selectedOffer?.discount ?? null,
+          discountPercent: cart.added.discountPercent ?? selectedOffer?.discountPercent ?? null,
+          quantity: cart.added.quantity ?? selectedOffer?.quantity ?? null
+        }
+      : null;
+    const cartForSummary = { ...cart, added: enrichedAdded };
     const record = {
       purchaseId,
       profileId,
       platform,
       platformLabel: PRODUCT_PLATFORM_LABELS[platform],
-      query: query || cart.added?.name || "",
-      productUrl: cart.added?.productUrl || url || null,
-      price: cart.added?.price ?? expectPrice,
+      query: query || enrichedAdded?.name || "",
+      productUrl: enrichedAdded?.productUrl || url || null,
+      price: enrichedAdded?.price ?? expectPrice,
       cartUrl,
       totalText: cart.totalText || null,
       createdAt: nowProvider().toISOString()
@@ -499,9 +518,9 @@ export function createProductSearchService({
       stage: "AWAITING_USER_CONFIRMATION",
       platform: PRODUCT_PLATFORM_LABELS[platform],
       platformKey: platform,
-      added: cart.added || null,
+      added: enrichedAdded,
       cartSummary: {
-        items: normalizeCartSummaryItems(cart),
+        items: normalizeCartSummaryItems(cartForSummary),
         totalText: cart.totalText || null,
         cartUrl,
         provider: PRODUCT_PLATFORM_LABELS[platform],
@@ -509,7 +528,7 @@ export function createProductSearchService({
       },
       purchaseConfirmation: {
         purchaseId,
-        prompt: `Add ${cart.added?.name || query || "this item"} to the ${PRODUCT_PLATFORM_LABELS[platform]} cart? Reply Yes to continue to payment.`,
+        prompt: `Add ${enrichedAdded?.name || query || "this item"} to the ${PRODUCT_PLATFORM_LABELS[platform]} cart? Reply Yes to continue to payment.`,
         confirmAction: "confirmProductPurchase"
       },
       paymentUrl: null,
@@ -521,7 +540,7 @@ export function createProductSearchService({
       // Rich payload: the cart card + the explicit confirmation prompt.
       richPayload: {
         cartSummary: {
-          items: normalizeCartSummaryItems(cart).map((item) => ({
+          items: normalizeCartSummaryItems(cartForSummary).map((item) => ({
             ...item,
             platform: PRODUCT_PLATFORM_LABELS[platform]
           })),

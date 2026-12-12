@@ -479,6 +479,7 @@ export function comparePrices(
       deliveryEstimate: coerceOptionalString(item.deliveryEstimate) || null,
       productUrl: coerceOptionalString(item.productUrl || item.url) || null,
       imageUrl: coerceOptionalString(item.imageUrl || item.image) || null,
+      urlConfidence: coerceOptionalString(item.urlConfidence) || null,
       lastCheckedAt: coerceOptionalString(item.lastCheckedAt) || timestamp.iso,
       lastCheckedLabel: timestamp.istLabel,
       verificationStatus: status,

@@ -125,7 +125,7 @@ export async function fetchFeedBSearchAll({
         })
       },
       // A full five-platform browser fan-out is slower than a single search.
-      Math.max(timeoutMs, 180000),
+      Math.max(timeoutMs, 290000),
       fetchImpl
     );
     if (!data?.ok) return null;
