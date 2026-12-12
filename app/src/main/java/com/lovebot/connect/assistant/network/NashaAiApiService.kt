@@ -536,9 +536,9 @@ class NashaAiApiService(
             .connectTimeout(20, TimeUnit.SECONDS)
             // Live Feed-B browser chains (search + reviews/seatmap) can take
             // 1-3 minutes; allow for them instead of failing slow queries.
-            .readTimeout(300, TimeUnit.SECONDS)
+            .readTimeout(360, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(310, TimeUnit.SECONDS)
+            .callTimeout(370, TimeUnit.SECONDS)
             .build()
     }
 }

@@ -1702,19 +1702,21 @@ private fun PriceComparisonTableCard(
                                     ) {
                                         Text("Open", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                     }
-                                    // "Order this" adds the exact product to that
-                                    // platform's real cart. Payment still happens on
-                                    // the provider's own page after a Yes.
-                                    TextButton(
-                                        onClick = { onOrderItem(item) },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(
-                                            "Order this",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = primaryColor
-                                        )
+                                    // Only offer "Order this" when the link is a real
+                                    // product page: a search-results link can never be
+                                    // added automatically without guessing a variant.
+                                    if (item.urlConfidence == null || item.urlConfidence == "product") {
+                                        TextButton(
+                                            onClick = { onOrderItem(item) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                "Order this",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = primaryColor
+                                            )
+                                        }
                                     }
                                 }
                             }

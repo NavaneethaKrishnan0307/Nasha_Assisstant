@@ -216,6 +216,7 @@ data class PriceComparisonItem(
     val deliveryEstimate: String? = null,
     val productUrl: String? = null,
     val imageUrl: String? = null,
+    val urlConfidence: String? = null,
     val verificationStatus: VerificationBadgeStatus = VerificationBadgeStatus.UNAVAILABLE
 )
 
@@ -883,6 +884,7 @@ private fun parsePriceComparison(obj: JSONObject?): PriceComparisonData? {
                         deliveryEstimate = itObj.optStringOrNull("deliveryEstimate"),
                         productUrl = itObj.optStringOrNull("productUrl"),
                         imageUrl = itObj.optStringOrNull("imageUrl"),
+                        urlConfidence = itObj.optStringOrNull("urlConfidence"),
                         verificationStatus = VerificationBadgeStatus.fromRaw(itObj.optStringOrNull("verificationStatus"))
                     )
                 )
