@@ -709,6 +709,8 @@ def _strict_product_matches(name: str, query: str) -> bool:
     tokens = _query_tokens(query)
     if not tokens:
         return True
+    if _is_junk_name(name):
+        return False
     haystack = re.sub(r"[^a-z0-9]", "", (name or "").lower())
     if not all(
         any(variant in haystack for variant in _token_variants(token))
@@ -768,6 +770,13 @@ def _is_junk_name(name: Any) -> bool:
     Junk must never reach the UI as a priced result."""
     low = re.sub(r"\s+", " ", str(name or "")).strip().lower()
     if not low:
+        return True
+    # Search-result headers ("Showing results for ...") contain the query
+    # words and a nearby number, so they can masquerade as the cheapest
+    # product unless rejected by shape.
+    if re.search(r"\b(?:showing|see|view)\s+(?:results?|items?|products?)\s+for\b", low):
+        return True
+    if low.startswith(("results for", "search results", "search result", "showing results")):
         return True
     if "स्वागत" in low or "welcome to irctc" in low:
         return True
@@ -2656,31 +2665,179 @@ async def _cart_add_from_product_url(
         }
         return best;
     }"""
+    # Zepto's own "Add to Cart" button is mislabeled aria "Increase quantity
+    # by one", so the aria label alone cannot identify a quantity stepper. The
+    # real stepper buttons have no text; the Add button always says "Add...".
+    stepper_js = """() => {
+        const nodes = Array.from(document.querySelectorAll('button, [role="button"]'));
+        for (const el of nodes) {
+            const a = (el.getAttribute('aria-label') || '').toLowerCase();
+            const t = (el.innerText || '').trim();
+            const r = el.getBoundingClientRect();
+            if (r.width < 10 || r.height < 10) continue;
+            if (r.top < 0 || r.top > window.innerHeight) continue;
+            if (t) continue;
+            if (a.includes('increase quantity') || a.includes('decrease quantity')
+                || t === '+' || t === '-') return true;
+        }
+        return false;
+    }"""
+    try:
+        already_in_cart = await page.evaluate(stepper_js)
+    except Exception:
+        already_in_cart = False
+    if already_in_cart:
+        try:
+            badge_now = await page.evaluate(cart_badge_js)
+        except Exception:
+            badge_now = None
+        return {
+            "ok": True,
+            "alreadyInCart": True,
+            "added": {
+                "name": page_title or query,
+                "price": expect_price or page_price,
+                "imageUrl": _resolve_asset_url((details or {}).get("imageUrl"), page.url),
+                "productUrl": product_url,
+            },
+            "items": [],
+            "totalText": None,
+            "cartCount": badge_now if isinstance(badge_now, int) else None,
+            "cartUrl": cart_url,
+            "collectedAt": datetime.now(timezone.utc).isoformat(),
+        }
     try:
         badge_before = await page.evaluate(cart_badge_js)
     except Exception:
         badge_before = None
-    clicked = await page.evaluate(
-        """() => {
-            const norm = s => (s || '').trim().toUpperCase();
-            const ok = el => {
+    # Pick the real, clickable Add button. Quick-commerce PDPs often render a
+    # tiny duplicate add control inside the sticky header/overlay plus the
+    # product's own large button; the header one can be covered by the search
+    # bar, so a plain element.click() silently does nothing. Tag the largest
+    # visible button (buttons before links) and click it with real mouse input.
+    tag_add_js = """() => {
+        const norm = s => (s || '').trim().toUpperCase();
+        const els = Array.from(document.querySelectorAll('button, [role="button"], a'))
+            .filter(el => {
+                if (el.hasAttribute('data-nasha-tried')) return false;
                 const t = norm(el.innerText || el.textContent);
                 const a = (el.getAttribute('aria-label') || '').toLowerCase();
-                return (
-                    (t === 'ADD' || t === 'ADD TO CART' || t === 'ADD ITEM' || t === '+'
-                     || a.includes('add to cart') || a.includes('add item'))
-                    && (t.length <= 16 || el.tagName === 'BUTTON')
-                );
-            };
-            const btns = Array.from(document.querySelectorAll('button, [role="button"], a, div'))
-                .filter(ok);
-            if (!btns.length) return false;
-            btns[0].scrollIntoView({block: 'center'});
-            btns[0].click();
-            return true;
-        }"""
-    )
+                const isAdd = t === 'ADD' || t === 'ADD TO CART' || t === 'ADD ITEM'
+                    || a.includes('add to cart') || a.includes('add item');
+                if (!isAdd) return false;
+                const r = el.getBoundingClientRect();
+                const s = getComputedStyle(el);
+                return r.width >= 20 && r.height >= 10
+                    && s.visibility !== 'hidden' && s.display !== 'none'
+                    && r.top < window.innerHeight && r.bottom > 0;
+            });
+        els.sort((x, y) => {
+            const bx = x.tagName === 'BUTTON' ? 1 : 0;
+            const by = y.tagName === 'BUTTON' ? 1 : 0;
+            if (bx !== by) return by - bx;
+            const rx = x.getBoundingClientRect(), ry = y.getBoundingClientRect();
+            return ry.width * ry.height - rx.width * rx.height;
+        });
+        if (!els.length) return null;
+        els[0].setAttribute('data-nasha-add', '1');
+        const r = els[0].getBoundingClientRect();
+        return {text: (els[0].innerText || '').trim().slice(0, 40),
+                x: Math.round(r.x), y: Math.round(r.y)};
+    }"""
+    clicked = False
+    badge_after = badge_before
+    before_count = badge_before if isinstance(badge_before, int) else 0
+    for _ in range(4):
+        info = await page.evaluate(tag_add_js)
+        if not info:
+            break
+        locator = page.locator('[data-nasha-add="1"]').first
+        try:
+            await locator.scroll_into_view_if_needed(timeout=4_000)
+            await page.wait_for_timeout(400)
+            await locator.click(timeout=6_000)
+            clicked = True
+        except Exception:
+            try:
+                await locator.click(force=True, timeout=4_000)
+                clicked = True
+            except Exception:
+                clicked = False
+        if not clicked:
+            await page.evaluate(
+                """() => {
+                    const el = document.querySelector('[data-nasha-add="1"]');
+                    if (el) {
+                        el.setAttribute('data-nasha-tried', '1');
+                        el.removeAttribute('data-nasha-add');
+                    }
+                }"""
+            )
+            continue
+        for _ in range(8):
+            await page.wait_for_timeout(1_000)
+            try:
+                badge_after = await page.evaluate(cart_badge_js)
+            except Exception:
+                badge_after = None
+            if isinstance(badge_after, int) and badge_after > before_count:
+                break
+        if isinstance(badge_after, int) and badge_after > before_count:
+            break
+        # The click did not change the cart; try the next candidate control.
+        await page.evaluate(
+            """() => {
+                const el = document.querySelector('[data-nasha-add="1"]');
+                if (el) {
+                    el.setAttribute('data-nasha-tried', '1');
+                    el.removeAttribute('data-nasha-add');
+                }
+            }"""
+        )
+        clicked = False
     if not clicked:
+        # A PDP whose product is already in the cart swaps its Add button for
+        # a quantity stepper. That is a real "already in your cart" state, not
+        # a failure, and re-adding would duplicate the line. Confirm it only
+        # when the stepper is actually visible in the product area.
+        stepper_js = """() => {
+            const nodes = Array.from(document.querySelectorAll('button, [role="button"]'));
+            for (const el of nodes) {
+                const a = (el.getAttribute('aria-label') || '').toLowerCase();
+                const t = (el.innerText || '').trim();
+                const r = el.getBoundingClientRect();
+                if (r.width < 10 || r.height < 10) continue;
+                if (r.top < 0 || r.top > window.innerHeight) continue;
+                if (t) continue;
+                if (a.includes('increase quantity') || a.includes('decrease quantity')
+                    || t === '+' || t === '-') return true;
+            }
+            return false;
+        }"""
+        try:
+            already_in_cart = await page.evaluate(stepper_js)
+        except Exception:
+            already_in_cart = False
+        if already_in_cart:
+            try:
+                badge_now = await page.evaluate(cart_badge_js)
+            except Exception:
+                badge_now = badge_before
+            return {
+                "ok": True,
+                "alreadyInCart": True,
+                "added": {
+                    "name": page_title or query,
+                    "price": expect_price or page_price,
+                    "imageUrl": _resolve_asset_url((details or {}).get("imageUrl"), page.url),
+                    "productUrl": product_url,
+                },
+                "items": [],
+                "totalText": None,
+                "cartCount": badge_now if isinstance(badge_now, int) else badge_before,
+                "cartUrl": cart_url,
+                "collectedAt": datetime.now(timezone.utc).isoformat(),
+            }
         return {
             "ok": False,
             "error": "ADD_BUTTON_NOT_FOUND",
@@ -2690,17 +2847,6 @@ async def _cart_add_from_product_url(
             ),
             "productUrl": page.url,
         }
-    badge_after = None
-    for _ in range(12):
-        await page.wait_for_timeout(1_000)
-        try:
-            badge_after = await page.evaluate(cart_badge_js)
-        except Exception:
-            badge_after = None
-        before_count = badge_before if isinstance(badge_before, int) else 0
-        if isinstance(badge_after, int) and badge_after > before_count:
-            break
-    before_count = badge_before if isinstance(badge_before, int) else 0
     # The provider's own cart badge incrementing is a real confirmation; when
     # there is no badge, the cart page must show the item instead.
     badge_confirmed = isinstance(badge_after, int) and badge_after > before_count
@@ -2743,12 +2889,17 @@ async def _cart_add_from_product_url(
         "ok": True,
         "added": {
             "name": page_title or query,
-            "price": page_price,
+            # The PDP also lists cross-sell/related prices, so the *lowest*
+            # number on the page is not this product. When the user approved
+            # a specific price and we just verified it is on the page, that
+            # is the honest price to report back.
+            "price": expect_price or page_price,
             "imageUrl": _resolve_asset_url((details or {}).get("imageUrl"), page.url),
             "productUrl": product_url,
         },
         "items": snapshot["items"],
         "totalText": snapshot["totalText"],
+        "cartCount": badge_after if isinstance(badge_after, int) else snapshot.get("cartCount"),
         "cartUrl": snapshot["cartUrl"] or cart_url,
         "collectedAt": datetime.now(timezone.utc).isoformat(),
     }
