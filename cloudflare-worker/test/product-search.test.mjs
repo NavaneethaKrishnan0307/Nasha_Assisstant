@@ -190,6 +190,15 @@ test("prepare -> confirm only yields the official cart URL after explicit confir
   const resumed = await service.confirmProductPurchase({ confirmed: true });
   assert.equal(resumed.ok, true);
   assert.equal(resumed.platformKey, "zepto");
+
+  // A model-fabricated id (e.g. "ZEPTO_CART_269") must not hide the real
+  // pending purchase; the pointer remains authoritative.
+  const inventedId = await service.confirmProductPurchase({
+    purchaseId: "ZEPTO_CART_269",
+    confirmed: true
+  });
+  assert.equal(inventedId.ok, true);
+  assert.equal(inventedId.paymentUrl, "https://zepto.com/cart");
 });
 
 test("cart add refusal (price changed) is surfaced and nothing is added", async () => {

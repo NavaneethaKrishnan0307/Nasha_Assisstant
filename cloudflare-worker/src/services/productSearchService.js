@@ -518,11 +518,13 @@ export function createProductSearchService({
       stage: "AWAITING_USER_CONFIRMATION",
       platform: PRODUCT_PLATFORM_LABELS[platform],
       platformKey: platform,
+      alreadyInCart: cart.alreadyInCart === true,
       added: enrichedAdded,
       cartSummary: {
         items: normalizeCartSummaryItems(cartForSummary),
         totalText: cart.totalText || null,
         cartUrl,
+        alreadyInCart: cart.alreadyInCart === true,
         provider: PRODUCT_PLATFORM_LABELS[platform],
         note: "Prices are as shown by the provider's live cart page."
       },
@@ -547,6 +549,7 @@ export function createProductSearchService({
           totalText: cart.totalText || null,
           cartUrl,
           purchaseId,
+          alreadyInCart: cart.alreadyInCart === true,
           provider: PRODUCT_PLATFORM_LABELS[platform]
         },
         providerAction: {
@@ -570,21 +573,29 @@ export function createProductSearchService({
         message: "Nothing has been paid. Say Yes only when you are ready to open the provider's payment page."
       };
     }
-    let purchaseId = coerceOptionalString(args.purchaseId);
-    let record = null;
-    if (kv && !purchaseId) {
+    const readRecord = async (id) => {
+      if (!kv || !id) return null;
       try {
-        purchaseId = coerceOptionalString(await kv.get(`purchasePending:${profileId}`));
+        const raw = await kv.get(`purchase:${profileId}:${id}`);
+        return raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) : null;
       } catch {
-        purchaseId = null;
+        return null;
       }
-    }
-    if (kv && purchaseId) {
+    };
+    let purchaseId = coerceOptionalString(args.purchaseId);
+    let record = await readRecord(purchaseId);
+    // Models sometimes invent an id like "ZEPTO_CART_269". The pending pointer
+    // written by prepareProductPurchase is the authoritative handle, so use it
+    // whenever the supplied id does not resolve to a real record.
+    if (!record && kv) {
       try {
-        const raw = await kv.get(`purchase:${profileId}:${purchaseId}`);
-        record = raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) : null;
+        const pending = coerceOptionalString(await kv.get(`purchasePending:${profileId}`));
+        if (pending && pending !== purchaseId) {
+          purchaseId = pending;
+          record = await readRecord(pending);
+        }
       } catch {
-        record = null;
+        // Fall through to the honest "expired" response below.
       }
     }
     if (!record) {

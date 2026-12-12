@@ -2037,6 +2037,9 @@ function formatLifestyleOrSearchToolOutput(name, output) {
   if (name === "prepareProductPurchase") {
     if (output.ok) {
       const total = output.cartSummary?.totalText ? ` ${output.cartSummary.totalText}.` : "";
+      if (output.alreadyInCart) {
+        return `${output.added?.name || output.query || "That item"} is already in your ${output.platform} cart.${total} Say Yes to open the official checkout page — payment happens there, not here.`;
+      }
       return `Added ${output.added?.name || output.query || "the item"} to your ${output.platform} cart.${total} Say Yes to open the official checkout page — payment happens there, not here.`;
     }
     return output.message || "Nothing was added to the cart.";
@@ -3267,6 +3270,16 @@ export async function runHybridRouter({
     .map((entry) => entry.output.deviceAction);
 
   const richPayload = extractRichPayloadFromToolOutputs(executedToolOutputs);
+  // Purchase steps are money-adjacent: the assistant must state exactly what
+  // the provider did (added / already present / not added), never a generated
+  // paraphrase like "I have added" when nothing was added.
+  const purchaseStep = executedToolOutputs.find(
+    (entry) => entry.name === "prepareProductPurchase" || entry.name === "confirmProductPurchase"
+  );
+  if (purchaseStep && executedToolOutputs.length === 1) {
+    const deterministic = formatLifestyleOrSearchToolOutput(purchaseStep.name, purchaseStep.output);
+    if (deterministic) rawReply = deterministic;
+  }
   const alignedReply = alignSpokenReplyWithRichPayload(
     stripMarkdownForVoice(rawReply),
     richPayload
