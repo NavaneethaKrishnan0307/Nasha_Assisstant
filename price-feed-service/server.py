@@ -430,6 +430,20 @@ def _card_amounts(card_text: str) -> List[float]:
     return amounts
 
 
+def _looks_multi_product(card_text: str) -> bool:
+    """True when the parsed container actually holds several product cards.
+
+    Search grids sometimes sit between a stray price (variant dropdown, quick
+    view) and its product card, so the generic climb lands on a container with
+    many products. Taking min() over that text invents prices like ₹19 for a
+    1 kg tub. A real single card has one selling price plus at most a struck
+    MRP; it never has many distinct pack sizes and rupee amounts.
+    """
+    distinct_sizes = {(kind, round(amount, 3)) for kind, amount in _quantity_specs(card_text)}
+    amounts = _card_amounts(card_text)
+    return len(distinct_sizes) >= 3 or len(amounts) >= 5
+
+
 def _listing_items(soup, fallback_url: str) -> List[Dict[str, Any]]:
     """Unpriced listing cards (e.g. District/Zomato search results: restaurant
     or movie names + links, prices only on detail pages). Returns items with
@@ -1242,6 +1256,10 @@ def items_from_html(
         if not card_text or card is None or id(card) in processed_cards:
             continue
         processed_cards.add(id(card))
+        # On shopping hosts the climb can land on a grid fragment holding
+        # several products; its mixed prices must never become one price.
+        if _is_shopping_url(fallback_url) and _looks_multi_product(card_text):
+            continue
         # Prices come from the whole card (selling + struck MRP), not one span.
         # Only ₹-prefixed amounts on non-offer lines count.
         amounts = _card_amounts(card_text)

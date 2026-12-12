@@ -946,6 +946,16 @@ class StrictProductMatchTests(unittest.TestCase):
         )
         self.assertEqual(server._match_confidence("Pintola Oats Protein 1 kg", "pintola protein oats"), "tokens")
 
+    def test_multi_product_container_is_not_one_price(self):
+        merged = (
+            "1\n₹270\n₹310\nPintola Dark 400 g\nADD\n"
+            "₹525\n₹620\nPintola Dark 1 kg\nADD\n"
+            "₹19\n₹40\nPintola Choco 40 g"
+        )
+        self.assertTrue(server._looks_multi_product(merged))
+        single = "₹270\n₹310\nPintola Dark Chocolate Oats\n400 g"
+        self.assertFalse(server._looks_multi_product(single))
+
     def test_discount_from_text_and_mrp(self):
         self.assertEqual(server._card_discount("₹499 ₹599 20% off", 499, 599), ("20% off", 20))
         label, percent = server._card_discount("₹499 ₹599", 499, 599)
