@@ -52,7 +52,7 @@ MAX_SCROLLS = int(os.environ.get("PRICE_FEED_MAX_SCROLLS", "8"))
 MAX_PAGES = int(os.environ.get("PRICE_FEED_MAX_PAGES", "2"))
 # Multi-platform fan-out returns partial results rather than letting one slow
 # site hold the whole answer past the caller's patience.
-FANOUT_TIMEOUT_S = float(os.environ.get("PRICE_FEED_FANOUT_TIMEOUT_S", "45"))
+FANOUT_TIMEOUT_S = float(os.environ.get("PRICE_FEED_FANOUT_TIMEOUT_S", "220"))
 # Default fan-out for "price of X" when the user names no platform.
 ALL_SEARCH_PLATFORMS = ("blinkit", "instamart", "zepto", "amazon", "flipkart")
 
@@ -67,7 +67,7 @@ PLATFORMS: Dict[str, Dict[str, str]] = {
         "name": "Zepto",
         "search_url": "https://zepto.com/search?query={q}",
         "login_url": "https://zepto.com/",
-        "cart_url": "https://zepto.com/cart",
+        "cart_url": "https://www.zeptonow.com/cart",
     },
     "blinkit": {
         "name": "Blinkit",
@@ -981,34 +981,58 @@ def _srcset_first_url(value: str) -> Optional[str]:
 def _card_image_url(card, base_url: str = ""):
     """Product image across common lazy-loading layouts. Zepto/Blinkit/
     Instamart/Amazon/Flipkart all use at least one of these attributes, and
-    several use relative or srcset URLs."""
+    several use relative or srcset URLs.
+
+    Some layouts put the price/name in a wrapper that sits just inside the
+    picture. When the chosen card has no <img>, a couple of ancestors are
+    checked so the card still shows its real photo (never a stock image)."""
     if card is None or isinstance(card, str) or not hasattr(card, "find"):
         return None
-    img = card.find("img")
-    candidates = []
-    if img is not None:
-        for attr in ("src", "data-src", "data-lazy-src", "data-original", "data-old-hires"):
-            value = img.get(attr)
-            # Some sites put a whole srcset into data-src.
-            if value and isinstance(value, str) and re.search(r"\s\d+(?:\.\d+)?x\b", value):
-                value = _srcset_first_url(value)
-            candidates.append(value)
-        for attr in ("srcset", "data-srcset"):
-            candidates.append(_srcset_first_url(img.get(attr) or ""))
-    for source in card.find_all("source"):
-        candidates.append(_srcset_first_url(source.get("srcset") or source.get("data-srcset") or ""))
-    for candidate in candidates:
-        resolved = _resolve_asset_url(candidate, base_url)
-        if resolved:
-            return resolved
+
+    def _from_node(node):
+        img = node.find("img")
+        candidates = []
+        if img is not None:
+            for attr in ("src", "data-src", "data-lazy-src", "data-original", "data-old-hires"):
+                value = img.get(attr)
+                # Some sites put a whole srcset into data-src.
+                if value and isinstance(value, str) and re.search(r"\s\d+(?:\.\d+)?x\b", value):
+                    value = _srcset_first_url(value)
+                candidates.append(value)
+            for attr in ("srcset", "data-srcset"):
+                candidates.append(_srcset_first_url(img.get(attr) or ""))
+        for source in node.find_all("source"):
+            candidates.append(_srcset_first_url(source.get("srcset") or source.get("data-srcset") or ""))
+        for candidate in candidates:
+            resolved = _resolve_asset_url(candidate, base_url)
+            if resolved:
+                return resolved
+        return None
+
+    found = _from_node(card)
+    if found:
+        return found
+    node = card
+    for _ in range(3):
+        node = getattr(node, "parent", None)
+        if node is None or getattr(node, "name", None) in ("body", "html"):
+            break
+        try:
+            if len(node.get_text(" ", strip=True)) > 2000:
+                break
+        except Exception:
+            break
+        found = _from_node(node)
+        if found:
+            return found
     return None
 
 
 _PRODUCT_URL_PATTERNS: Dict[str, tuple] = {
-    "zepto": (r"/product/",),
+    "zepto": (r"/product/", r"/pn/"),
     "blinkit": (r"/prid/",),
-    "instamart": (r"/product/",),
-    "amazon": (r"/dp/", r"/gp/product/"),
+    "instamart": (r"/product/", r"/item/"),
+    "amazon": (r"/dp/", r"/gp/product/", r"/gp/aw/d/"),
     "flipkart": (r"/p/",),
     "meesho": (r"/product/", r"/p/"),
     "myntra": (r"/buy/", r"/product/"),
@@ -2272,11 +2296,42 @@ async def _collect_cart_snapshot(
             except Exception:
                 pass
         await page.wait_for_timeout(2_000)
-        html = await page.content()
+        # Zepto opens the cart as a right-side drawer whose rows load after
+        # the shell. Parse that drawer only: the home page behind it also
+        # contains product cards that are NOT cart lines.
+        drawer_text = ""
+        drawer_html = ""
         try:
-            body_text = await page.locator("body").inner_text()
+            drawer = page.locator('[role="dialog"][data-vaul-drawer]').first
+            if await drawer.count() > 0:
+                for _ in range(12):
+                    try:
+                        drawer_text = await drawer.inner_text()
+                    except Exception:
+                        drawer_text = ""
+                    if "₹" in drawer_text or re.search(r"to pay|total", drawer_text, re.I):
+                        break
+                    await page.wait_for_timeout(1_000)
+                try:
+                    drawer_html = await drawer.inner_html()
+                except Exception:
+                    drawer_html = ""
         except Exception:
-            body_text = ""
+            pass
+        html = drawer_html or await page.content()
+        try:
+            body_text = drawer_text or await page.locator("body").inner_text()
+        except Exception:
+            body_text = drawer_text or ""
+        try:
+            page_text = await page.locator("body").inner_text()
+        except Exception:
+            page_text = ""
+        count_match = re.search(
+            r"(?:you\s+have\s+)?(\d+)\s+items?\s+in\s+your\s+cart", page_text or "", re.I
+        )
+        cart_count = int(count_match.group(1)) if count_match else None
+        items = parse_cart_snapshot(html, page.url, platform)
         items = parse_cart_snapshot(html, page.url, platform)
         total_text = None
         for line in (body_text or "").splitlines():
@@ -2294,9 +2349,9 @@ async def _collect_cart_snapshot(
             )
             if match:
                 total_text = re.sub(r"\s+", " ", match.group(0)).strip()[:160]
-        return {"items": items, "totalText": total_text, "cartUrl": page.url}
+        return {"items": items, "totalText": total_text, "cartUrl": page.url, "text": (body_text or "")[:20000], "cartCount": cart_count}
     except Exception:
-        return {"items": [], "totalText": None, "cartUrl": page.url}
+        return {"items": [], "totalText": None, "cartUrl": page.url, "text": "", "cartCount": None}
 
 
 async def _shopping_cart_add_impl(
@@ -2532,6 +2587,17 @@ async def _cart_add_from_product_url(
     Verification order matters: the PDP must still be the requested product
     and still show the approved price *before* the ADD button is clicked.
     """
+    if not _valid_product_url(platform, product_url):
+        return {
+            "ok": False,
+            "error": "NOT_A_PRODUCT_URL",
+            "message": (
+                f"That link is a {PLATFORMS[platform]['name']} search/results page, not a "
+                "single product page. Open it, choose the exact product, then ask again. "
+                "Nothing was added to the cart."
+            ),
+            "productUrl": product_url,
+        }
     await page.goto(product_url, wait_until="domcontentloaded", timeout=30_000)
     try:
         await page.wait_for_load_state("networkidle", timeout=8_000)
@@ -2578,6 +2644,22 @@ async def _cart_add_from_product_url(
             "actualPrice": page_price,
             "productUrl": page.url,
         }
+    cart_badge_js = """() => {
+        const nodes = document.querySelectorAll('[data-testid="cart-btn"], [aria-label="Cart" i], [data-testid*="cart" i], a[href*="cart" i]');
+        let best = null;
+        for (const n of nodes) {
+            const t = (n.innerText || '').trim();
+            const m = t.match(/\\d+/);
+            if (!m) continue;
+            const v = parseInt(m[0], 10);
+            if (best === null || v > best) best = v;
+        }
+        return best;
+    }"""
+    try:
+        badge_before = await page.evaluate(cart_badge_js)
+    except Exception:
+        badge_before = None
     clicked = await page.evaluate(
         """() => {
             const norm = s => (s || '').trim().toUpperCase();
@@ -2608,8 +2690,55 @@ async def _cart_add_from_product_url(
             ),
             "productUrl": page.url,
         }
-    await page.wait_for_timeout(3_000)
-    snapshot = await _collect_cart_snapshot(page, cart_url, platform)
+    badge_after = None
+    for _ in range(12):
+        await page.wait_for_timeout(1_000)
+        try:
+            badge_after = await page.evaluate(cart_badge_js)
+        except Exception:
+            badge_after = None
+        before_count = badge_before if isinstance(badge_before, int) else 0
+        if isinstance(badge_after, int) and badge_after > before_count:
+            break
+    before_count = badge_before if isinstance(badge_before, int) else 0
+    # The provider's own cart badge incrementing is a real confirmation; when
+    # there is no badge, the cart page must show the item instead.
+    badge_confirmed = isinstance(badge_after, int) and badge_after > before_count
+    # Never claim an add on the strength of the click alone: the provider's
+    # own cart page must show the item. Some sessions silently ignore ADD
+    # (login wall, variant picker, network), and a false success is worse
+    # than an honest failure.
+    snapshot = {"items": [], "totalText": None, "cartUrl": cart_url, "text": ""}
+    cart_text = ""
+    if cart_url and not badge_confirmed:
+        try:
+            await page.goto(cart_url, wait_until="domcontentloaded", timeout=30_000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=8_000)
+            except Exception:
+                pass
+            await page.wait_for_timeout(2_500)
+        except Exception:
+            pass
+        snapshot = await _collect_cart_snapshot(page, cart_url, platform)
+        cart_text = snapshot.get("text") or ""
+    tokens = _query_tokens(query or page_title)
+    confirmed = badge_confirmed or (
+        bool(cart_text) and all(tok in cart_text.lower() for tok in tokens if tok)
+    )
+    if not confirmed:
+        return {
+            "ok": False,
+            "error": "CART_NOT_CONFIRMED",
+            "message": (
+                f"{PLATFORMS[platform]['name']} did not show this item in your live cart, "
+                "so I cannot say it was added. Open the cart to check (login or a variant "
+                "choice may be needed). Nothing was paid."
+            ),
+            "productUrl": product_url,
+            "cartUrl": snapshot.get("cartUrl") or cart_url,
+            "items": snapshot.get("items") or [],
+        }
     return {
         "ok": True,
         "added": {
@@ -2620,7 +2749,7 @@ async def _cart_add_from_product_url(
         },
         "items": snapshot["items"],
         "totalText": snapshot["totalText"],
-        "cartUrl": snapshot["cartUrl"],
+        "cartUrl": snapshot["cartUrl"] or cart_url,
         "collectedAt": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -2956,7 +3085,9 @@ async def search_all(req: SearchAllRequest) -> JSONResponse:
             detail=f"unsupported platforms {unsupported}. Supported: {sorted(PLATFORMS)}",
         )
     cap = req.maxPerPlatform or MAX_ITEMS_PER_PLATFORM
-    semaphore = asyncio.Semaphore(4)
+    # 3 browsers at a time: 4-5 concurrent Chromium contexts starve the CPU
+    # and turn real pages into false timeouts.
+    semaphore = asyncio.Semaphore(3)
     results = await asyncio.gather(
         *[
             _search_one_platform(
@@ -3686,6 +3817,58 @@ async def seatmap(req: SeatmapRequest) -> JSONResponse:
     except asyncio.TimeoutError:
         result = {"ok": False, "error": "TIMEOUT", "message": "Seat layout fetch timed out; open redBus to view seats."}
     return JSONResponse({**result, "platform": "redBus", "platformKey": platform_key})
+
+
+@app.get("/cart/snapshot", dependencies=[Depends(require_api_key)])
+async def cart_snapshot(platform: str = "zepto") -> JSONResponse:
+    """Read-only view of the provider's real cart in the paired profile."""
+    platform_key = normalize_platform(platform)
+    if platform_key not in ("zepto", "blinkit", "instamart", "amazon", "flipkart"):
+        raise HTTPException(status_code=400, detail=f"cart snapshot not supported for platform '{platform}'")
+    cart_url = PLATFORMS[platform_key].get("cart_url") or ""
+    if not cart_url:
+        raise HTTPException(status_code=400, detail="no cart URL for this platform")
+
+    from playwright.async_api import async_playwright
+
+    profile_dir = PROFILE_ROOT / platform_key
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    async with _lock_for(platform_key):
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                headless=HEADLESS,
+                viewport={"width": 1280, "height": 900},
+                locale="en-IN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(cart_url, wait_until="domcontentloaded", timeout=30_000)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=8_000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(2_500)
+                snapshot = await _collect_cart_snapshot(page, cart_url, platform_key)
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "platform": PLATFORMS[platform_key]["name"],
+                        "platformKey": platform_key,
+                        "items": snapshot.get("items") or [],
+                        "totalText": snapshot.get("totalText"),
+                        "cartCount": snapshot.get("cartCount"),
+                        "cartUrl": snapshot.get("cartUrl") or cart_url,
+                        "collectedAt": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+            except Exception as exc:
+                return JSONResponse(
+                    {"ok": False, "error": "CART_READ_FAILED", "message": str(exc)[:200]},
+                    status_code=502,
+                )
+            finally:
+                await context.close()
 
 
 @app.post("/cart/add", dependencies=[Depends(require_api_key)])

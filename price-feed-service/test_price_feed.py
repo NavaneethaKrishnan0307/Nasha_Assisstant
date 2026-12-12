@@ -975,6 +975,50 @@ class StrictProductMatchTests(unittest.TestCase):
             "https://www.zeptonow.com/product/pintola-oats/p1",
         )
 
+    def test_live_pdp_url_shapes_are_accepted(self):
+        cases = [
+            ("zepto", "https://www.zeptonow.com/pn/pintola-oats/pvid/abc-123"),
+            ("blinkit", "https://blinkit.com/prid/12345"),
+            ("instamart", "https://www.swiggy.com/instamart/item/98765"),
+            ("amazon", "https://www.amazon.in/Pintola-Oats/dp/B0ABCDEF12"),
+            ("flipkart", "https://www.flipkart.com/pintola-oats/p/itm123"),
+        ]
+        for platform, url in cases:
+            self.assertTrue(server._valid_product_url(platform, url), url)
+        # A results page must never be treated as an addable product.
+        self.assertFalse(
+            server._valid_product_url("zepto", "https://www.zeptonow.com/search?query=pintola")
+        )
+
+    def test_cart_add_refuses_search_results_url(self):
+        import asyncio
+
+        result = asyncio.run(
+            server._cart_add_from_product_url(
+                None,
+                "zepto",
+                "https://www.zeptonow.com/search?query=pintola+protein+oats",
+                "pintola protein oats",
+                449,
+                "https://www.zeptonow.com/cart",
+            )
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "NOT_A_PRODUCT_URL")
+
+    def test_image_found_in_ancestor_wrapper(self):
+        from bs4 import BeautifulSoup
+
+        card = BeautifulSoup(
+            '<div class="card"><img src="https://cdn.example/pintola.jpg">'
+            '<div class="price-name"><div>Pintola Protein Oats</div><div>₹449</div></div></div>',
+            "html.parser",
+        ).find("div", class_="price-name")
+        self.assertEqual(
+            server._card_image_url(card, "https://www.zeptonow.com/search"),
+            "https://cdn.example/pintola.jpg",
+        )
+
     def test_shopping_page_rejects_unrelated_products(self):
         html = """
         <html><body>
