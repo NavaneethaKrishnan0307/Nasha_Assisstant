@@ -28,6 +28,21 @@ Mobile 1 (song playing, e.g. Spotify)
 Note: Spotify itself still needs internet to *stream* a song unless the song
 is downloaded/offline. The LAN audio path itself needs no internet.
 
+## Playing Spotify/YouTube today: PC sender (recommended test route)
+
+Android blocks capture of the Spotify/YouTube **apps**, so play the song on
+your **Windows PC** (Spotify desktop app, Chrome, or a local file) and let
+the PC sender stream it to the same receiver:
+
+```powershell
+cd pc-audio-sender
+py -m pip install -r requirements.txt
+py sender.py --host <Mobile2-IP>:8889   # or <ESP32-IP> for port 80
+```
+
+Full steps: [`pc-audio-sender/README.md`](../pc-audio-sender/README.md).
+The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
+
 ## Phase 2A — Initial testing with a second phone (no ESP32 needed)
 
 1. Put both phones on the **same Wi-Fi router**, or — simplest for testing —
