@@ -4,8 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -114,12 +112,14 @@ object UniversalAudioCaptureManager {
 
     private const val TAG = "UniversalAudioCaptureMgr"
 
-    // Token created in startStreamingWithProjection (consent callback) BEFORE
-    // the foreground service is started — required on Android 14+ so the
-    // service can enter foreground with type MEDIA_PROJECTION immediately
-    // (see UniversalAudioCaptureService.onStartCommand).
+    // Consent result stored here; the service creates the MediaProjection
+    // token AFTER entering foreground with type MEDIA_PROJECTION (Android
+    // 16 requires a running media-projection FGS for getMediaProjection()).
     @Volatile
-    private var pendingMediaProjection: MediaProjection? = null
+    private var pendingResultCode: Int? = null
+
+    @Volatile
+    private var pendingProjectionData: Intent? = null
 
     private fun getAuthCredentials(context: Context): Pair<String, String> {
         val voicePrefs = context.getSharedPreferences(
@@ -415,33 +415,12 @@ object UniversalAudioCaptureManager {
             return
         }
 
-        // Android 14+ pattern: create the MediaProjection token HERE, before
-        // startForegroundService(). The service then calls
-        // startForeground(MEDIA_PROJECTION) as its first action, satisfying
-        // both the type requirement and the ~5s startForeground watchdog
-        // (ForegroundServiceDidNotStartInTimeException otherwise kills the
-        // app process — confirmed on Android 16 via logcat).
-        val projectionManager =
-            context.getSystemService(MediaProjectionManager::class.java)
-        val projection = try {
-            projectionManager?.getMediaProjection(resultCode, data)
-        } catch (e: Exception) {
-            Log.e(TAG, "getMediaProjection failed", e)
-            null
-        }
-        if (projection == null) {
-            _state.update {
-                it.copy(
-                    projectionConsentGranted = false,
-                    streamingStatus = StreamingStatus.ERROR,
-                    wifiStatus = WifiConnectionStatus.DISCONNECTED,
-                    errorMessage = "MediaProjection initialization failed — please try Start Streaming again.",
-                    statusMessage = "Audio capture consent could not be used."
-                )
-            }
-            return
-        }
-        pendingMediaProjection = projection
+        // Store the consent result only. The service enters foreground with
+        // type MEDIA_PROJECTION first (Android 16: getMediaProjection()
+        // requires a running media-projection FGS, and startForegroundService
+        // has a ~5s watchdog), then creates the token there.
+        pendingResultCode = resultCode
+        pendingProjectionData = data
 
         val (profileId, deviceSecret) = getAuthCredentials(context)
         val endpoint = getRelayEndpoint(context)
@@ -479,7 +458,7 @@ object UniversalAudioCaptureManager {
         } catch (e: Exception) {
             // e.g. ForegroundServiceStartNotAllowedException on strict OEMs:
             // surface as a UI error instead of crashing from the consent callback.
-            clearPendingMediaProjection()
+            clearPendingProjection()
             Log.e(TAG, "startForegroundService failed", e)
             _state.update {
                 it.copy(
@@ -493,23 +472,21 @@ object UniversalAudioCaptureManager {
         }
     }
 
-    fun consumePendingMediaProjection(): MediaProjection? {
-        val projection = pendingMediaProjection
-        pendingMediaProjection = null
-        return projection
+    fun consumePendingProjection(): Pair<Int, Intent>? {
+        val code = pendingResultCode ?: return null
+        val intent = pendingProjectionData ?: return null
+        pendingResultCode = null
+        pendingProjectionData = null
+        return code to intent
     }
 
-    fun clearPendingMediaProjection() {
-        val projection = pendingMediaProjection
-        pendingMediaProjection = null
-        try {
-            projection?.stop()
-        } catch (_: Exception) {
-        }
+    fun clearPendingProjection() {
+        pendingResultCode = null
+        pendingProjectionData = null
     }
 
     fun stopStreaming(context: Context) {
-        clearPendingMediaProjection()
+        clearPendingProjection()
         val cur = _state.value
         val stopIntent = Intent(context, UniversalAudioCaptureService::class.java).apply {
             action = UniversalAudioCaptureService.ACTION_STOP
