@@ -1100,6 +1100,16 @@ export class AudioRelay {
       return;
     }
 
+    // SOURCE SILENCE (transmitter -> receiver): prompt-stop signal sent the
+    // moment the source pauses. Forward immediately so the receiver can flush
+    // buffered audio instead of playing out its whole jitter queue.
+    if (role === "transmitter" && type === "source_silence") {
+      for (const rx of this.getAttachedSockets("receiver")) {
+        this.safeSendJson(rx, { type: "source_silence", ts: now });
+      }
+      return;
+    }
+
     // DISPLAY JSON (standard ESP32 protocol) — phone -> robot screen.
     // Forwarded verbatim to receiver sockets; never persisted.
     if (type === "display") {

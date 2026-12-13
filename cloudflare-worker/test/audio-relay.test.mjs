@@ -403,6 +403,11 @@ test("Pairing, device auth, session creation, WebSocket ticket security, and bin
   assert.equal(txTelemetry.playing, true);
   assert.equal(txTelemetry.bufferFillPct, 45);
 
+  // 11b. Transmitter source_silence control frame is forwarded to receiver
+  await sessionDo.webSocketMessage(txServerWs, JSON.stringify({ type: "source_silence" }));
+  const rxSilenceNotice = JSON.parse(rxUpgrade.webSocket.sent.at(-1));
+  assert.equal(rxSilenceNotice.type, "source_silence");
+
   // 12. Receiver attempting to send binary audio must be rejected
   await sessionDo.webSocketMessage(rxServerWs, lbraPacket);
   const rxErr = JSON.parse(rxUpgrade.webSocket.sent.at(-1));
