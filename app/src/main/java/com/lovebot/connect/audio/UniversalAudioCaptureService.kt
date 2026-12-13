@@ -77,7 +77,12 @@ class UniversalAudioCaptureService : Service() {
             }
 
             ACTION_START -> {
-                startForegroundCompat()
+                // NOTE: do NOT call startForeground() here. On Android 14+
+                // (targetSdk 34+) a FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                // service must create its MediaProjection token first, or the
+                // system throws SecurityException and kills the app. The
+                // foreground call happens in startCaptureSession() after
+                // getMediaProjection() succeeds.
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                     stopAllAndFinish(
                         finalStatus = StreamingStatus.ERROR,
@@ -115,7 +120,7 @@ class UniversalAudioCaptureService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startForegroundCompat() {
+    private fun startForegroundCompat(): Boolean {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -148,15 +153,22 @@ class UniversalAudioCaptureService : Service() {
             .addAction(android.R.drawable.ic_media_pause, "Stop Streaming", stopPendingIntent)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        // Never crash the process here: a failed startForeground must surface
+        // as a streaming error in the UI, not an app close.
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -195,7 +207,7 @@ class UniversalAudioCaptureService : Service() {
         val projectionMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         val projection = try {
             projectionMgr?.getMediaProjection(projectionPair.first, projectionPair.second)
-        } catch (_: SecurityException) {
+        } catch (_: Exception) {
             null
         }
         if (projection == null) {
@@ -219,6 +231,17 @@ class UniversalAudioCaptureService : Service() {
         }
         projectionCallback = cb
         projection.registerCallback(cb, Handler(Looper.getMainLooper()))
+
+        // MediaProjection token now exists — safe to enter foreground with
+        // type MEDIA_PROJECTION (Android 14+ requirement, see onStartCommand).
+        if (!startForegroundCompat()) {
+            stopAllAndFinish(
+                finalStatus = StreamingStatus.ERROR,
+                statusMessage = "Could not start the audio capture foreground service.",
+                errorMessage = "startForeground(MEDIA_PROJECTION) failed"
+            )
+            return
+        }
 
         registerPlaybackObserver()
 
