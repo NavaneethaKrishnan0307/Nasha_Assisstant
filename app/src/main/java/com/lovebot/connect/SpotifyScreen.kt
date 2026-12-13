@@ -42,6 +42,7 @@ import com.lovebot.connect.audio.AudioTransportMode
 import com.lovebot.connect.audio.CloudflarePhoneReceiverManager
 import com.lovebot.connect.audio.Esp32AudioReceiverFirmware
 import com.lovebot.connect.audio.LocalWifiPhoneReceiverManager
+import com.lovebot.connect.audio.PhoneReceiverService
 import com.lovebot.connect.audio.ReceiverStatus
 import com.lovebot.connect.audio.StreamingStatus
 import com.lovebot.connect.audio.UniversalAudioCaptureManager
@@ -1391,7 +1392,7 @@ fun SpotifyScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = { CloudflarePhoneReceiverManager.startListening(context) },
+                        onClick = { PhoneReceiverService.start(context, AudioTransportMode.CLOUDFLARE_RELAY) },
                         enabled = !receiverState.isListening && !receiverState.isBusy,
                         modifier = Modifier
                             .weight(1f)
@@ -1417,7 +1418,7 @@ fun SpotifyScreen(
                     }
 
                     Button(
-                        onClick = { CloudflarePhoneReceiverManager.stopListening() },
+                        onClick = { PhoneReceiverService.stop(context) },
                         enabled = receiverState.isListening,
                         modifier = Modifier
                             .weight(1f)
@@ -1767,7 +1768,7 @@ fun SpotifyScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = { LocalWifiPhoneReceiverManager.startListening() },
+                        onClick = { PhoneReceiverService.start(context, AudioTransportMode.LOCAL_WIFI_UDP) },
                         enabled = !localRxState.isListening,
                         modifier = Modifier
                             .weight(1f)
@@ -1793,7 +1794,7 @@ fun SpotifyScreen(
                     }
 
                     Button(
-                        onClick = { LocalWifiPhoneReceiverManager.stopListening() },
+                        onClick = { PhoneReceiverService.stop(context) },
                         enabled = localRxState.isListening,
                         modifier = Modifier
                             .weight(1f)
