@@ -16,6 +16,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -34,6 +35,7 @@ data class PairedLoveBotDevice(
 data class RelaySessionInfo(
     val sessionId: String,
     val deviceId: String,
+    val deviceIds: List<String> = emptyList(),
     val deviceName: String,
     val wsPath: String,
     val wsTicket: String,
@@ -203,14 +205,18 @@ class CloudflareAudioRelayClient(
         deviceSecret: String,
         deviceId: String,
         sampleRateHz: Int = AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE,
-        packetMs: Int = AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS
+        packetMs: Int = AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS,
+        deviceIds: List<String> = listOf(deviceId)
     ): RelayApiResult<RelaySessionInfo> {
         val clampedPacketMs = packetMs.coerceIn(
             AudioStreamProtocol.MIN_RELAY_PACKET_MS,
             AudioStreamProtocol.MAX_RELAY_PACKET_MS
         )
+        val targetDeviceIds = deviceIds.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            .ifEmpty { listOf(deviceId) }
         val bodyJson = JSONObject().apply {
-            put("deviceId", deviceId)
+            put("deviceId", targetDeviceIds.first())
+            put("deviceIds", JSONArray(targetDeviceIds))
             put("sampleRate", sampleRateHz)
             put("channels", AudioStreamProtocol.DEFAULT_RELAY_CHANNELS)
             put("bitsPerSample", AudioStreamProtocol.DEFAULT_RELAY_BITS_PER_SAMPLE)
@@ -261,6 +267,7 @@ class CloudflareAudioRelayClient(
         profileId: String,
         deviceSecret: String,
         deviceId: String,
+        deviceIds: List<String> = listOf(deviceId),
         sampleRateHz: Int = AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE,
         packetMs: Int = AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS,
         queue: AudioStreamProtocol.BufferedAudioQueue,
@@ -328,7 +335,7 @@ class CloudflareAudioRelayClient(
                 while (isActive && active.get()) {
                     // 1. Obtain or refresh session + short-lived WS ticket if needed
                     if (session == null) {
-                        when (val created = createSession(profileId, deviceSecret, deviceId, sampleRateHz, clampedPacketMs)) {
+                        when (val created = createSession(profileId, deviceSecret, deviceId, sampleRateHz, clampedPacketMs, deviceIds)) {
                             is RelayApiResult.Success -> {
                                 session = created.data
                                 currentSessionRef.set(session)
@@ -689,9 +696,19 @@ class CloudflareAudioRelayClient(
         fallbackPacketMs: Int
     ): RelaySessionInfo {
         val fmt = json.optJSONObject("audioFormat")
+        val parsedDeviceIds = buildList {
+            val arr = json.optJSONArray("deviceIds")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i).trim()
+                    if (id.isNotBlank() && id != "null") add(id)
+                }
+            }
+        }
         return RelaySessionInfo(
             sessionId = json.optString("sessionId"),
             deviceId = json.optString("deviceId", fallbackDeviceId),
+            deviceIds = parsedDeviceIds.ifEmpty { listOf(json.optString("deviceId", fallbackDeviceId)) },
             deviceName = json.optString("deviceName", "LoveBot ESP32-S3"),
             wsPath = json.optString("wsPath", "/audio/connect"),
             wsTicket = json.optString("wsTicket"),

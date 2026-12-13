@@ -41,6 +41,7 @@ data class AudioStreamingState(
     val relayEndpointUrl: String = CloudflareAudioRelayClient.DEFAULT_BASE_URL,
     val pairedDevices: List<PairedLoveBotDevice> = emptyList(),
     val selectedDeviceId: String = "",
+    val selectedDeviceIds: Set<String> = emptySet(),
     val pairingCodeInput: String = "",
     val isPairingBusy: Boolean = false,
     val relayConnected: Boolean = false,
@@ -72,8 +73,13 @@ data class AudioStreamingState(
     val errorMessage: String? = null,
     val unsupportedWarning: String? = null
 ) {
+    val selectedDevices: List<PairedLoveBotDevice>
+        get() = pairedDevices.filter { it.deviceId in selectedDeviceIds }
+
     val selectedDevice: PairedLoveBotDevice?
-        get() = pairedDevices.firstOrNull { it.deviceId == selectedDeviceId } ?: pairedDevices.firstOrNull()
+        get() = selectedDevices.firstOrNull()
+            ?: pairedDevices.firstOrNull { it.deviceId == selectedDeviceId }
+            ?: pairedDevices.firstOrNull()
 
     val isStreamingActive: Boolean
         get() = streamingStatus == StreamingStatus.STARTING ||
@@ -89,6 +95,7 @@ data class AudioStreamingState(
 object UniversalAudioCaptureManager {
 
     private const val PREF_SELECTED_DEVICE_ID = "cloudflare_relay_selected_device_id"
+    private const val PREF_SELECTED_DEVICE_IDS = "cloudflare_relay_selected_device_ids"
     private const val PREF_PAIRED_DEVICES_JSON = "cloudflare_relay_paired_devices"
     private const val PREF_PACKET_DURATION_MS = "cloudflare_relay_packet_ms"
     private const val PREF_RELAY_SAMPLE_RATE = "cloudflare_relay_sample_rate"
@@ -174,11 +181,20 @@ object UniversalAudioCaptureManager {
         ) == PackageManager.PERMISSION_GRANTED
 
         val endpoint = getRelayEndpoint(context)
-        val effectiveSelectedId = when {
-            savedSelectedId.isNotBlank() && cachedDevices.any { it.deviceId == savedSelectedId } -> savedSelectedId
-            cachedDevices.isNotEmpty() -> cachedDevices.first().deviceId
-            else -> savedSelectedId
+        val savedSelectedIds = prefs.getStringSet(PREF_SELECTED_DEVICE_IDS, null)?.toSet() ?: emptySet()
+        val validDeviceIds = cachedDevices.map { it.deviceId }.toSet()
+        var effectiveSelectedIds = (savedSelectedIds intersect validDeviceIds) +
+            (if (savedSelectedId in validDeviceIds) setOf(savedSelectedId) else emptySet())
+        if (effectiveSelectedIds.isEmpty() && cachedDevices.isNotEmpty()) {
+            effectiveSelectedIds = setOf(cachedDevices.first().deviceId)
         }
+        val effectiveSelectedId =
+            cachedDevices.firstOrNull { it.deviceId in effectiveSelectedIds }?.deviceId
+                ?: when {
+                    savedSelectedId.isNotBlank() && cachedDevices.any { it.deviceId == savedSelectedId } -> savedSelectedId
+                    cachedDevices.isNotEmpty() -> cachedDevices.first().deviceId
+                    else -> savedSelectedId
+                }
 
         _state.update {
             it.copy(
@@ -186,6 +202,7 @@ object UniversalAudioCaptureManager {
                 relayEndpointUrl = endpoint,
                 pairedDevices = cachedDevices,
                 selectedDeviceId = effectiveSelectedId,
+                selectedDeviceIds = effectiveSelectedIds,
                 packetDurationMs = savedPacketMs,
                 espHost = savedHost,
                 sampleRateHz = savedRate,
@@ -248,11 +265,42 @@ object UniversalAudioCaptureManager {
     }
 
     fun selectDevice(context: Context, deviceId: String) {
+        persistDeviceSelection(context, setOf(deviceId))
+        _state.update {
+            it.copy(
+                selectedDeviceId = deviceId,
+                selectedDeviceIds = setOf(deviceId),
+                errorMessage = null
+            )
+        }
+    }
+
+    /** Multi-select toggle for group streaming (keeps at least one device). */
+    fun toggleDeviceSelection(context: Context, deviceId: String) {
+        val current = _state.value.selectedDeviceIds
+        val next = if (deviceId in current) {
+            if (current.size <= 1) current else current - deviceId
+        } else {
+            current + deviceId
+        }
+        persistDeviceSelection(context, next)
+        _state.update {
+            val primary = it.pairedDevices.firstOrNull { d -> d.deviceId in next }?.deviceId
+                ?: it.selectedDeviceId
+            it.copy(
+                selectedDeviceIds = next,
+                selectedDeviceId = primary,
+                errorMessage = null
+            )
+        }
+    }
+
+    private fun persistDeviceSelection(context: Context, selectedIds: Set<String>) {
         context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
             .edit()
-            .putString(PREF_SELECTED_DEVICE_ID, deviceId)
+            .putStringSet(PREF_SELECTED_DEVICE_IDS, selectedIds)
+            .putString(PREF_SELECTED_DEVICE_ID, selectedIds.firstOrNull() ?: "")
             .apply()
-        _state.update { it.copy(selectedDeviceId = deviceId, errorMessage = null) }
     }
 
     fun pairDevice(context: Context, code: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
@@ -277,12 +325,14 @@ object UniversalAudioCaptureManager {
                         add(paired)
                         addAll(_state.value.pairedDevices.filterNot { it.deviceId == paired.deviceId })
                     }
-                    persistPairedDevices(context, updatedList, paired.deviceId)
+                    val nextSelectedIds = _state.value.selectedDeviceIds + paired.deviceId
+                    persistPairedDevices(context, updatedList, paired.deviceId, nextSelectedIds)
                     _state.update {
                         it.copy(
                             isPairingBusy = false,
                             pairedDevices = updatedList,
                             selectedDeviceId = paired.deviceId,
+                            selectedDeviceIds = nextSelectedIds,
                             pairingCodeInput = "",
                             receiverConnected = paired.receiverOnline,
                             statusMessage = "Paired with ${paired.deviceName}! Ready to stream from any network.",
@@ -325,13 +375,19 @@ object UniversalAudioCaptureManager {
                         devices.isNotEmpty() -> devices.first().deviceId
                         else -> ""
                     }
-                    persistPairedDevices(context, devices, nextSelected)
+                    var nextSelectedIds = _state.value.selectedDeviceIds
+                        .intersect(devices.map { it.deviceId }.toSet())
+                    if (nextSelectedIds.isEmpty() && nextSelected.isNotBlank()) {
+                        nextSelectedIds = setOf(nextSelected)
+                    }
+                    persistPairedDevices(context, devices, nextSelected, nextSelectedIds)
                     _state.update {
                         val selectedDev = devices.firstOrNull { d -> d.deviceId == nextSelected }
                         it.copy(
                             isPairingBusy = false,
                             pairedDevices = devices,
                             selectedDeviceId = nextSelected,
+                            selectedDeviceIds = nextSelectedIds,
                             receiverConnected = if (it.isStreamingActive) it.receiverConnected else (selectedDev?.receiverOnline == true),
                             errorMessage = if (silent) it.errorMessage else null
                         )
@@ -368,12 +424,18 @@ object UniversalAudioCaptureManager {
                 is RelayApiResult.Success -> {
                     val remaining = _state.value.pairedDevices.filterNot { it.deviceId == targetId }
                     val nextId = remaining.firstOrNull()?.deviceId ?: ""
-                    persistPairedDevices(context, remaining, nextId)
+                    var nextSelectedIds = (_state.value.selectedDeviceIds - targetId)
+                        .intersect(remaining.map { it.deviceId }.toSet())
+                    if (nextSelectedIds.isEmpty() && nextId.isNotBlank()) {
+                        nextSelectedIds = setOf(nextId)
+                    }
+                    persistPairedDevices(context, remaining, nextId, nextSelectedIds)
                     _state.update {
                         it.copy(
                             isPairingBusy = false,
                             pairedDevices = remaining,
                             selectedDeviceId = nextId,
+                            selectedDeviceIds = nextSelectedIds,
                             receiverConnected = false,
                             statusMessage = "Unpaired LoveBot device."
                         )
@@ -449,6 +511,12 @@ object UniversalAudioCaptureManager {
             putExtra(UniversalAudioCaptureService.EXTRA_PROFILE_ID, profileId)
             putExtra(UniversalAudioCaptureService.EXTRA_DEVICE_SECRET, deviceSecret)
             putExtra(UniversalAudioCaptureService.EXTRA_DEVICE_ID, deviceId)
+            putExtra(
+                UniversalAudioCaptureService.EXTRA_DEVICE_IDS,
+                ArrayList(
+                    current.selectedDevices.map { it.deviceId }.ifEmpty { listOf(deviceId) }
+                )
+            )
             putExtra(UniversalAudioCaptureService.EXTRA_PACKET_MS, current.packetDurationMs)
             putExtra(UniversalAudioCaptureService.EXTRA_HOST, current.espHost)
             putExtra(UniversalAudioCaptureService.EXTRA_SAMPLE_RATE, current.sampleRateHz)
@@ -532,7 +600,8 @@ object UniversalAudioCaptureManager {
     private fun persistPairedDevices(
         context: Context,
         devices: List<PairedLoveBotDevice>,
-        selectedId: String
+        selectedId: String,
+        selectedIds: Set<String>
     ) {
         val arr = JSONArray()
         for (d in devices) {
@@ -548,6 +617,10 @@ object UniversalAudioCaptureManager {
             .edit()
             .putString(PREF_PAIRED_DEVICES_JSON, arr.toString())
             .putString(PREF_SELECTED_DEVICE_ID, selectedId)
+            .putStringSet(
+                PREF_SELECTED_DEVICE_IDS,
+                selectedIds.intersect(devices.map { it.deviceId }.toSet())
+            )
             .apply()
     }
 

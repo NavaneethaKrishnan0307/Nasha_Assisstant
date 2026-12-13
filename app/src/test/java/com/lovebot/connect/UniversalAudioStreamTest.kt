@@ -300,6 +300,102 @@ class UniversalAudioStreamTest {
     }
 
     @Test
+    fun wifiAudioStreamer_fansOutUdpToMultipleTargets() {
+        fun startUdpReceiver(): Triple<DatagramSocket, CountDownLatch, CopyOnWriteArrayList<Long>> {
+            val socket = DatagramSocket(0)
+            socket.soTimeout = 3000
+            val latch = CountDownLatch(2)
+            val seqs = CopyOnWriteArrayList<Long>()
+            thread(isDaemon = true) {
+                val buf = ByteArray(2048)
+                while (!socket.isClosed) {
+                    try {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        socket.receive(pkt)
+                        val parsed = AudioStreamProtocol.parseAndValidateAudioPacket(pkt.data, pkt.length)
+                        if (parsed != null) {
+                            seqs.add(parsed.sequenceNumber)
+                            latch.countDown()
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+            return Triple(socket, latch, seqs)
+        }
+
+        fun mockReceiverServer(udpPort: Int, stopLatch: CountDownLatch): MockWebServer {
+            val server = MockWebServer()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.path) {
+                        "/audio/stream/start" -> MockResponse().setResponseCode(200)
+                            .setBody("""{"ok":true,"udpPort":$udpPort,"sampleRate":24000}""")
+                        "/audio/stream/status" -> MockResponse().setResponseCode(200)
+                            .setBody("""{"connected":true,"receiving":true,"playing":true,"bufferFillPct":40,"underruns":0,"packetsRx":2,"packetsDropped":0,"sampleRate":24000}""")
+                        "/audio/stream/stop" -> {
+                            stopLatch.countDown()
+                            MockResponse().setResponseCode(200).setBody("""{"stopped":true}""")
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            server.start()
+            return server
+        }
+
+        val (udp1, latch1, seqs1) = startUdpReceiver()
+        val (udp2, latch2, seqs2) = startUdpReceiver()
+        val stopLatch1 = CountDownLatch(1)
+        val stopLatch2 = CountDownLatch(1)
+        val server1 = mockReceiverServer(udp1.localPort, stopLatch1)
+        val server2 = mockReceiverServer(udp2.localPort, stopLatch2)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val streamer = WifiAudioStreamer()
+        val queue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 12)
+
+        try {
+            streamer.start(
+                scope = scope,
+                host = "127.0.0.1:${server1.port},127.0.0.1:${server2.port}",
+                sampleRateHz = 24000,
+                channels = 1,
+                bitsPerSample = 16,
+                queue = queue,
+                onTelemetry = {}
+            )
+            val pcm = ByteArray(960) { idx -> (idx % 100).toByte() }
+            repeat(2) { idx ->
+                queue.offer(
+                    AudioStreamProtocol.PcmChunk(
+                        pcmBytes = pcm,
+                        sampleRateHz = 24000,
+                        channels = 1,
+                        timestampMs = System.currentTimeMillis() + idx * 20L,
+                        isSilent = false
+                    )
+                )
+            }
+            assertTrue("Receiver 1 must get both packets", latch1.await(4, TimeUnit.SECONDS))
+            assertTrue("Receiver 2 must get both packets", latch2.await(4, TimeUnit.SECONDS))
+            assertEquals(listOf(0L, 1L), seqs1.toList())
+            assertEquals(listOf(0L, 1L), seqs2.toList())
+
+            streamer.stop(queue)
+            assertTrue("Stop must reach receiver 1", stopLatch1.await(4, TimeUnit.SECONDS))
+            assertTrue("Stop must reach receiver 2", stopLatch2.await(4, TimeUnit.SECONDS))
+        } finally {
+            scope.cancel()
+            try { udp1.close() } catch (_: Exception) {}
+            try { udp2.close() } catch (_: Exception) {}
+            try { server1.shutdown() } catch (_: Exception) {}
+            try { server2.shutdown() } catch (_: Exception) {}
+        }
+    }
+
+    @Test
     fun wifiAudioStreamer_autoReconnectsWhenEsp32StartsOfflineAndComesOnline() {
         val server = MockWebServer()
         val statusHits = AtomicInteger(0)
@@ -452,6 +548,7 @@ class UniversalAudioStreamTest {
         val stopApiLatch = CountDownLatch(1)
         val wsAuthHeaders = CopyOnWriteArrayList<String>()
         val wsPaths = CopyOnWriteArrayList<String>()
+        val createSessionBodies = CopyOnWriteArrayList<String>()
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -471,6 +568,7 @@ class UniversalAudioStreamTest {
                         }
                     }
                     "/audio/session/create" -> {
+                        createSessionBodies.add(request.body?.readUtf8() ?: "")
                         MockResponse().setResponseCode(200).setBody(
                             """{"ok":true,"sessionId":"sess-abc","deviceId":"lovebot-s3-01","deviceName":"Living Room LoveBot","wsPath":"/audio/connect","wsTicket":"short-ticket-xyz","ticketExpiresAt":${System.currentTimeMillis() + 120000},"expiresAt":${System.currentTimeMillis() + 1800000},"maxDurationSec":1800,"dailyRemainingSec":14400,"receiverOnline":true,"audioFormat":{"sampleRate":48000,"channels":1,"bitsPerSample":16,"packetMs":100}}"""
                         )
@@ -523,6 +621,7 @@ class UniversalAudioStreamTest {
                 profileId = "prof-1",
                 deviceSecret = "secret-token-1234567890",
                 deviceId = "lovebot-s3-01",
+                deviceIds = listOf("lovebot-s3-01", "lovebot-s3-02"),
                 sampleRateHz = 48000,
                 packetMs = 100,
                 queue = queue,
@@ -546,6 +645,10 @@ class UniversalAudioStreamTest {
             }
 
             assertTrue("Relay server must receive 2 binary LBRA packets", binaryLatch.await(4, TimeUnit.SECONDS))
+            assertTrue(
+                "Session create must carry the full group deviceIds list",
+                createSessionBodies.any { it.contains("lovebot-s3-01") && it.contains("lovebot-s3-02") }
+            )
             assertTrue("Telemetry must observe LoveBot speaker playing", playingLatch.await(4, TimeUnit.SECONDS))
 
             // Verify short-lived ticket sent ONLY in Authorization header, never in URL query params

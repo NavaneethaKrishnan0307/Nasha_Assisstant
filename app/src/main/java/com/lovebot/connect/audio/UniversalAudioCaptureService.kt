@@ -128,13 +128,19 @@ class UniversalAudioCaptureService : Service() {
                     AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS
                 ).coerceIn(AudioStreamProtocol.MIN_RELAY_PACKET_MS, AudioStreamProtocol.MAX_RELAY_PACKET_MS)
 
+                val primaryDeviceId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: ""
+                val targetDeviceIds = intent.getStringArrayListExtra(EXTRA_DEVICE_IDS)
+                    ?.filter { it.isNotBlank() }
+                    ?.ifEmpty { listOf(primaryDeviceId) }
+                    ?: listOf(primaryDeviceId)
                 try {
                     startCaptureSession(
                         transportMode = transportMode,
                         relayUrl = intent.getStringExtra(EXTRA_RELAY_URL) ?: CloudflareAudioRelayClient.DEFAULT_BASE_URL,
                         profileId = intent.getStringExtra(EXTRA_PROFILE_ID) ?: "",
                         deviceSecret = intent.getStringExtra(EXTRA_DEVICE_SECRET) ?: "",
-                        deviceId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: "",
+                        deviceId = primaryDeviceId,
+                        deviceIds = targetDeviceIds,
                         localHost = intent.getStringExtra(EXTRA_HOST) ?: UniversalAudioCaptureManager.state.value.espHost,
                         targetSampleRateHz = targetSampleRate,
                         packetMs = packetMs
@@ -213,6 +219,7 @@ class UniversalAudioCaptureService : Service() {
         profileId: String,
         deviceSecret: String,
         deviceId: String,
+        deviceIds: List<String> = listOf(deviceId),
         localHost: String,
         targetSampleRateHz: Int,
         packetMs: Int
@@ -307,6 +314,7 @@ class UniversalAudioCaptureService : Service() {
                 profileId = profileId,
                 deviceSecret = deviceSecret,
                 deviceId = deviceId,
+                deviceIds = deviceIds,
                 sampleRateHz = targetSampleRateHz,
                 packetMs = packetMs,
                 queue = audioQueue,
@@ -707,6 +715,7 @@ class UniversalAudioCaptureService : Service() {
         const val EXTRA_PROFILE_ID = "extra_profile_id"
         const val EXTRA_DEVICE_SECRET = "extra_device_secret"
         const val EXTRA_DEVICE_ID = "extra_device_id"
+        const val EXTRA_DEVICE_IDS = "extra_device_ids"
         const val EXTRA_PACKET_MS = "extra_packet_ms"
         const val EXTRA_HOST = "extra_host"
         const val EXTRA_SAMPLE_RATE = "extra_sample_rate"

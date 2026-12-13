@@ -72,6 +72,16 @@ class WifiAudioStreamer(
     private var currentHttpPort: Int = AudioStreamProtocol.DEFAULT_HTTP_PORT
     private var currentUdpPort: Int = AudioStreamProtocol.DEFAULT_UDP_PORT
 
+    /** Per-receiver session state for multi-target (comma-separated) streaming. */
+    private class TargetSession(val host: String, val httpPort: Int) {
+        var address: InetAddress? = null
+        var udpPort: Int = AudioStreamProtocol.DEFAULT_UDP_PORT
+        var connected: Boolean = false
+        var needSync: Boolean = true
+    }
+
+    private val activeTargets = mutableListOf<TargetSession>()
+
     fun parseHostAndPort(
         host: String,
         defaultHttpPort: Int = AudioStreamProtocol.DEFAULT_HTTP_PORT
@@ -93,6 +103,19 @@ class WifiAudioStreamer(
 
     fun cleanHost(host: String): String = parseHostAndPort(host).first
 
+    /**
+     * Parse a comma-separated target list ("192.168.1.50, 192.168.1.51:8889")
+     * into (host, httpPort) pairs. A single host works exactly as before.
+     */
+    fun parseTargets(
+        host: String,
+        defaultHttpPort: Int = AudioStreamProtocol.DEFAULT_HTTP_PORT
+    ): List<Pair<String, Int>> = host.split(",")
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+        .map { parseHostAndPort(it, defaultHttpPort) }
+        .filter { it.first.isNotBlank() }
+
     fun start(
         scope: CoroutineScope,
         host: String,
@@ -106,7 +129,13 @@ class WifiAudioStreamer(
     ) {
         stopInternal(sendStopHttp = false, queue = queue)
 
-        val (cleanedHost, effectiveHttpPort) = parseHostAndPort(host, httpPort)
+        val targets = parseTargets(host, httpPort)
+            .map { (h, p) -> TargetSession(h, p) }
+        activeTargets.clear()
+        activeTargets.addAll(targets)
+        val cleanedHost = targets.firstOrNull()?.host ?: ""
+        val effectiveHttpPort = targets.firstOrNull()?.httpPort ?: httpPort
+        val targetsSummary = targets.joinToString(", ") { "${it.host}:${it.httpPort}" }
         currentHost = cleanedHost
         currentHttpPort = effectiveHttpPort
         currentUdpPort = udpPort
@@ -114,7 +143,7 @@ class WifiAudioStreamer(
         packetsSent.set(0L)
         active.set(true)
 
-        if (cleanedHost.isBlank()) {
+        if (targets.isEmpty()) {
             active.set(false)
             onTelemetry(
                 StreamerTelemetry(
@@ -129,7 +158,7 @@ class WifiAudioStreamer(
         onTelemetry(
             StreamerTelemetry(
                 wifiStatus = WifiConnectionStatus.CONNECTING,
-                statusDetail = "Negotiating Wi-Fi PCM stream with $cleanedHost..."
+                statusDetail = "Negotiating Wi-Fi PCM stream with $targetsSummary..."
             )
         )
 
@@ -149,45 +178,55 @@ class WifiAudioStreamer(
         }
 
         sendJob = scope.launch(Dispatchers.IO) {
-            var targetAddress: InetAddress? = null
             var socket: DatagramSocket? = null
             var connected = false
             var consecutiveSendErrors = 0
             var streamStartTimeMs = System.currentTimeMillis()
-            var needSyncMarker = true
 
             suspend fun connectSession(): Boolean {
-                val ok = sendStartControl(
-                    host = cleanedHost,
-                    httpPort = effectiveHttpPort,
-                    udpPort = udpPort,
-                    sampleRateHz = sampleRateHz,
-                    channels = channels,
-                    bitsPerSample = bitsPerSample
-                )
-                return if (ok.first) {
-                    try {
-                        targetAddress = InetAddress.getByName(cleanedHost)
-                        if (socket == null || socket?.isClosed == true) {
-                            socket = DatagramSocket().also { udpSocket = it }
+                var anyConnected = false
+                for (target in targets) {
+                    if (target.connected) {
+                        anyConnected = true
+                        continue
+                    }
+                    val ok = sendStartControl(
+                        host = target.host,
+                        httpPort = target.httpPort,
+                        udpPort = udpPort,
+                        sampleRateHz = sampleRateHz,
+                        channels = channels,
+                        bitsPerSample = bitsPerSample
+                    )
+                    if (ok.first) {
+                        try {
+                            target.address = InetAddress.getByName(target.host)
+                            if (socket == null || socket?.isClosed == true) {
+                                socket = DatagramSocket().also { udpSocket = it }
+                            }
+                            target.udpPort = ok.second
+                            target.needSync = true
+                            target.connected = true
+                            anyConnected = true
+                            if (target === targets.firstOrNull()) {
+                                currentUdpPort = ok.second
+                            }
+                        } catch (e: Exception) {
+                            target.connected = false
+                            latestOutput = latestOutput.copy(
+                                connected = false,
+                                errorMessage = e.message ?: "Host lookup failed"
+                            )
                         }
-                        currentUdpPort = ok.second
-                        needSyncMarker = true
-                        true
-                    } catch (e: Exception) {
+                    } else {
+                        target.connected = false
                         latestOutput = latestOutput.copy(
                             connected = false,
-                            errorMessage = e.message ?: "Host lookup failed"
+                            errorMessage = "Receiver unreachable on ${target.host}:${target.httpPort}"
                         )
-                        false
                     }
-                } else {
-                    latestOutput = latestOutput.copy(
-                        connected = false,
-                        errorMessage = "ESP32-S3 unreachable on $cleanedHost:$effectiveHttpPort"
-                    )
-                    false
                 }
+                return anyConnected
             }
 
             try {
@@ -199,11 +238,11 @@ class WifiAudioStreamer(
                         latestWifiStatus = WifiConnectionStatus.CONNECTED
                         latestOutput = latestOutput.copy(connected = true, errorMessage = null)
                         streamStartTimeMs = System.currentTimeMillis()
-                        emit("Streaming PCM (${sampleRateHz}Hz) to $cleanedHost:$currentUdpPort")
+                        emit("Streaming PCM (${sampleRateHz}Hz) to $targetsSummary")
                     } else {
                         latestWifiStatus = WifiConnectionStatus.RECONNECTING
                         queue.clear()
-                        emit("LoveBot Wi-Fi unreachable ($cleanedHost). Reconnecting...")
+                        emit("LoveBot Wi-Fi unreachable ($targetsSummary). Reconnecting...")
                         delay(backoffMs)
                         backoffMs = (backoffMs + 600L).coerceAtMost(3000L)
                     }
@@ -213,7 +252,7 @@ class WifiAudioStreamer(
                 while (isActive && active.get()) {
                     if (!connected) {
                         latestWifiStatus = WifiConnectionStatus.RECONNECTING
-                        emit("Reconnecting Wi-Fi stream to $cleanedHost...")
+                        emit("Reconnecting Wi-Fi stream to $targetsSummary...")
                         if (connectSession()) {
                             connected = true
                             consecutiveSendErrors = 0
@@ -228,41 +267,56 @@ class WifiAudioStreamer(
                     }
 
                     val chunk = queue.poll(timeoutMs = 30L) ?: continue
-                    val addr = targetAddress ?: continue
                     val sock = socket ?: continue
+                    val connectedTargets = targets.filter { it.connected && it.address != null }
+                    if (connectedTargets.isEmpty()) continue
 
                     val seq = sequence.getAndIncrement()
                     val relTs = (chunk.timestampMs - streamStartTimeMs).coerceAtLeast(0L)
-                    val packetBytes = AudioStreamProtocol.buildAudioPacket(
-                        sequenceNumber = seq,
-                        timestampMs = relTs,
-                        sampleRateHz = chunk.sampleRateHz,
-                        channels = chunk.channels,
-                        pcmPayload = chunk.pcmBytes,
-                        isSilent = chunk.isSilent,
-                        isSyncMarker = needSyncMarker || chunk.isSyncMarker
-                    )
-                    needSyncMarker = false
-
-                    try {
-                        val dgram = DatagramPacket(packetBytes, packetBytes.size, addr, currentUdpPort)
-                        sock.send(dgram)
-                        packetsSent.incrementAndGet()
+                    var delivered = false
+                    var lastError: Exception? = null
+                    for (target in connectedTargets) {
+                        val packetBytes = AudioStreamProtocol.buildAudioPacket(
+                            sequenceNumber = seq,
+                            timestampMs = relTs,
+                            sampleRateHz = chunk.sampleRateHz,
+                            channels = chunk.channels,
+                            pcmPayload = chunk.pcmBytes,
+                            isSilent = chunk.isSilent,
+                            isSyncMarker = target.needSync || chunk.isSyncMarker
+                        )
+                        target.needSync = false
+                        try {
+                            val dgram = DatagramPacket(
+                                packetBytes, packetBytes.size,
+                                target.address, target.udpPort
+                            )
+                            sock.send(dgram)
+                            packetsSent.incrementAndGet()
+                            delivered = true
+                        } catch (e: Exception) {
+                            lastError = e
+                            target.connected = false
+                            target.needSync = true
+                        }
+                    }
+                    if (delivered) {
                         consecutiveSendErrors = 0
                         if (latestWifiStatus != WifiConnectionStatus.CONNECTED) {
                             latestWifiStatus = WifiConnectionStatus.CONNECTED
                             emit("Streaming audio over Wi-Fi")
                         }
-                    } catch (e: Exception) {
+                    } else {
                         consecutiveSendErrors++
                         if (consecutiveSendErrors >= 10) {
                             connected = false
+                            targets.forEach { it.connected = false; it.needSync = true }
                             latestWifiStatus = WifiConnectionStatus.RECONNECTING
                             latestOutput = latestOutput.copy(
                                 connected = false,
                                 receiving = false,
                                 playing = false,
-                                errorMessage = "Wi-Fi interrupted: ${e.message ?: "Network error"}"
+                                errorMessage = "Wi-Fi interrupted: ${lastError?.message ?: "Network error"}"
                             )
                             queue.clear()
                             emit("Wi-Fi interrupted. Attempting automatic reconnection...")
@@ -298,7 +352,11 @@ class WifiAudioStreamer(
                 while (isActive && active.get()) {
                     delay(1200L)
                     if (!active.get()) break
-                    val status = fetchOutputStatus(cleanedHost, effectiveHttpPort)
+                    var status: LoveBotAudioOutputStatus? = null
+                    for (target in targets) {
+                        status = fetchOutputStatus(target.host, target.httpPort)
+                        if (status != null) break
+                    }
                     if (status != null) {
                         latestOutput = status
                         if (latestWifiStatus == WifiConnectionStatus.RECONNECTING && status.connected) {
@@ -314,12 +372,12 @@ class WifiAudioStreamer(
                             connected = false,
                             receiving = false,
                             playing = false,
-                            errorMessage = "No status response from $cleanedHost:$effectiveHttpPort"
+                            errorMessage = "No status response from $targetsSummary"
                         )
                         if (latestWifiStatus == WifiConnectionStatus.CONNECTED) {
                             latestWifiStatus = WifiConnectionStatus.RECONNECTING
                         }
-                        emit("Waiting for LoveBot heartbeat ($cleanedHost)...")
+                        emit("Waiting for LoveBot heartbeat ($targetsSummary)...")
                     }
                 }
             } catch (_: CancellationException) {
@@ -405,16 +463,18 @@ class WifiAudioStreamer(
         host: String = currentHost,
         httpPort: Int = currentHttpPort
     ): Boolean {
-        val (cleaned, effectivePort) = parseHostAndPort(host, httpPort)
-        if (cleaned.isBlank()) return false
-        return try {
-            val req = Request.Builder()
-                .url("http://$cleaned:$effectivePort/audio/stream/stop")
-                .post(ByteArray(0).toRequestBody(null))
-                .build()
-            httpClient.newCall(req).execute().use { it.isSuccessful }
-        } catch (_: Exception) {
-            false
+        val targets = parseTargets(host, httpPort)
+        if (targets.isEmpty()) return false
+        return targets.any { (cleaned, effectivePort) ->
+            try {
+                val req = Request.Builder()
+                    .url("http://$cleaned:$effectivePort/audio/stream/stop")
+                    .post(ByteArray(0).toRequestBody(null))
+                    .build()
+                httpClient.newCall(req).execute().use { it.isSuccessful }
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 
@@ -437,7 +497,14 @@ class WifiAudioStreamer(
         } catch (_: Exception) {}
         udpSocket = null
 
-        if (sendStopHttp && currentHost.isNotBlank()) {
+        if (sendStopHttp && activeTargets.isNotEmpty()) {
+            val targetsCopy = activeTargets.toList()
+            CoroutineScope(Dispatchers.IO).launch {
+                for (target in targetsCopy) {
+                    sendStopControlSync(target.host, target.httpPort)
+                }
+            }
+        } else if (sendStopHttp && currentHost.isNotBlank()) {
             val hostCopy = currentHost
             val portCopy = currentHttpPort
             CoroutineScope(Dispatchers.IO).launch {

@@ -228,7 +228,7 @@ fun SpotifyScreen(
     val isRelayMode = state.transportMode == AudioTransportMode.CLOUDFLARE_RELAY
     val canStartStream = !state.isStreamingActive &&
         state.isPlaybackCaptureSupportedOs &&
-        (!isRelayMode || state.selectedDevice != null || state.selectedDeviceId.isNotBlank())
+        (!isRelayMode || state.selectedDevices.isNotEmpty() || state.selectedDeviceId.isNotBlank())
 
     Column(
         modifier = Modifier
@@ -649,11 +649,15 @@ fun SpotifyScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     state.pairedDevices.forEach { dev ->
-                                        val selected = (state.selectedDevice?.deviceId == dev.deviceId)
+                                        val selected = if (state.selectedDeviceIds.isEmpty()) {
+                                            state.selectedDeviceId == dev.deviceId
+                                        } else {
+                                            dev.deviceId in state.selectedDeviceIds
+                                        }
                                         FilterChip(
                                             selected = selected,
                                             enabled = !state.isStreamingActive,
-                                            onClick = { UniversalAudioCaptureManager.selectDevice(context, dev.deviceId) },
+                                            onClick = { UniversalAudioCaptureManager.toggleDeviceSelection(context, dev.deviceId) },
                                             label = {
                                                 Text(
                                                     text = "${dev.deviceName} (${if (dev.receiverOnline) "Online" else "Idle"})",
@@ -678,6 +682,15 @@ fun SpotifyScreen(
                                         }
                                     }
                                 }
+                                Text(
+                                    text = if (state.selectedDevices.size > 1) {
+                                        "Streaming to ${state.selectedDevices.size} devices (group session)"
+                                    } else {
+                                        "Tap devices to stream to multiple receivers at once"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = subtitleColor
+                                )
                             } else {
                                 Text(
                                     text = "No paired LoveBot yet. Power on ESP32-S3 to read the 6-character pairing code from its ST7789 screen or Serial Monitor.",
@@ -723,8 +736,8 @@ fun SpotifyScreen(
                         value = state.espHost,
                         onValueChange = { UniversalAudioCaptureManager.updateEspHost(context, it) },
                         enabled = !state.isStreamingActive,
-                        label = { Text("Receiver IP (ESP32 or Mobile 2 IP:8889)") },
-                        placeholder = { Text("192.168.4.1 or 192.168.1.42:8889") },
+                        label = { Text("Receiver IP(s) — ESP32 / Mobile 2, comma-separate for multiple") },
+                        placeholder = { Text("192.168.4.1, 192.168.1.42:8889") },
                         leadingIcon = { Icon(Icons.Filled.Router, contentDescription = null, tint = primaryPurple) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
