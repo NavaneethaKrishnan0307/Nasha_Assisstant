@@ -88,12 +88,13 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
         release()
         val channelMask = if (safeCh == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        // ~120 ms of AudioTrack buffering (was ~400 ms): WRITE_BLOCKING keeps
-        // this buffer near-full in steady state, so its size is pure playout
-        // delay. The jitter queue + poll timeout handle network smoothing.
-        // Use the device minimum (not 2x) to minimise output latency.
-        val targetBuf = (safeRate * safeCh * 2 * 12) / 100
-        val bufBytes = maxOf(minBuf, targetBuf)
+        // ~240 ms of AudioTrack buffering: WRITE_BLOCKING keeps this buffer
+        // near-full in steady state, so its size is pure playout delay — but
+        // on slower devices (e.g. vivo Android 8.1) 120 ms was too thin and
+        // contributed to audible crackle. 240 ms is the smoothness/latency
+        // compromise; the jitter queue handles network smoothing.
+        val targetBuf = (safeRate * safeCh * 2 * 24) / 100
+        val bufBytes = maxOf(minBuf * 2, targetBuf)
 
         val audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
@@ -303,12 +304,12 @@ class CloudflareAudioReceiverClient(
         deviceId: String,
         deviceToken: String,
         deviceName: String = "LoveBot Phone Receiver",
-        // Internet relay jitter needs a deeper buffer than LAN: 6 packets at
-        // 100 ms = ~600 ms prebuffer (1.2 s at 200 ms) absorbs Cloudflare/
-        // mobile-network arrival jitter. This is the configuration verified
-        // crack-free on real phones; prompt stop is handled by the
-        // source_silence flush, not by shrinking this buffer.
-        prebufferChunks: Int = 6,
+        // Internet relay jitter needs a deeper buffer than LAN: 10 packets at
+        // 100 ms = ~1 s prebuffer absorbs Cloudflare/mobile-network arrival
+        // spikes (>600 ms) that still caused occasional underrun gaps at 6.
+        // Prompt stop is handled by the source_silence flush, and warm resume
+        // uses only 2 packets, so this depth costs startup/steady delay only.
+        prebufferChunks: Int = 10,
         onStateUpdate: (PhoneReceiverState) -> Unit
     ) {
         stopListening()
