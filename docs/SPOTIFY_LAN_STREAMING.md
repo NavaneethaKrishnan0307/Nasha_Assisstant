@@ -144,6 +144,13 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
    try **24 kHz** PCM rate, reduce other Wi-Fi traffic.
 4. **Dies after a few minutes** — Mobile 2 background/battery kill (2A), Wi-Fi
    sleep, or ESP32 got a new DHCP IP (set a router static lease for the ESP32).
+   **Receiver stops when you press Home:** the phone receiver used to run
+   in-process only, so Android/OEM battery management froze or killed it in
+   the background (notably vivo/FuntouchOS). It now runs inside
+   `PhoneReceiverService` (media-playback foreground service + partial
+   WakeLock, notification with Stop action). On aggressive OEMs also set the
+   app to **Unrestricted battery** + **Autostart allowed** as a belt-and-braces
+   measure.
 
 ## Phase 4 — Remove the Mobile 2 test-receiver feature *(later, gated)*
 
