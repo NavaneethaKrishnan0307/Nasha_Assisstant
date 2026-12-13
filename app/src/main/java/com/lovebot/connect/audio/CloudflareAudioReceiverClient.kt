@@ -756,8 +756,10 @@ object CloudflarePhoneReceiverManager {
         val configured = voicePrefs.getString(
             SharedPrefsVoiceSettingsProvider.KEY_TTS_SERVER_URL,
             CloudflareAudioRelayClient.DEFAULT_BASE_URL
-        )?.trim()?.trimEnd('/')
-        return if (configured.isNullOrBlank()) CloudflareAudioRelayClient.DEFAULT_BASE_URL else configured
+        )
+        // Never send relay calls to a local/LAN TTS gateway (e.g. emulator
+        // 10.0.2.2:17860) — see CloudflareAudioRelayClient.resolveRelayEndpoint.
+        return CloudflareAudioRelayClient.resolveRelayEndpoint(configured)
     }
 
     fun syncIdentity(context: Context) {
