@@ -72,7 +72,10 @@ class NashaAiApiService(
         profileId: String = "",
         deviceSecret: String = "",
         language: String = "",
-        languageTag: String = ""
+        languageTag: String = "",
+        personality: String = "",
+        botName: String = "",
+        userNickname: String = ""
     ): ApiOutcome {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) {
@@ -87,6 +90,9 @@ class NashaAiApiService(
             deviceSecret = deviceSecret,
             language = language,
             languageTag = languageTag,
+            personality = personality,
+            botName = botName,
+            userNickname = userNickname,
             stream = false
         )
 
@@ -137,7 +143,10 @@ class NashaAiApiService(
         profileId: String = "",
         deviceSecret: String = "",
         language: String = "",
-        languageTag: String = ""
+        languageTag: String = "",
+        personality: String = "",
+        botName: String = "",
+        userNickname: String = ""
     ): Flow<StreamEvent> = callbackFlow {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) {
@@ -154,6 +163,9 @@ class NashaAiApiService(
             deviceSecret = deviceSecret,
             language = language,
             languageTag = languageTag,
+            personality = personality,
+            botName = botName,
+            userNickname = userNickname,
             stream = true
         )
 
@@ -359,6 +371,9 @@ class NashaAiApiService(
         deviceSecret: String,
         language: String,
         languageTag: String,
+        personality: String = "",
+        botName: String = "",
+        userNickname: String = "",
         stream: Boolean
     ): Request {
         val jsonPayload = JSONObject().put("message", message)
@@ -393,6 +408,20 @@ class NashaAiApiService(
         val trimmedLangTag = languageTag.trim()
         if (trimmedLangTag.isNotEmpty()) {
             jsonPayload.put("languageTag", trimmedLangTag)
+        }
+        // Persona fields let the Worker style the reply (tone, bot name,
+        // sparing use of the user's nickname) instead of answering generically.
+        val trimmedPersonality = personality.trim()
+        if (trimmedPersonality.isNotEmpty()) {
+            jsonPayload.put("personality", trimmedPersonality)
+        }
+        val trimmedBotName = botName.trim()
+        if (trimmedBotName.isNotEmpty()) {
+            jsonPayload.put("botName", trimmedBotName)
+        }
+        val trimmedUserNickname = userNickname.trim()
+        if (trimmedUserNickname.isNotEmpty()) {
+            jsonPayload.put("userNickname", trimmedUserNickname)
         }
         if (stream) {
             jsonPayload.put("stream", true)

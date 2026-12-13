@@ -68,7 +68,10 @@ data class VoiceSettings(
     val voiceEffect: String = "natural",
     val ttsServerUrl: String = "https://nasha-ai.navaneethakrishnan0307.workers.dev",
     val esp32AudioSyncEnabled: Boolean = false,
-    val esp32Host: String = "192.168.4.1"
+    val esp32Host: String = "192.168.4.1",
+    // Selected character (Mother, Girlfriend, Funny, ...). Sent to the Worker
+    // so the reply tone matches the chosen personality, not just the voice.
+    val personality: String = "Mother"
 ) {
     val isMalePersona: Boolean
         get() = persona in listOf("Male", "Boy")

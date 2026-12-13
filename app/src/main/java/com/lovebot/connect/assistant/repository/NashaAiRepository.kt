@@ -81,9 +81,44 @@ interface AssistantRepository {
     ): NashaAiResult = sendMessage(message, sessionHistory, memoryContext, profileId)
 
     /**
+     * Sends the message with the selected [personality], [botName], and [userNickname]
+     * so the backend can style the reply tone. Defaults keep older callers/fakes intact.
+     */
+    suspend fun sendMessage(
+        message: String,
+        sessionHistory: List<AssistantMessage>,
+        memoryContext: String,
+        profileId: String,
+        languageName: String,
+        languageTag: String,
+        personality: String = "",
+        botName: String = "",
+        userNickname: String = ""
+    ): NashaAiResult = sendMessage(message, sessionHistory, memoryContext, profileId, languageName, languageTag)
+
+    /**
      * Streams AI response deltas incrementally so TTS synthesis can start on the very first
      * sentence without waiting for the entire response.
      */
+    fun sendMessageStreaming(
+        message: String,
+        sessionHistory: List<AssistantMessage> = emptyList(),
+        memoryContext: String = "",
+        profileId: String = "",
+        languageName: String = "",
+        languageTag: String = "",
+        personality: String = "",
+        botName: String = "",
+        userNickname: String = ""
+    ): Flow<NashaAiStreamResult> = sendMessageStreaming(
+        message = message,
+        sessionHistory = sessionHistory,
+        memoryContext = memoryContext,
+        profileId = profileId,
+        languageName = languageName,
+        languageTag = languageTag
+    )
+
     fun sendMessageStreaming(
         message: String,
         sessionHistory: List<AssistantMessage> = emptyList(),
@@ -140,6 +175,28 @@ class NashaAiRepository(
         profileId: String,
         languageName: String,
         languageTag: String
+    ): NashaAiResult = sendMessage(
+        message = message,
+        sessionHistory = sessionHistory,
+        memoryContext = memoryContext,
+        profileId = profileId,
+        languageName = languageName,
+        languageTag = languageTag,
+        personality = "",
+        botName = "",
+        userNickname = ""
+    )
+
+    override suspend fun sendMessage(
+        message: String,
+        sessionHistory: List<AssistantMessage>,
+        memoryContext: String,
+        profileId: String,
+        languageName: String,
+        languageTag: String,
+        personality: String,
+        botName: String,
+        userNickname: String
     ): NashaAiResult {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) {
@@ -164,7 +221,10 @@ class NashaAiRepository(
                 memory = memoryContext,
                 profileId = profileId,
                 language = languageName,
-                languageTag = languageTag
+                languageTag = languageTag,
+                personality = personality,
+                botName = botName,
+                userNickname = userNickname
             )
         ) {
             is NashaAiApiService.ApiOutcome.Success -> NashaAiResult.Success(
@@ -186,6 +246,28 @@ class NashaAiRepository(
         profileId: String,
         languageName: String,
         languageTag: String
+    ): Flow<NashaAiStreamResult> = sendMessageStreaming(
+        message = message,
+        sessionHistory = sessionHistory,
+        memoryContext = memoryContext,
+        profileId = profileId,
+        languageName = languageName,
+        languageTag = languageTag,
+        personality = "",
+        botName = "",
+        userNickname = ""
+    )
+
+    override fun sendMessageStreaming(
+        message: String,
+        sessionHistory: List<AssistantMessage>,
+        memoryContext: String,
+        profileId: String,
+        languageName: String,
+        languageTag: String,
+        personality: String,
+        botName: String,
+        userNickname: String
     ): Flow<NashaAiStreamResult> {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) {
@@ -216,7 +298,10 @@ class NashaAiRepository(
             memory = memoryContext,
             profileId = profileId,
             language = languageName,
-            languageTag = languageTag
+            languageTag = languageTag,
+            personality = personality,
+            botName = botName,
+            userNickname = userNickname
         ).map { event ->
             when (event) {
                 is NashaAiApiService.StreamEvent.Delta -> NashaAiStreamResult.Delta(event.text)

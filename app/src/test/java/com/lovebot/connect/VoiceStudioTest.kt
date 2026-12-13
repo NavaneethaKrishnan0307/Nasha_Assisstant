@@ -280,6 +280,9 @@ class VoiceStudioTest {
         val afterPersonality = provider.getVoiceSettings()
         assertEquals("kokoro_am_michael", afterPersonality.selectedVoiceId)
         assertEquals("Male", afterPersonality.persona)
+        // Personality must be exposed so chat requests can send it to the Worker
+        // and get a reply tone matching the selected character.
+        assertEquals("Father", afterPersonality.personality)
         assertEquals("Japanese", afterPersonality.languageName)
         assertEquals(1.2f, afterPersonality.speed, 0.001f)
         assertEquals(1.0f, afterPersonality.pitch, 0.001f)
@@ -291,6 +294,7 @@ class VoiceStudioTest {
         )
 
         val afterIdentity = provider.getVoiceSettings()
+        assertEquals("Father", afterIdentity.personality)
         assertEquals("Atlas", afterIdentity.botName)
         assertEquals("Captain", afterIdentity.userNickname)
         assertEquals("kokoro_am_michael", afterIdentity.selectedVoiceId)
