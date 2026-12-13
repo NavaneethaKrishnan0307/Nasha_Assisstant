@@ -13,8 +13,14 @@ package com.lovebot.connect.assistant.voice
  * Arabic, Korean, Polish, Italian, Portuguese) as well as unspaced CJK scripts (Japanese, Chinese).
  */
 class SpeechChunker(
-    private val firstClauseSplitChars: Int = 26,
-    private val firstPhraseWordSplitChars: Int = 36,
+    // First chunk is deliberately NOT emitted at the first comma when deltas
+    // stream in word-by-word: a ~4-word opening plays for ~1.5s and then
+    // stalls waiting for chunk 2's synthesis (the perceived first gap).
+    // Synthesis cost is mostly fixed per-call overhead, so waiting for a
+    // ~36-48 char opening costs little extra start latency but gives ~3.5s
+    // of playback runway to cover chunk 1's synthesis.
+    private val firstClauseSplitChars: Int = 44,
+    private val firstPhraseWordSplitChars: Int = 48,
     private val maxChunkChars: Int = 160,
     // After the first (fast-start) chunk, buffer sentences until this many
     // chars are queued. Tiny remainder sentences (e.g. "Yes!" ~0.4s of audio)
@@ -151,7 +157,8 @@ class SpeechChunker(
         }
 
         // 2. For the very first chunk, split on clause punctuation (, ; : — – 、 ， ؛ ،)
-        // as soon as >= firstClauseSplitChars so audio starts almost immediately.
+        // once >= firstClauseSplitChars (~44 chars / ~7 words): long enough that
+        // its playback covers chunk 1 synthesis, short enough to start fast.
         val softLimit = if (!hasEmittedFirstChunk) firstClauseSplitChars else maxChunkChars
         if (len >= softLimit) {
             for (j in 0 until minOf(len, maxChunkChars)) {
@@ -159,7 +166,7 @@ class SpeechChunker(
                 if (isClauseBoundary(ch)) {
                     val minClause = when {
                         hasCjkChar(text, j + 1) -> 6
-                        !hasEmittedFirstChunk -> 14
+                        !hasEmittedFirstChunk -> 36
                         else -> 24
                     }
                     val nextChar = if (j + 1 < len) text[j + 1] else null

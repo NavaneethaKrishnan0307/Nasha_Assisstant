@@ -836,6 +836,24 @@ class VoiceAssistantTest {
     }
 
     @Test
+    fun speechChunker_streamingFirstChunkIsNotATinyFragment() {
+        // Deltas arriving word-by-word must not emit a ~4-word first chunk at
+        // the first comma: it plays out in ~1.5s while chunk 1 is still
+        // synthesizing, which the user hears as a gap right after the opening.
+        val chunker = SpeechChunker()
+        assertTrue(chunker.append("Hello there friend, ").isEmpty())
+        assertTrue(chunker.append("welcome back ").isEmpty())
+
+        val first = chunker.append("to the show today!")
+        assertTrue("first chunk must emit once enough text arrived, got $first", first.isNotEmpty())
+        assertTrue(
+            "first chunk must be a full opening phrase, got ${first[0].length} chars: ${first[0]}",
+            first[0].length >= 36
+        )
+        assertTrue(first[0].startsWith("Hello there friend"))
+    }
+
+    @Test
     fun speechChunker_capsAllChunksForParallelSynthesis() {
         val paragraph = "The weather in Chennai today will be warm and humid with a chance of rain in the evening hours. " +
             "People should carry an umbrella and drink plenty of water throughout the day. " +
