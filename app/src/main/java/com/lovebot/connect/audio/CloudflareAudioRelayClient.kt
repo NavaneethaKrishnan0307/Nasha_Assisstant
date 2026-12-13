@@ -621,6 +621,21 @@ class CloudflareAudioRelayClient(
         stopStreamingInternal(sendRemoteStop = true, queue = queue)
     }
 
+    /**
+     * Out-of-band prompt-stop signal, callable from the capture thread the
+     * moment silence is detected (20-40 ms slices) instead of waiting for
+     * the send loop to reach the silent packet in the queue.
+     */
+    fun sendSourceSilenceControl() {
+        val socket = activeSocketRef.get() ?: return
+        try {
+            socket.send(JSONObject().apply {
+                put("type", "source_silence")
+            }.toString())
+        } catch (_: Exception) {
+        }
+    }
+
     private fun stopStreamingInternal(
         sendRemoteStop: Boolean,
         queue: AudioStreamProtocol.BufferedAudioQueue

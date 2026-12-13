@@ -30,6 +30,7 @@ import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -90,8 +91,9 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
         // ~120 ms of AudioTrack buffering (was ~400 ms): WRITE_BLOCKING keeps
         // this buffer near-full in steady state, so its size is pure playout
         // delay. The jitter queue + poll timeout handle network smoothing.
+        // Use the device minimum (not 2x) to minimise output latency.
         val targetBuf = (safeRate * safeCh * 2 * 12) / 100
-        val bufBytes = maxOf(minBuf * 2, targetBuf)
+        val bufBytes = maxOf(minBuf, targetBuf)
 
         val audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
@@ -335,6 +337,10 @@ class CloudflareAudioReceiverClient(
         var latestMessage = "Registering test phone receiver with Cloudflare..."
         var latestError: String? = null
         val prebuffering = AtomicBoolean(true)
+        // Shared with the network listener: a source_silence control frame can
+        // lower the resume target immediately (warm path), while a network
+        // stall (playback underrun) restores the full safety prebuffer.
+        val resumePrebufferTarget = AtomicInteger(prebufferChunks.coerceAtLeast(1))
 
         fun emitState() {
             onStateUpdate(
@@ -371,7 +377,6 @@ class CloudflareAudioReceiverClient(
 
             var consecutiveSilentChunks = 0
             var flushedForSilence = false
-            var resumePrebufferChunks = prebufferChunks.coerceAtLeast(1)
             try {
                 while (isActive && active.get()) {
                     if (!wsOpen.get()) {
@@ -394,7 +399,7 @@ class CloudflareAudioReceiverClient(
                     }
 
                     if (prebuffering.get()) {
-                        if (jitterQueue.size() >= resumePrebufferChunks.coerceAtLeast(1)) {
+                        if (jitterQueue.size() >= resumePrebufferTarget.get().coerceAtLeast(1)) {
                             prebuffering.set(false)
                         } else {
                             playing.set(false)
@@ -423,7 +428,7 @@ class CloudflareAudioReceiverClient(
                                     prebuffering.set(true)
                                     // Warm path: resume quickly on next start;
                                     // a network stall (below) restores full safety.
-                                    resumePrebufferChunks = 2
+                                    resumePrebufferTarget.set(2)
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                                     latestMessage = "Source silent — waiting for playback to resume..."
                                     emitState()
@@ -448,7 +453,7 @@ class CloudflareAudioReceiverClient(
                         playing.set(false)
                         prebuffering.set(true)
                         // Network stall (not a source stop): restore full buffer.
-                        resumePrebufferChunks = prebufferChunks.coerceAtLeast(1)
+                        resumePrebufferTarget.set(prebufferChunks.coerceAtLeast(1))
                         latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                         emitState()
                     }
@@ -622,6 +627,7 @@ class CloudflareAudioReceiverClient(
                                     // instead of playing through the jitter queue.
                                     playing.set(false)
                                     prebuffering.set(true)
+                                    resumePrebufferTarget.set(2)
                                     jitterQueue.clear()
                                     sink.flushSilence()
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
