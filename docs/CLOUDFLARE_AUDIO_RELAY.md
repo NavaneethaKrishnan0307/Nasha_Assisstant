@@ -44,6 +44,7 @@ Audio bytes are **never stored** in Durable Object SQLite or Workers KV.
   - ESP32-S3 generates `deviceId` from its hardware eFuse MAC + a random 48-char hex `deviceToken` stored in NVS `Preferences`, sent in `Authorization: Bearer <deviceToken>`.
 - **Zero credentials in URLs**: Query parameters carrying tokens/tickets/secrets (`?token=`, `?ticket=`, `?secret=`) are rejected with `400 CREDENTIALS_IN_URL_FORBIDDEN`.
 - **Short-lived WebSocket Tickets**: `POST /audio/session/create` and `POST /audio/session/join` issue 120-second HMAC-SHA256 signed tickets (`AUDIO_RELAY_TOKEN_SECRET`) passed in `Authorization: Bearer <wsTicket>` during the WSS upgrade.
+- **Prompt-stop control frame**: on the audio→silence transition the transmitter sends `{"type":"source_silence"}`, which the Durable Object forwards to receivers so they flush buffered audio immediately instead of playing out the jitter queue. Unknown control types are otherwise dropped by the DO — new types must be added to its forwarding branches.
 - **Verified TLS**: ESP32-S3 uses `WiFiClientSecure.setCACert(CLOUDFLARE_ROOT_CA)` and `WebSocketsClient.beginSslWithCA(...)` (ISRG Root X1) — never `setInsecure()`.
 
 ## 2b. Session & Daily Limits (Free-plan guard)
