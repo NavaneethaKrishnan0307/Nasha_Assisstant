@@ -15,9 +15,6 @@ Cloudflare Worker (`cloudflare-worker/src`). Golden tests in
 | `memory` | string | no | Android `UserMemoryStore` summary; trimmed |
 | `profileId` | string | no | Default `"default"`; also accepted via `X-LoveBot-Profile-Id` header |
 | `language` / `languageTag` / `languageName` | string | no | Resolved via `languageSupport.js` (16 languages); falls back to synced voice prefs, else `en-US` |
-| `personality` | string | no | One of the 16 app personalities; unknown → Friendly style. Max 32 chars |
-| `botName` | string | no | Display name used in persona instruction; sanitized, default `LoveBot` |
-| `userNickname` | string | no | Addressed sparingly (≤1 in 4 replies); sanitized |
 | `stream` | boolean | no | Also enabled by `Accept: text/event-stream` |
 
 Invalid JSON body → `400`. Neither Workers AI binding nor `Nasha_Assistant`
@@ -96,7 +93,7 @@ the system prompt forbids guessing and booking requires `confirmed=true`.
 
 | Route | Purpose |
 |---|---|
-| `POST /esp32/talk` | ESP32: persona-aware chat reply, optional `format:"json"` display payload (see `ESP32_DISPLAY_PROTOCOL.md`) |
+| `POST /esp32/talk` | ESP32: chat reply, optional `format:"json"` display payload (see `ESP32_DISPLAY_PROTOCOL.md`) |
 | `POST /tts`, `GET /voices`, `GET /tts/health` | Speech synthesis gateway (profile-authenticated) |
 | `GET/POST /voice/preferences` | Per-profile voice/language prefs |
 | `/purchase/search|prepare|confirm` | Quick-commerce purchase flow |
@@ -108,11 +105,10 @@ the system prompt forbids guessing and booking requires `confirmed=true`.
 
 ## Caching
 
-Responses are cached by (language × personality × scope): shared, session
+Responses are cached by (language × scope): shared, session
 (memory+history digest), and lifestyle (prefs/food-location digest). TTLs in
 `cache.js` (`resolveResponseCacheTtlMs`); commerce/travel, preferences and
-creative-variety requests are never cached. A reply cached for one persona is
-never served to another.
+creative-variety requests are never cached.
 
 ## Sampling
 

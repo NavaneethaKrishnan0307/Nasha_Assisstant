@@ -9,21 +9,20 @@ results do not depend on network, quota, or live prices.
 
 | Suite | Result |
 |---|---|
-| Worker (`npm test` in `cloudflare-worker/`) | **293 / 293 pass** (166 pre-existing + 127 golden) |
-| Android (`:app:testDebugUnitTest`) | **151 tests, 11 suites, 0 failures** |
+| Worker (`npm test` in `cloudflare-worker/`) | **275 / 275 pass** (165 pre-existing + 110 golden) |
+| Android (`:app:testDebugUnitTest`) | **146 tests, 10 suites, 0 failures** |
 
-## Golden coverage (`test/golden-scenarios.test.mjs`, 127 tests)
+## Golden coverage (`test/golden-scenarios.test.mjs`, 110 tests)
 
 | Area | Coverage |
 |---|---|
 | Advanced tools | **70 / 70 individually** — 67 tool-execution rows + `managePreferences`, `searchChennaiSuburbanTrains`, `getChennaiTrainRoute` via deterministic direct scenarios. Each asserts HTTP 200, markdown-free reply, and that the named tool actually executed. |
 | Basic tools | 5 / 5 — date/time, weather, gold, stock via deterministic direct execution (asserts **0 AI calls** for English + `X-Nasha-Direct`); `executeDeviceAction` (alarm) asserts the returned `deviceAction` payload. |
 | Conversational | Greeting (temp 0.7), joke + story (temp 0.85), trim calls temp 0, markdown stripping, history follow-up, memory recall via system prompt. |
-| Personas | **16 / 16** — each personality's style keyword + bot name must appear in the model system prompt (Mother … Calm). |
 | Languages | **16 / 16** — language instruction (or intentional absence for en-US) + `X-Nasha-Language` header per tag. |
 | Streaming | SSE `delta`→`done` for chat and for a tool-backed reply; done payload carries the full reply. |
-| Errors/edges | Empty, overlong (>4000), invalid JSON, non-string and missing `message` → 400; missing AI config → 500; upstream 503 → 502 with no fabricated reply; quota 4006 on creative request → honest 200 fallback; 20-turn history truncated to last 12; persona cache isolation (different personas never share a cached reply). |
-| Android contract | 5 new tests (`AssistantPersonaRequestTest`): persona fields in plain + streaming payloads, blank-field omission, repository threading (+ profile header), ViewModel passing fresh settings. Plus `VoiceStudioTest` personality persistence asserts. |
+| Errors/edges | Empty, overlong (>4000), invalid JSON, non-string and missing `message` → 400; missing AI config → 500; upstream 503 → 502 with no fabricated reply; quota 4006 on creative request → honest 200 fallback; 20-turn history truncated to last 12. |
+| Android contract | Existing MockWebServer API tests (payload shape, HTTP/invalid-JSON/empty-reply/timeout errors), ViewModel turn flows, and `VoiceStudioTest` voice-personality persistence asserts. |
 
 ## Bugs found by golden testing and fixed
 
@@ -45,8 +44,11 @@ results do not depend on network, quota, or live prices.
   new SSE event type so it is not merged into the reply transcript/TTS
   queue; current streaming already starts speech on the first sentence.
 - **Deterministic direct replies stay templated (English).** Factual
-  answers (time/weather/gold/stock) intentionally put accuracy before
-  persona flavour; persona styling applies to LLM-routed replies.
+  answers (time/weather/gold/stock) intentionally put accuracy first.
+- **Personality removed from AI replies.** The app's personality *voice*
+  selection still exists, but chat requests no longer carry
+  personality/botName/nickname and the Worker no longer styles replies
+  per persona (single assistant voice for all replies).
 - **Live external APIs are mocked in the deterministic suite.**
   `test/live-apis.test.mjs` remains the manual live smoke path.
 - **Instrumented UI tests deferred.** Only a placeholder exists; compose
@@ -55,7 +57,7 @@ results do not depend on network, quota, or live prices.
 - **ESP32 hardware** is covered by protocol unit tests
   (`esp32-protocol.test.mjs`, `Esp32DisplayProtocolTest`); on-device checks
   remain manual per `docs/ESP32_DISPLAY_PROTOCOL.md`.
-- **Deployment pending:** the persona/temperature Worker changes still need
+- **Deployment pending:** the temperature/history Worker changes still need
   `npm run deploy` in `cloudflare-worker/` to go live.
 - **Duplicate project:** `LoveBotConnect/` (stale, 2026-12-10) is not kept
   in sync; `Nasha_Assisstant/` is canonical. Delete or archive the stale
