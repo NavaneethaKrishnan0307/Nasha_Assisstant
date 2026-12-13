@@ -29,8 +29,14 @@ import okio.ByteString
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import com.lovebot.connect.audio.LocalWifiAudioReceiverClient
+import com.lovebot.connect.audio.LocalWifiReceiverState
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
@@ -789,5 +795,90 @@ class UniversalAudioStreamTest {
             listOf(AudioTransportMode.LOCAL_WIFI_UDP, AudioTransportMode.CLOUDFLARE_RELAY),
             AudioTransportMode.entries.toList()
         )
+    }
+
+    @Test
+    fun localWifiReceiver_reportsSilentInputInsteadOfFalselyPlayingSilence() {
+        fun freePort(): Int = ServerSocket(0).use { it.localPort }
+        val httpPort = freePort()
+        val udpPort = freePort()
+
+        val writtenChunks = AtomicInteger(0)
+        val fakeSink = object : ReceiverPcmSink {
+            override fun configure(sampleRateHz: Int, channels: Int) {}
+            override fun writePcm(pcmBytes: ByteArray) { writtenChunks.incrementAndGet() }
+            override fun flushSilence() {}
+            override fun release() {}
+        }
+
+        val client = LocalWifiAudioReceiverClient(sinkFactory = { fakeSink })
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val states = CopyOnWriteArrayList<LocalWifiReceiverState>()
+        val sendSocket = DatagramSocket()
+
+        fun sendPacket(seq: Long, silent: Boolean, sync: Boolean = false) {
+            val payload = if (silent) ByteArray(1920) else ByteArray(1920) { idx -> (idx % 97).toByte() }
+            val bytes = AudioStreamProtocol.buildAudioPacket(
+                sequenceNumber = seq,
+                timestampMs = seq * 20L,
+                sampleRateHz = 48000,
+                channels = 1,
+                pcmPayload = payload,
+                isSilent = silent,
+                isSyncMarker = sync
+            )
+            sendSocket.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName("127.0.0.1"), udpPort))
+        }
+
+        fun awaitState(description: String, timeoutMs: Long = 8000L, condition: (LocalWifiReceiverState) -> Boolean) {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                val last = states.lastOrNull()
+                if (last != null && condition(last)) return
+                Thread.sleep(25L)
+            }
+            fail("Timed out waiting for $description; last state=${states.lastOrNull()}")
+        }
+
+        try {
+            client.startListening(
+                scope = scope,
+                httpPort = httpPort,
+                udpPort = udpPort,
+                prebufferChunks = 1
+            ) { states.add(it) }
+
+            // HTTP start handshake (same control plane WifiAudioStreamer uses)
+            val conn = (URL("http://127.0.0.1:$httpPort/audio/stream/start").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            conn.outputStream.use { it.write("""{"sampleRate":48000,"channels":1}""".toByteArray()) }
+            assertEquals(200, conn.responseCode)
+            conn.disconnect()
+
+            // Sustained silent PCM (e.g. Spotify blocking AudioPlaybackCapture):
+            // must be reported as silent input, NOT as playing audio.
+            repeat(120) { idx ->
+                sendPacket(seq = idx.toLong(), silent = true, sync = idx == 0)
+                Thread.sleep(5L)
+            }
+            awaitState("silent input detection") { it.inputSilent && it.packetsSilent >= 50L }
+            val silentState = states.last()
+            assertFalse("Silent PCM must not be reported as playing", silentState.playingAudio)
+            assertTrue("Silent PCM still fed to sink to keep timing", writtenChunks.get() > 0)
+
+            // Non-silent PCM afterwards clears the silent report and plays.
+            repeat(10) { idx ->
+                sendPacket(seq = 120L + idx, silent = false)
+                Thread.sleep(5L)
+            }
+            awaitState("non-silent playback resumes") { !it.inputSilent && it.playingAudio }
+        } finally {
+            client.stopListening()
+            scope.cancel()
+            try { sendSocket.close() } catch (_: Exception) {}
+        }
     }
 }

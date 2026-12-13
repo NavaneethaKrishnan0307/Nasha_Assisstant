@@ -1690,6 +1690,21 @@ fun SpotifyScreen(
                             textColor = textColor
                         )
                         StatusRow(
+                            title = "Input Signal",
+                            value = when {
+                                !localRxState.receivingAudio -> "—"
+                                localRxState.inputSilent -> "Silent — source blocked"
+                                localRxState.packetsRx > 0L -> "Audio detected"
+                                else -> "—"
+                            },
+                            valueColor = when {
+                                localRxState.receivingAudio && localRxState.inputSilent -> ErrorRed
+                                localRxState.packetsRx > 0L && !localRxState.inputSilent -> StreamGreen
+                                else -> subtitleColor
+                            },
+                            textColor = textColor
+                        )
+                        StatusRow(
                             title = "Audio Format",
                             value = "${localRxState.sampleRateHz / 1000} kHz · 16-bit Mono PCM",
                             valueColor = textColor,
@@ -1702,8 +1717,8 @@ fun SpotifyScreen(
                             textColor = textColor
                         )
                         StatusRow(
-                            title = "Packets (RX / Drop / Underrun)",
-                            value = "${localRxState.packetsRx} / ${localRxState.packetsDropped} / ${localRxState.underruns}",
+                            title = "Packets (RX / Silent / Drop / Underrun)",
+                            value = "${localRxState.packetsRx} / ${localRxState.packetsSilent} / ${localRxState.packetsDropped} / ${localRxState.underruns}",
                             valueColor = textColor,
                             textColor = textColor
                         )

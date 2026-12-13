@@ -38,6 +38,8 @@ data class LocalWifiReceiverState(
     val sampleRateHz: Int = AudioStreamProtocol.DEFAULT_STREAM_SAMPLE_RATE,
     val bufferFillPct: Int = 0,
     val packetsRx: Long = 0L,
+    val packetsSilent: Long = 0L,
+    val inputSilent: Boolean = false,
     val packetsDropped: Long = 0L,
     val underruns: Long = 0L,
     val status: ReceiverStatus = ReceiverStatus.IDLE,
@@ -57,6 +59,7 @@ class LocalWifiAudioReceiverClient(
     private val receiving = AtomicBoolean(false)
     private val playing = AtomicBoolean(false)
     private val packetsRx = AtomicLong(0L)
+    private val packetsSilent = AtomicLong(0L)
     private val packetsDropped = AtomicLong(0L)
     private val underruns = AtomicLong(0L)
     private val actualHttpPort = AtomicInteger(0)
@@ -92,6 +95,9 @@ class LocalWifiAudioReceiverClient(
     @Volatile
     private var currentChannels: Int = AudioStreamProtocol.DEFAULT_STREAM_CHANNELS
 
+    @Volatile
+    private var lastChunkSilent: Boolean = false
+
     fun startListening(
         scope: CoroutineScope,
         httpPort: Int = DEFAULT_HTTP_PORT,
@@ -109,10 +115,12 @@ class LocalWifiAudioReceiverClient(
         receiving.set(false)
         playing.set(false)
         packetsRx.set(0L)
+        packetsSilent.set(0L)
         packetsDropped.set(0L)
         underruns.set(0L)
         lastSeq = -1L
         lastPacketMs = 0L
+        lastChunkSilent = false
         currentSampleRateHz = AudioStreamProtocol.DEFAULT_STREAM_SAMPLE_RATE
         currentChannels = AudioStreamProtocol.DEFAULT_STREAM_CHANNELS
 
@@ -193,6 +201,8 @@ class LocalWifiAudioReceiverClient(
                     sampleRateHz = currentSampleRateHz,
                     bufferFillPct = jitterQueue.fillPercent(),
                     packetsRx = packetsRx.get(),
+                    packetsSilent = packetsSilent.get(),
+                    inputSilent = receiving.get() && lastChunkSilent,
                     packetsDropped = packetsDropped.get() + jitterQueue.droppedCount(),
                     underruns = underruns.get(),
                     status = latestStatus,
@@ -272,6 +282,7 @@ class LocalWifiAudioReceiverClient(
                     receiving.set(true)
                     lastPacketMs = System.currentTimeMillis()
                     packetsRx.incrementAndGet()
+                    if (!parsed.isNonSilent) packetsSilent.incrementAndGet()
 
                     if (parsed.payload.isNotEmpty()) {
                         jitterQueue.offer(
@@ -296,11 +307,14 @@ class LocalWifiAudioReceiverClient(
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             } catch (_: Throwable) {}
 
+            var consecutiveSilentChunks = 0
             try {
                 while (isActive && active.get()) {
                     if (receiving.get() && lastPacketMs > 0L && (System.currentTimeMillis() - lastPacketMs > 4000L)) {
                         receiving.set(false)
                         playing.set(false)
+                        lastChunkSilent = false
+                        consecutiveSilentChunks = 0
                         prebuffering.set(true)
                         jitterQueue.clear()
                         sink.flushSilence()
@@ -330,13 +344,28 @@ class LocalWifiAudioReceiverClient(
                     val chunk = jitterQueue.poll(timeoutMs = 80L)
                     if (chunk != null) {
                         if (chunk.pcmBytes.isNotEmpty()) {
+                            lastChunkSilent = chunk.isSilent
                             sink.configure(chunk.sampleRateHz, chunk.channels)
                             sink.writePcm(chunk.pcmBytes)
-                            playing.set(true)
-                            if (latestStatus != ReceiverStatus.PLAYING) {
-                                latestStatus = ReceiverStatus.PLAYING
-                                latestMessage = "Playing Local Wi-Fi audio from Mobile 1 (${chunk.sampleRateHz / 1000} kHz PCM)"
-                                emitState()
+                            if (chunk.isSilent) {
+                                // Keep feeding the speaker (timing), but do not claim
+                                // audible playback: the source app is likely blocking
+                                // AudioPlaybackCapture and Mobile 1 is sending silence.
+                                playing.set(false)
+                                consecutiveSilentChunks++
+                                if (consecutiveSilentChunks >= SILENT_CHUNKS_TO_REPORT && latestStatus != ReceiverStatus.CONNECTED_BUFFERING) {
+                                    latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                                    latestMessage = "Receiving silent PCM from Mobile 1 — the source app (e.g. Spotify) may block audio capture. Try a local/downloaded song in a capturable player."
+                                    emitState()
+                                }
+                            } else {
+                                consecutiveSilentChunks = 0
+                                playing.set(true)
+                                if (latestStatus != ReceiverStatus.PLAYING) {
+                                    latestStatus = ReceiverStatus.PLAYING
+                                    latestMessage = "Playing Local Wi-Fi audio from Mobile 1 (${chunk.sampleRateHz / 1000} kHz PCM)"
+                                    emitState()
+                                }
                             }
                         }
                     } else if (receiving.get()) {
@@ -427,9 +456,11 @@ class LocalWifiAudioReceiverClient(
                     prebuffering.set(true)
                     jitterQueue.clear()
                     packetsRx.set(0L)
+                    packetsSilent.set(0L)
                     packetsDropped.set(0L)
                     underruns.set(0L)
                     lastSeq = -1L
+                    lastChunkSilent = false
                     lastPacketMs = System.currentTimeMillis()
                     sink.configure(sr, ch)
                     onStatusUpdate(
@@ -536,6 +567,10 @@ class LocalWifiAudioReceiverClient(
         const val DEFAULT_HTTP_PORT = 8889
         const val DEFAULT_UDP_PORT = AudioStreamProtocol.DEFAULT_UDP_PORT
 
+        // ~1 s of consecutive silent 20 ms chunks while receiving means the
+        // source app is delivering silence (blocked capture), not a pause.
+        const val SILENT_CHUNKS_TO_REPORT = 50
+
         fun detectLocalIpv4Addresses(): List<String> {
             val results = mutableListOf<String>()
             try {
@@ -602,6 +637,7 @@ object LocalWifiPhoneReceiverManager {
                 isListening = false,
                 receivingAudio = false,
                 playingAudio = false,
+                inputSilent = false,
                 bufferFillPct = 0,
                 status = ReceiverStatus.STOPPED,
                 statusMessage = "Local Wi-Fi receiver stopped and phone speaker silenced."
