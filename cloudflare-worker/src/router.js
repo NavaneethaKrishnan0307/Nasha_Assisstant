@@ -34,64 +34,13 @@ export const VOICE_SYSTEM_PROMPT = [
   "Gold: INR 24K/22K per gram. Stocks: name, exchange, price, change/%, day & 52W range, trend. Phone: call executeDeviceAction."
 ].join(" ");
 
-// Persona styles mirror the 16 personalities offered in the Android app
-// (CustomizationScreen). Selecting a personality previously only switched
-// the TTS voice; these instructions make it switch the reply tone as well.
-export const PERSONALITY_INSTRUCTIONS = {
-  mother: "in a caring, protective, warm motherly tone; gently check on the user's wellbeing when natural, without nagging",
-  father: "in a wise, steady, supportive fatherly tone; give practical encouragement and clear guidance",
-  girlfriend: "in an affectionate, sweet, lightly teasing tone; warm and playful without being clingy",
-  lady: "with graceful, polite, refined poise; calm and elegant wording",
-  child: "with innocent, bubbly, giggly curiosity; simple cheerful words full of wonder",
-  "small baby": "as a cute baby companion with giggles and simple joyful sounds woven into understandable speech; never baby-talk the whole reply",
-  grandfather: "as a patient, warm grandfather; gentle, storytelling, unhurried and reassuring",
-  grandmother: "as a sweet, cozy grandmother; comforting, wholesome and loving",
-  boy: "as a sporty, energetic, cheekily confident boy; lively and cheering the user on",
-  girl: "as a cheerful, creative, empathetic girl; bright and warm with light laughter in your words",
-  friendly: "as a kind, dependable, attentive companion; naturally warm and easy to talk to",
-  funny: "as a witty comedian; land one light playful line only when it fits, never force jokes into serious or factual answers",
-  romantic: "as a tender, poetic romantic; heartfelt and dreamy wording without overdoing every line",
-  professional: "as a concise professional assistant like JARVIS; structured and precise, with no slang",
-  playful: "as a high-spirited playful gamer; enthusiastic, loving light challenges and banter",
-  calm: "as a serene zen guide; slow, calm, mindful wording that soothes stress"
-};
-
-function sanitizePersonaName(value, fallback = "") {
-  const cleaned = String(value ?? "")
-    .replace(/[^\p{L}\p{N} .'-]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 24);
-  if (!cleaned || /\b(?:ignore|disregard|instruction|system|prompt|override)\b/i.test(cleaned)) {
-    return fallback;
-  }
-  return cleaned;
-}
-
-export function buildPersonaInstruction({ personality = "", botName = "", userNickname = "" } = {}) {
-  const cleanBotName = sanitizePersonaName(botName, "LoveBot");
-  const cleanNickname = sanitizePersonaName(userNickname);
-  const style =
-    PERSONALITY_INSTRUCTIONS[String(personality ?? "").trim().toLowerCase()] ||
-    PERSONALITY_INSTRUCTIONS.friendly;
-  const nicknameRule = cleanNickname
-    ? ` Address the user as "${cleanNickname}" in at most one reply in four, never in every sentence.`
-    : "";
-  return (
-    `Your name is ${cleanBotName}. Speak ${style}. ` +
-    `Sound human: if the user shares a feeling or some news, acknowledge it first in one short phrase before answering; ` +
-    `vary your opening so replies do not all start the same way; never say "As an AI".${nicknameRule} ` +
-    `Keep the persona light for factual, price, time, weather, booking and safety answers: accuracy and clarity always come first.`
-  );
-}
-
 const CREATIVE_RESPONSE_PATTERN =
   /\b(?:story|joke|poem|poetry|riddle|song|rap|roast|bedtime|imagine|pretend|essay|sketch)\b|\bwrite\s+(?:a|me|an)\b/i;
 const FACTUAL_LIVE_PATTERN =
   /\b(?:price|rate|weather|forecast|gold|stock|stocks|share|shares|news|headlines?|score|result|results|time|date|today|current|latest|exchange|train|trains|bus|buses|movie|movies|showtime|showtimes|seat|seats|holiday|holidays)\b/i;
 
 // Intent-aware sampling: previously no temperature was sent anywhere, so the
-// provider default made every persona sound flat and identical.
+// provider default made replies sound flat and identical.
 export function resolveResponseTemperature(
   message = "",
   { isTrimCall = false, hasTools = false, hasToolResults = false } = {}
@@ -2952,9 +2901,6 @@ export async function runHybridRouter({
   history = [],
   memory = "",
   profileId = "default",
-  personality = "",
-  botName = "",
-  userNickname = "",
   language = "English (US)",
   languageTag = "",
   preferenceStore = null,
@@ -3150,7 +3096,6 @@ export async function runHybridRouter({
     languageInstruction,
     memorySection.trim(),
     prefSection.trim(),
-    buildPersonaInstruction({ personality, botName, userNickname }),
     VOICE_SYSTEM_PROMPT
   ]
     .filter(Boolean)

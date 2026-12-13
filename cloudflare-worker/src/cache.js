@@ -261,7 +261,6 @@ export async function buildResponseCacheDescriptor({
   history = [],
   memory = "",
   profileId = "default",
-  personality = "",
   language = "en-US",
   matchedBasicToolNames = [],
   matchedLifestyleToolNames = [],
@@ -275,9 +274,6 @@ export async function buildResponseCacheDescriptor({
     return { cacheable: false, key: null };
   }
   const languageKey = resolveLanguageConfig(language).key;
-  // Replies are persona-styled now, so a cached reply must never be served
-  // to a different personality (shared scope previously ignored this).
-  const personaKey = String(personality ?? "").trim().toLowerCase().slice(0, 32);
 
   const wordCount = normalizedMessage.split(" ").filter(Boolean).length;
   const lifestyleToolSet = new Set(
@@ -330,7 +326,6 @@ export async function buildResponseCacheDescriptor({
       JSON.stringify({
         v: 2,
         language: languageKey,
-        personality: personaKey,
         profileId: String(profileId || "default"),
         prefsUpdatedAt: prefs?.updatedAt || "",
         foodLocationSavedAtMs: foodLocation?.savedAtMs || 0,
@@ -376,14 +371,13 @@ export async function buildResponseCacheDescriptor({
     return {
       cacheable: true,
       scope: "shared",
-      key: `shared\0v5\0${languageKey}\0${personaKey}\0${datePart}\0${normalizedMessage}`
+      key: `shared\0v4\0${languageKey}\0${datePart}\0${normalizedMessage}`
     };
   }
 
   const sessionDigest = await sha256Hex(
     JSON.stringify({
       language: languageKey,
-      personality: personaKey,
       profileId,
       prefsUpdatedAt: prefs?.updatedAt || "",
       foodLocationSavedAtMs: foodLocation?.savedAtMs || 0,

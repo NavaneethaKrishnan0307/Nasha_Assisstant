@@ -443,29 +443,8 @@ for (const scenario of CHAT_SCENARIOS) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Persona sweep (16) and language sweep (16) at the HTTP layer
+// 4. Language sweep (16) at the HTTP layer
 // ---------------------------------------------------------------------------
-const PERSONAS = [
-  ["Mother", "motherly"], ["Father", "fatherly"], ["Girlfriend", "teasing"],
-  ["Lady", "refined"], ["Child", "bubbly"], ["Small Baby", "baby companion"],
-  ["Grandfather", "grandfather"], ["Grandmother", "grandmother"], ["Boy", "cheekily"],
-  ["Girl", "laughter"], ["Friendly", "dependable"], ["Funny", "comedian"],
-  ["Romantic", "poetic"], ["Professional", "JARVIS"], ["Playful", "gamer"], ["Calm", "zen"]
-];
-
-for (const [personality, keyword] of PERSONAS) {
-  test(`golden persona ${personality}: system prompt carries its style`, async () => {
-    const scenario = { id: `persona-${personality}`, finalReply: "That sounds lovely, tell me more." };
-    const { handler, captured } = makeHandler(scenario);
-    const res = await postChat(handler, { message: "Tell me something nice", personality, botName: "LoveBot", userNickname: "Darling" });
-    assert.equal(res.status, 200);
-    const prompts = systemPrompts(captured);
-    assert.ok(prompts.length > 0, "persona: model must receive a system prompt");
-    assert.ok(prompts.some((s) => s.includes(keyword)), `persona ${personality}: expected style keyword "${keyword}" in system prompt`);
-    assert.ok(prompts.every((s) => s.includes("Your name is LoveBot")), "persona: bot name must be injected");
-  });
-}
-
 const LANGUAGES = [
   // en-US intentionally gets no LANGUAGE REQUIREMENT line (buildLanguageInstruction returns "").
   ["en-US", null], ["en-GB", "British English"], ["es-ES", "Spanish"],
@@ -593,13 +572,3 @@ test("golden edge history truncated to last 12 turns (matches Android MAX_HISTOR
   assert.ok(sentContents.includes("Turn 8"), "turn 8 is the oldest of the last 12");
 });
 
-test("golden edge persona cache isolation: different personas never share a cached reply", async () => {
-  const scenario = { id: "persona-cache", finalReply: "Same canned reply." };
-  const { handler, captured } = makeHandler(scenario);
-  const mother = await postChat(handler, { message: "Hello, how are you today?", personality: "Mother" });
-  assert.equal(mother.status, 200);
-  const callsAfterMother = captured.payloads.length;
-  const girlfriend = await postChat(handler, { message: "Hello, how are you today?", personality: "Girlfriend" });
-  assert.equal(girlfriend.status, 200);
-  assert.ok(captured.payloads.length > callsAfterMother, "different persona must not be served the cached reply");
-});
