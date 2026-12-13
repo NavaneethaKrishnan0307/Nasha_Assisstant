@@ -1,0 +1,2 @@
+SoundCard>=0.4.3
+numpy>=1.24
