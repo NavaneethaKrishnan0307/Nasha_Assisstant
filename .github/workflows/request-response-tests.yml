@@ -16,7 +16,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # Node 22+ required: src imports JSON modules with
+          # `with { type: "json" }` import attributes (unsupported on Node 20).
+          node-version: 22
           cache: npm
           cache-dependency-path: cloudflare-worker/package-lock.json
       - run: npm ci --ignore-scripts
@@ -32,5 +34,8 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: android-actions/setup-android@v3
+        with:
+          accept-licenses: true
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew :app:testDebugUnitTest :app:assembleDebugAndroidTest

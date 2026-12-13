@@ -3,12 +3,18 @@ import assert from "node:assert/strict";
 import { createAdvancedTools } from "../src/tools/advancedTools.js";
 import { createBasicTools } from "../src/tools/basicTools.js";
 
+// These tests call REAL external APIs. They are skipped by default so CI is
+// deterministic; run them manually with LIVE_APIS=1 npm test.
+const LIVE_ENABLED = process.env.LIVE_APIS === "1";
+const liveTest = (name, fn) =>
+  test(name, { skip: LIVE_ENABLED ? false : "Live network test; set LIVE_APIS=1 to run" }, fn);
+
 const basicTools = createBasicTools();
 const advancedTools = createAdvancedTools();
 
 const getTool = (tools, name) => tools.find((t) => t.name === name);
 
-test("LIVE: getWeather resolves Chennai and rejects invalid city", async () => {
+liveTest("LIVE: getWeather resolves Chennai and rejects invalid city", async () => {
   const weather = getTool(basicTools, "getWeather");
 
   const chennai = await weather.function({ city: "Chennai", day: "tomorrow" });
@@ -24,7 +30,7 @@ test("LIVE: getWeather resolves Chennai and rejects invalid city", async () => {
   assert.equal(invalid.error, "CITY_NOT_FOUND");
 });
 
-test("LIVE: getGoldPrice fetches real spot gold rate in INR", async () => {
+liveTest("LIVE: getGoldPrice fetches real spot gold rate in INR", async () => {
   const gold = getTool(basicTools, "getGoldPrice");
   const res = await gold.function({ currency: "INR" });
   assert.equal(res.ok, true);
@@ -33,7 +39,7 @@ test("LIVE: getGoldPrice fetches real spot gold rate in INR", async () => {
   assert.ok(res.pricePerGram22K > 1000);
 });
 
-test("LIVE: getCurrentDateTime returns real date and time for Asia/Kolkata", async () => {
+liveTest("LIVE: getCurrentDateTime returns real date and time for Asia/Kolkata", async () => {
   const dt = getTool(basicTools, "getCurrentDateTime");
   const res = await dt.function({ timezone: "Asia/Kolkata" });
   assert.equal(res.ok, true);
@@ -42,14 +48,14 @@ test("LIVE: getCurrentDateTime returns real date and time for Asia/Kolkata", asy
   assert.ok(res.time12h.length > 3);
 });
 
-test("LIVE: getWikiSummary returns live Wikipedia summary", async () => {
+liveTest("LIVE: getWikiSummary returns live Wikipedia summary", async () => {
   const wiki = getTool(advancedTools, "getWikiSummary");
   const res = await wiki.function({ topic: "Artificial intelligence" });
   assert.equal(res.ok, true);
   assert.match(res.summary, /intelligence/i);
 });
 
-test("LIVE: getWordDefinition returns live definition for ephemeral", async () => {
+liveTest("LIVE: getWordDefinition returns live definition for ephemeral", async () => {
   const dict = getTool(advancedTools, "getWordDefinition");
   const res = await dict.function({ word: "ephemeral" });
   assert.equal(res.ok, true);
@@ -57,7 +63,7 @@ test("LIVE: getWordDefinition returns live definition for ephemeral", async () =
   assert.ok(res.meanings.length > 0);
 });
 
-test("LIVE: getPublicHolidays returns live upcoming holiday for India and US", async () => {
+liveTest("LIVE: getPublicHolidays returns live upcoming holiday for India and US", async () => {
   const holidays = getTool(advancedTools, "getPublicHolidays");
 
   const india = await holidays.function({ country: "India" });
@@ -72,21 +78,21 @@ test("LIVE: getPublicHolidays returns live upcoming holiday for India and US", a
   assert.ok(us.nextHoliday?.name);
 });
 
-test("LIVE: convertCurrency converts USD to INR with live FX rate", async () => {
+liveTest("LIVE: convertCurrency converts USD to INR with live FX rate", async () => {
   const fx = getTool(advancedTools, "convertCurrency");
   const res = await fx.function({ amount: 10, from: "USD", to: "INR" });
   assert.equal(res.ok, true);
   assert.ok(res.convertedAmount > 500);
 });
 
-test("LIVE: webSearch returns live results", async () => {
+liveTest("LIVE: webSearch returns live results", async () => {
   const search = getTool(advancedTools, "webSearch");
   const res = await search.function({ query: "ISRO India" });
   assert.equal(res.ok, true);
   assert.ok(res.results.length > 0);
 });
 
-test("LIVE: getStockQuote and analyzeStock fetch live HDFC Silver ETF (with STT typo) and AAPL", async () => {
+liveTest("LIVE: getStockQuote and analyzeStock fetch live HDFC Silver ETF (with STT typo) and AAPL", async () => {
   const quote = getTool(basicTools, "getStockQuote");
   const analyze = getTool(advancedTools, "analyzeStock");
 
