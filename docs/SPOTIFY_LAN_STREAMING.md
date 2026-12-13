@@ -134,10 +134,12 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
    end-to-end, test with a local MP3 in a capturable player (e.g. VLC or the
    phone's music app). Playing actual Spotify audio to LoveBot would require
    the Spotify Web API instead of capture (separate feature). Note on
-   stop/start responsiveness: receivers flush buffered audio after ~200 ms
-   of source silence (prompt stop) and resume with a reduced warm-path
-   prebuffer; a fixed ~0.4–0.8 s end-to-end delay on the internet relay is
-   inherent to packetization + jitter buffering and cannot be zero.
+   stop/start responsiveness: the transmitter sends an out-of-band
+   `source_silence` control frame on the audio→silence transition and
+   receivers flush buffered audio immediately on it (prompt stop), then
+   resume with a reduced warm-path prebuffer; a fixed ~0.4–0.8 s
+   end-to-end delay on the internet relay is inherent to packetization +
+   jitter buffering and cannot be zero.
 3. **Crackles / underruns / drops rising** — move devices closer to the router,
    try **24 kHz** PCM rate, reduce other Wi-Fi traffic.
 4. **Dies after a few minutes** — Mobile 2 background/battery kill (2A), Wi-Fi
