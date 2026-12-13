@@ -30,6 +30,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.lovebot.connect.MainActivity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,7 +48,20 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class UniversalAudioCaptureService : Service() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val serviceScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, throwable ->
+            // A failed relay/Wi-Fi streaming job must surface as a UI error,
+            // never as an uncaught exception that closes the app.
+            try {
+                stopAllAndFinish(
+                    finalStatus = StreamingStatus.ERROR,
+                    statusMessage = "Audio streaming failed: ${throwable.message ?: "unknown error"}",
+                    errorMessage = throwable.message
+                )
+            } catch (_: Exception) {
+            }
+        }
+    )
     private val wifiStreamer = WifiAudioStreamer()
     private val audioQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 16)
     private val isCapturing = AtomicBoolean(false)
@@ -230,7 +244,16 @@ class UniversalAudioCaptureService : Service() {
             }
         }
         projectionCallback = cb
-        projection.registerCallback(cb, Handler(Looper.getMainLooper()))
+        try {
+            projection.registerCallback(cb, Handler(Looper.getMainLooper()))
+        } catch (e: Exception) {
+            stopAllAndFinish(
+                finalStatus = StreamingStatus.ERROR,
+                statusMessage = "MediaProjection registration failed.",
+                errorMessage = e.message
+            )
+            return
+        }
 
         // MediaProjection token now exists — safe to enter foreground with
         // type MEDIA_PROJECTION (Android 14+ requirement, see onStartCommand).
@@ -536,21 +559,32 @@ class UniversalAudioCaptureService : Service() {
 
     private fun registerPlaybackObserver() {
         val mgr = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        // Keep the manager for the isMusicActive fallback even if observer
+        // registration is denied below.
         audioManager = mgr
-        activePlaybackConfigDetected = mgr.activePlaybackConfigurations.any { cfg ->
-            val u = cfg.audioAttributes.usage
-            u == AudioAttributes.USAGE_MEDIA || u == AudioAttributes.USAGE_GAME || u == AudioAttributes.USAGE_UNKNOWN
-        }
-        val cb = object : AudioManager.AudioPlaybackCallback() {
-            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
-                activePlaybackConfigDetected = configs.any { cfg ->
-                    val u = cfg.audioAttributes.usage
-                    u == AudioAttributes.USAGE_MEDIA || u == AudioAttributes.USAGE_GAME || u == AudioAttributes.USAGE_UNKNOWN
+        try {
+            activePlaybackConfigDetected = mgr.activePlaybackConfigurations.any { cfg ->
+                val u = cfg.audioAttributes.usage
+                u == AudioAttributes.USAGE_MEDIA || u == AudioAttributes.USAGE_GAME || u == AudioAttributes.USAGE_UNKNOWN
+            }
+            val cb = object : AudioManager.AudioPlaybackCallback() {
+                override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+                    activePlaybackConfigDetected = configs.any { cfg ->
+                        val u = cfg.audioAttributes.usage
+                        u == AudioAttributes.USAGE_MEDIA || u == AudioAttributes.USAGE_GAME || u == AudioAttributes.USAGE_UNKNOWN
+                    }
                 }
             }
+            playbackCallback = cb
+            mgr.registerAudioPlaybackCallback(cb, Handler(Looper.getMainLooper()))
+        } catch (_: Exception) {
+            // Observer is optional (source-activity detection only). Accessing
+            // activePlaybackConfigurations / registering the callback requires
+            // MODIFY_AUDIO_SETTINGS on some Android versions/OEMs and throws
+            // SecurityException there — that must never crash streaming.
+            playbackCallback = null
+            activePlaybackConfigDetected = false
         }
-        playbackCallback = cb
-        mgr.registerAudioPlaybackCallback(cb, Handler(Looper.getMainLooper()))
     }
 
     private fun resolveActiveSourceLabel(playbackRunning: Boolean): String {

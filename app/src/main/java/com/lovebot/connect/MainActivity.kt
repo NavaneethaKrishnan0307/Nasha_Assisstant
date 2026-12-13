@@ -167,7 +167,14 @@ fun LoveBotApp() {
         }
     }
 
-    var showSpotifyScreen by remember { mutableStateOf(false) }
+    // Persisted so reopening the app (e.g. after the process was killed
+    // during a streaming test) returns to Spotify instead of Home.
+    var showSpotifyScreen by remember {
+        mutableStateOf(preferences.getBoolean("nav_show_spotify", false))
+    }
+    LaunchedEffect(showSpotifyScreen) {
+        preferences.edit().putBoolean("nav_show_spotify", showSpotifyScreen).apply()
+    }
     val audioStreamingState by UniversalAudioCaptureManager.state.collectAsState()
     var isSpotifyPlaying by remember {
         mutableStateOf(preferences.getBoolean("spotify_is_playing", false))
