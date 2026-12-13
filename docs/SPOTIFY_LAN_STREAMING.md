@@ -77,6 +77,12 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
 
 ## Troubleshooting (in this order)
 
+0a. **App automatically closes when clicking Pair (Cloudflare relay)** — the
+   pair network call ran on `Dispatchers.IO` and its completion callback
+   showed a Toast on that Looper-less thread, throwing and killing the app.
+   Fixed: callbacks now run via `withContext(Dispatchers.Main)`, and the
+   manager scope has a `CoroutineExceptionHandler` that surfaces failures in
+   UI state instead of crashing. Update to the latest build.
 0. **App automatically closes on Start Streaming** — on Android 14+ the
    `MediaProjection` token must be created **before** starting the
    media-projection foreground service, otherwise the system kills the app
