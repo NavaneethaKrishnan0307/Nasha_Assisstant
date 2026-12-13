@@ -782,10 +782,11 @@ class VoiceAssistantTest {
         val first = chunker.append("! How ").toList()
         assertEquals(listOf("Hello friend!"), first)
         assertTrue(chunker.append("is pi 3.14 ").isEmpty())
-        val second = chunker.append("today? Great.").toList()
-        assertEquals(listOf("How is pi 3.14 today?"), second)
+        // Subsequent sentences are buffered until >=70 chars so the chunk
+        // being synthesized next has playback runway; short tails wait for flush.
+        assertTrue(chunker.append("today? Great.").isEmpty())
         val tail = chunker.flush()
-        assertEquals(listOf("Great."), tail)
+        assertEquals(listOf("How is pi 3.14 today? Great."), tail)
 
         // Japanese & Tamil CJK/Indic chunking
         val jaChunks = SpeechChunker.chunkAll("こんにちは！今日の天気はとてもいいですね。明日も晴れます。")
@@ -795,6 +796,31 @@ class VoiceAssistantTest {
         val taChunks = SpeechChunker.chunkAll("வணக்கம்! இன்று வானிலை நன்றாக உள்ளது. நாளை மழை பெய்யலாம்.")
         assertTrue("Expected multiple Tamil chunks, got $taChunks", taChunks.size >= 2)
         assertTrue(taChunks[0].contains("வணக்கம்!"))
+    }
+
+    @Test
+    fun speechChunker_buffersSubsequentSentencesUntilMinChunkLength() {
+        val chunker = SpeechChunker()
+
+        // First chunk still emits immediately for fast voice start.
+        assertEquals(listOf("Hello friend!"), chunker.append("Hello friend! "))
+
+        // Short follow-up sentences are buffered, not emitted one-by-one:
+        // each tiny chunk would finish playing before the next synthesizes.
+        assertTrue(chunker.append("How are you today? ").isEmpty())
+        assertTrue(chunker.append("I am doing great thanks. ").isEmpty())
+
+        // Crossing 70 accumulated chars emits one grouped chunk.
+        val grouped = chunker.append("What can I do for you today? ")
+        assertEquals(1, grouped.size)
+        assertEquals(
+            "How are you today? I am doing great thanks. What can I do for you today?",
+            grouped[0]
+        )
+
+        // A short tail stays buffered until flush at end of reply.
+        assertTrue(chunker.append("Great.").isEmpty())
+        assertEquals(listOf("Great."), chunker.flush())
     }
 
     @Test

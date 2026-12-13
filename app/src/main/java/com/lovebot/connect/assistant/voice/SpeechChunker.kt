@@ -2,16 +2,26 @@ package com.lovebot.connect.assistant.voice
 
 /**
  * Incremental multilingual text chunker for low-latency streaming TTS.
- * Feeds streamed LLM deltas and immediately emits complete sentences (or long opening clauses)
- * in strict FIFO order without waiting for the full AI reply.
+ * Feeds streamed LLM deltas and immediately emits the opening clause/sentence
+ * in strict FIFO order without waiting for the full AI reply. Later sentences
+ * are buffered into >=70-char chunks (CJK >=28) so each chunk's playback time
+ * covers synthesis of the next, eliminating audible gaps between bursts.
  *
  * Handles spaced scripts (English, Tamil, Hindi, Telugu, Spanish, French, German, Russian,
  * Arabic, Korean, Polish, Italian, Portuguese) as well as unspaced CJK scripts (Japanese, Chinese).
  */
 class SpeechChunker(
     private val firstClauseSplitChars: Int = 26,
-    private val firstPhraseWordSplitChars: Int = 48,
-    private val maxChunkChars: Int = 160
+    private val firstPhraseWordSplitChars: Int = 36,
+    private val maxChunkChars: Int = 160,
+    // After the first (fast-start) chunk, buffer sentences until this many
+    // chars are queued. Tiny remainder sentences (e.g. "Yes!" ~0.4s of audio)
+    // finish playing before the next chunk finishes synthesizing, which the
+    // user hears as a gap between voice bursts. A ~70-char chunk plays for
+    // roughly 3s, comfortably covering the next chunk's synthesis time while
+    // the previous chunk is still playing. CJK text uses a smaller minimum
+    // because each char carries more spoken content.
+    private val minSubsequentChunkChars: Int = 70
 ) {
     private val buffer = StringBuilder()
     private var hasEmittedFirstChunk = false
@@ -100,7 +110,20 @@ class SpeechChunker(
                     else -> isImmediateTerminator(ch) && !nextChar.isLetterOrDigit()
                 }
 
-                if (isTerminated && (candidateLen >= minRequired || flushAll)) {
+                val effectiveSubsequentMin = if (hasCjkChar(text, i + 1)) {
+                    minOf(minSubsequentChunkChars, 28)
+                } else {
+                    minSubsequentChunkChars
+                }
+                // During streaming, always buffer below the minimum. During the
+                // final flush, only skip this terminator when a later one exists,
+                // so the buffered remainder is emitted as one grouped chunk
+                // instead of being re-split into tiny per-sentence pieces.
+                val belowSubsequentMinimum = hasEmittedFirstChunk &&
+                    candidateLen < effectiveSubsequentMin &&
+                    (!flushAll || hasLaterStrongTerminator(text, i + 1))
+
+                if (isTerminated && !belowSubsequentMinimum && (candidateLen >= minRequired || flushAll)) {
                     var end = i + 1
                     while (end < len && text[end] in charArrayOf('"', '\'', ')', '」', '』', ' ', '\t')) {
                         if (text[end] == ' ' || text[end] == '\t') {
@@ -162,6 +185,13 @@ class SpeechChunker(
             return len
         }
         return -1
+    }
+
+    private fun hasLaterStrongTerminator(text: String, fromIndex: Int): Boolean {
+        for (j in fromIndex until text.length) {
+            if (isStrongSentenceTerminator(text[j])) return true
+        }
+        return false
     }
 
     private fun advancePastNewlines(text: String, start: Int): Int {
