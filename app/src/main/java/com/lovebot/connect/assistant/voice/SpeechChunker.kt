@@ -211,9 +211,12 @@ class SpeechChunker(
                 !(ch == ',' && j > 0 && text[j - 1].isDigit() && nextChar.isDigit())
             if (j + 1 >= 14 && ready) clauseEnd = j + 1
         }
-        if (clauseEnd > 0) return clauseEnd
+        // Prefer the LATEST clean boundary within the cap (clause or word):
+        // a 24-char comma fragment plays for under 2s, which is not enough
+        // runway for the next chunk's synthesis and reintroduces a gap.
         val spaceAt = text.substring(0, limit).lastIndexOf(' ')
-        return if (spaceAt >= 20) spaceAt + 1 else -1
+        val spaceEnd = if (spaceAt >= 20) spaceAt + 1 else -1
+        return maxOf(clauseEnd, spaceEnd)
     }
 
     private fun hasLaterStrongTerminator(text: String, fromIndex: Int): Boolean {

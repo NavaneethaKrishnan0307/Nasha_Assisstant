@@ -16,6 +16,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -406,6 +408,12 @@ class DynamicVoiceTtsClient(
                         // synthesize in parallel behind it.
                         var nextIndex = 0
                         var lastEmission: Deferred<Unit>? = null
+                        // Bound concurrent synthesis: each Kokoro/Piper call
+                        // already uses multiple native threads internally, so
+                        // unbounded fan-out thrashes cores and slows even the
+                        // first chunk. Three in flight keeps throughput high
+                        // while the first chunk gets a full share of CPU.
+                        val synthPermits = Semaphore(3)
 
                         for (rawChunk in textChannel) {
                             if (!isSessionStillActive()) break
@@ -416,10 +424,12 @@ class DynamicVoiceTtsClient(
                             val synthStart = System.currentTimeMillis()
                             val previousEmission = lastEmission
                             val synthDeferred = async {
-                                synthesizeWithSource(cleaned, settings).getOrElse { err ->
-                                    throw SynthesisFailureException(
-                                        err.message ?: "Dynamic voice synthesis failed."
-                                    )
+                                synthPermits.withPermit {
+                                    synthesizeWithSource(cleaned, settings).getOrElse { err ->
+                                        throw SynthesisFailureException(
+                                            err.message ?: "Dynamic voice synthesis failed."
+                                        )
+                                    }
                                 }
                             }
                             lastEmission = async {
