@@ -88,10 +88,12 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
    handler. **Logcat-confirmed root cause (Android 16):**
    `ForegroundServiceDidNotStartInTimeException` — any early-exit path that
    stopped the service before `startForeground()` still triggered the FGS
-   watchdog kill. Correct pattern (now implemented): the manager creates the
-   `MediaProjection` token in the consent callback **before**
-   `startForegroundService()`, and the service enters foreground as its
-   first action. Follow-up hardening: `Process.setThreadPriority` in the capture
+   watchdog kill. Correct pattern (now implemented, Android 16 logcat):
+   manager stores the consent result → starts the service → service enters
+   foreground with type `MEDIA_PROJECTION` **first** → then calls
+   `getMediaProjection()` (which throws `SecurityException: Media
+   projections require a foreground service of type …` if no such FGS is
+   running). Follow-up hardening: `Process.setThreadPriority` in the capture
    job is also guarded, relay/Wi-Fi streaming jobs catch generic `Exception`
    (not only cancellation), and foreground-service start failures surface as
    UI errors. Note WSS legitimately shows **Disconnected while idle** — it
