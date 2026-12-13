@@ -44,6 +44,20 @@ py sender.py --list-devices
 5. **Stop:** Ctrl+C in the sender window (graceful stop sent to receiver),
    then Stop Listening on Mobile 2.
 
+## Multiple receivers at once (LAN fan-out)
+
+Repeat `--host` (or comma-separate) to stream the same PC audio to several
+receivers simultaneously — e.g. an ESP32 plus Mobile 2 test receiver:
+
+```powershell
+py sender.py --host 192.168.1.50 --host 192.168.1.42:8889
+py sender.py --host "192.168.1.50,192.168.1.51,192.168.1.42:8889"
+```
+
+Each receiver gets its own HTTP start/stop negotiation; UDP packets are
+copied to every target. Receivers buffer independently, so multi-room
+playback is approximately — not sample-exactly — synchronized.
+
 ## Test with real ESP32 LoveBot
 
 Flash `firmware/LoveBot_WiFi_Audio_Receiver/` (STA home-router mode or

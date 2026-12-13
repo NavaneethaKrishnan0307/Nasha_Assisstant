@@ -158,6 +158,22 @@ def send_start(host: str, http_port: int, udp_port: int, sample_rate: int, attem
     raise RuntimeError(f"Receiver unreachable at {url} after {attempts} attempts: {last_err}")
 
 
+def parse_targets(hosts: list[str]) -> list[tuple[str, int]]:
+    """Flatten repeated/comma-separated --host values into (host, port) pairs."""
+    seen: set[tuple[str, int]] = set()
+    targets: list[tuple[str, int]] = []
+    for item in hosts:
+        for part in str(item).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            target = parse_host_port(part)
+            if target[0] and target not in seen:
+                seen.add(target)
+                targets.append(target)
+    return targets
+
+
 def fetch_status(host: str, http_port: int) -> dict | None:
     try:
         return http_json("GET", f"http://{host}:{http_port}/audio/stream/status")
@@ -185,10 +201,21 @@ def list_devices() -> None:
         print("  (none found)")
 
 
-def capture_and_send(host_arg: str, sample_rate: int, device_substr: str | None, status_seconds: float) -> int:
+def capture_and_send(host_args: list[str] | str, sample_rate: int, device_substr: str | None, status_seconds: float) -> int:
     import soundcard as sc  # lazy: package tests import this module without audio deps
 
-    host, http_port = parse_host_port(host_arg)
+    if isinstance(host_args, str):
+        host_args = [host_args]
+    parsed_targets = parse_targets(host_args)
+    if not parsed_targets:
+        print("No valid --host target given.")
+        return 2
+    # (ip, http_port, udp_port, resolved_ip) per receiver; negotiated below.
+    targets: list[list] = []
+    for host, http_port in parsed_targets:
+        udp_port = send_start(host, http_port, DEFAULT_UDP_PORT, sample_rate)
+        targets.append([host, http_port, udp_port, socket.gethostbyname(host)])
+    host, http_port = targets[0][0], targets[0][1]
 
     speaker = None
     if device_substr:
@@ -205,9 +232,7 @@ def capture_and_send(host_arg: str, sample_rate: int, device_substr: str | None,
         print("No default playback device. Run --list-devices and pick one with --device.")
         return 2
     print(f"Capture source (loopback of): {speaker.name}")
-
-    udp_port = send_start(host, http_port, DEFAULT_UDP_PORT, sample_rate)
-    target_ip = socket.gethostbyname(host)
+    print("Receivers: " + ", ".join(f"{t[0]}:{t[1]}->UDP{t[2]}" for t in targets))
 
     loopback_mic = sc.get_microphone(id=str(speaker.name), include_loopback=True)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -238,7 +263,8 @@ def capture_and_send(host_arg: str, sample_rate: int, device_substr: str | None,
                         silent=is_silent_pcm(payload),
                         sync_marker=(sequence == 0),
                     )
-                    sock.sendto(pkt, (target_ip, udp_port))
+                    for _t_host, _t_http, t_udp_port, t_ip in targets:
+                        sock.sendto(pkt, (t_ip, t_udp_port))
                     sequence += 1
                     packets_sent += 1
                 now = time.monotonic()
@@ -257,9 +283,10 @@ def capture_and_send(host_arg: str, sample_rate: int, device_substr: str | None,
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:
-        send_stop(host, http_port)
+        for t_host, t_http_port, _t_udp, _t_ip in targets:
+            send_stop(t_host, t_http_port)
         sock.close()
-    print(f"Done. Sent {packets_sent} packets to {host}:{udp_port}.")
+    print(f"Done. Sent {packets_sent} packets to {len(targets)} receiver(s).")
     return 0
 
 
@@ -269,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
     parser = argparse.ArgumentParser(description="Stream PC audio to LoveBot (Mobile 2 / ESP32) over LAN.")
-    parser.add_argument("--host", help="Receiver host, e.g. 192.168.1.42:8889 (Mobile 2) or 192.168.1.50 (ESP32)")
+    parser.add_argument("--host", action="append", help="Receiver host, e.g. 192.168.1.42:8889 (Mobile 2) or 192.168.1.50 (ESP32). Repeat the flag and/or comma-separate for multiple receivers.")
     parser.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE, help="Capture/sample rate Hz (default 48000)")
     parser.add_argument("--device", help="Substring of the playback device name to capture (default: system default output)")
     parser.add_argument("--status-seconds", type=float, default=2.0, help="Receiver status print interval; 0 disables")

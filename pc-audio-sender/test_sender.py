@@ -37,6 +37,16 @@ class TestPacketBuilder(unittest.TestCase):
         self.assertEqual(pkt[5] & sender.FLAG_SYNC_MARKER, 0)
 
 
+class TestParseTargets(unittest.TestCase):
+    def test_multiple_targets_and_dedupe(self):
+        self.assertEqual(
+            sender.parse_targets(["192.168.1.50, 192.168.1.42:8889", "192.168.1.50"]),
+            [("192.168.1.50", 80), ("192.168.1.42", 8889)],
+        )
+        self.assertEqual(sender.parse_targets([" 10.0.0.2:8889 "]), [("10.0.0.2", 8889)])
+        self.assertEqual(sender.parse_targets([""]), [])
+
+
 class TestAudioHelpers(unittest.TestCase):
     def test_float_to_pcm16_clips_and_scales(self):
         pcm = sender.float_mono_to_pcm16([-1.0, -0.25, 0.0, 0.25, 1.0, 2.0, -2.0])
