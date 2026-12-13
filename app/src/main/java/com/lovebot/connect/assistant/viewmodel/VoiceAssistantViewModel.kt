@@ -584,10 +584,7 @@ class VoiceAssistantViewModel(
                     memoryContext = memorySummary,
                     profileId = profileId,
                     languageName = freshSettings.languageName,
-                    languageTag = freshSettings.languageTag,
-                    personality = freshSettings.personality,
-                    botName = freshSettings.botName,
-                    userNickname = freshSettings.userNickname
+                    languageTag = freshSettings.languageTag
                 ).collect { event ->
                     if (turnId != activeTurnId) return@collect
 

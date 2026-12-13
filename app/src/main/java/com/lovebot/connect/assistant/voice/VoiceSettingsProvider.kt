@@ -42,8 +42,6 @@ class SharedPrefsVoiceSettingsProvider(
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_BOT_NAME
         val userNickname = preferences.getString(KEY_USER_NICKNAME, DEFAULT_NICKNAME)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_NICKNAME
-        val personality = preferences.getString(KEY_PERSONALITY, DEFAULT_PERSONALITY)
-            ?.takeIf { it.isNotBlank() } ?: DEFAULT_PERSONALITY
 
         val rawVoiceId = preferences.getString(KEY_SELECTED_VOICE_ID, DEFAULT_VOICE_ID)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE_ID
@@ -113,8 +111,7 @@ class SharedPrefsVoiceSettingsProvider(
             voiceEffect = voiceEffect,
             ttsServerUrl = ttsServerUrl,
             esp32AudioSyncEnabled = esp32AudioSyncEnabled,
-            esp32Host = esp32Host,
-            personality = personality
+            esp32Host = esp32Host
         )
     }
 
@@ -265,7 +262,6 @@ class SharedPrefsVoiceSettingsProvider(
 
         const val DEFAULT_LANGUAGE = "English (US)"
         const val DEFAULT_PERSONA = "Female"
-        const val DEFAULT_PERSONALITY = "Mother"
         const val DEFAULT_BOT_NAME = "LoveBot"
         const val DEFAULT_NICKNAME = "Darling"
         const val DEFAULT_VOICE_ID = "kokoro_af_heart"
