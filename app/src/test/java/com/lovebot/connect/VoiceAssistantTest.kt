@@ -782,8 +782,8 @@ class VoiceAssistantTest {
         val first = chunker.append("! How ").toList()
         assertEquals(listOf("Hello friend!"), first)
         assertTrue(chunker.append("is pi 3.14 ").isEmpty())
-        // Subsequent sentences are buffered until >=70 chars so the chunk
-        // being synthesized next has playback runway; short tails wait for flush.
+        // Subsequent sentences are buffered until >=40 chars so chunks stay
+        // small enough for concurrent synthesis; short tails wait for flush.
         assertTrue(chunker.append("today? Great.").isEmpty())
         val tail = chunker.flush()
         assertEquals(listOf("How is pi 3.14 today? Great."), tail)
@@ -808,19 +808,15 @@ class VoiceAssistantTest {
         // Short follow-up sentences are buffered, not emitted one-by-one:
         // each tiny chunk would finish playing before the next synthesizes.
         assertTrue(chunker.append("How are you today? ").isEmpty())
-        assertTrue(chunker.append("I am doing great thanks. ").isEmpty())
 
-        // Crossing 70 accumulated chars emits one grouped chunk.
-        val grouped = chunker.append("What can I do for you today? ")
-        assertEquals(1, grouped.size)
-        assertEquals(
-            "How are you today? I am doing great thanks. What can I do for you today?",
-            grouped[0]
-        )
+        // Crossing 40 accumulated chars emits one grouped chunk.
+        val grouped = chunker.append("I am doing great thanks. ")
+        assertEquals(listOf("How are you today? I am doing great thanks."), grouped)
 
         // A short tail stays buffered until flush at end of reply.
+        assertTrue(chunker.append("What can I do for you today? ").isEmpty())
         assertTrue(chunker.append("Great.").isEmpty())
-        assertEquals(listOf("Great."), chunker.flush())
+        assertEquals(listOf("What can I do for you today? Great."), chunker.flush())
     }
 
     @Test
@@ -837,6 +833,25 @@ class VoiceAssistantTest {
 
         val all = (first + chunker.flush()).joinToString(" ")
         assertEquals(longSentence, all)
+    }
+
+    @Test
+    fun speechChunker_capsAllChunksForParallelSynthesis() {
+        val paragraph = "The weather in Chennai today will be warm and humid with a chance of rain in the evening hours. " +
+            "People should carry an umbrella and drink plenty of water throughout the day. " +
+            "Temperatures will reach thirty-two degrees by afternoon before cooling down at night."
+        val chunks = SpeechChunker.chunkAll(paragraph)
+
+        assertTrue("expected multiple chunks, got $chunks", chunks.size >= 4)
+        assertTrue(
+            "no chunk may be a long single-core synthesis call, longest=${chunks.maxOf { it.length }}: $chunks",
+            chunks.all { it.length <= 64 }
+        )
+        // No text lost or duplicated across capped pieces.
+        assertEquals(
+            paragraph.replace(" ", "").length,
+            chunks.joinToString(" ").replace(" ", "").length
+        )
     }
 
     @Test

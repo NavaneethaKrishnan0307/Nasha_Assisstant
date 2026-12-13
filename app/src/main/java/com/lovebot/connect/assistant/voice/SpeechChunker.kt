@@ -3,9 +3,11 @@ package com.lovebot.connect.assistant.voice
 /**
  * Incremental multilingual text chunker for low-latency streaming TTS.
  * Feeds streamed LLM deltas and immediately emits the opening clause/sentence
- * in strict FIFO order without waiting for the full AI reply. Later sentences
- * are buffered into >=70-char chunks (CJK >=28) so each chunk's playback time
- * covers synthesis of the next, eliminating audible gaps between bursts.
+ * in strict FIFO order without waiting for the full AI reply. Chunks are
+ * capped at ~48 chars and later sentences buffered to >=40 chars (CJK >=28):
+ * on-device synthesis is slower than realtime per call, so several small
+ * chunks synthesize concurrently (aggregate throughput > playback speed),
+ * which eliminates audible gaps between bursts.
  *
  * Handles spaced scripts (English, Tamil, Hindi, Telugu, Spanish, French, German, Russian,
  * Arabic, Korean, Polish, Italian, Portuguese) as well as unspaced CJK scripts (Japanese, Chinese).
@@ -17,11 +19,12 @@ class SpeechChunker(
     // After the first (fast-start) chunk, buffer sentences until this many
     // chars are queued. Tiny remainder sentences (e.g. "Yes!" ~0.4s of audio)
     // finish playing before the next chunk finishes synthesizing, which the
-    // user hears as a gap between voice bursts. A ~70-char chunk plays for
-    // roughly 3s, comfortably covering the next chunk's synthesis time while
-    // the previous chunk is still playing. CJK text uses a smaller minimum
-    // because each char carries more spoken content.
-    private val minSubsequentChunkChars: Int = 70
+    // user hears as a gap between voice bursts. ~40-char chunks play for
+    // roughly 3s each and, synthesized concurrently, their aggregate
+    // throughput exceeds playback speed even when single-call synthesis is
+    // slower than realtime. CJK uses a smaller minimum because each char
+    // carries more spoken content.
+    private val minSubsequentChunkChars: Int = 40
 ) {
     private val buffer = StringBuilder()
     private var hasEmittedFirstChunk = false
@@ -124,12 +127,12 @@ class SpeechChunker(
                     (!flushAll || hasLaterStrongTerminator(text, i + 1))
 
                 if (isTerminated && !belowSubsequentMinimum && (candidateLen >= minRequired || flushAll)) {
-                    // Cap the very first chunk even when deltas arrive in one
-                    // burst and the first sentence is long: synthesizing a
-                    // 78-char opening sentence delays first audio by seconds,
-                    // while a ~30-48 char opening chunk syntheses far faster
-                    // and remaining text follows in later chunks.
-                    if (!hasEmittedFirstChunk && !flushAll && candidateLen > 48) {
+                    // Cap chunk length even when deltas arrive in one burst and
+                    // a sentence is long: one 90-140 char synthesis call takes
+                    // many seconds on a single core, while several <=48-char
+                    // calls run concurrently and finish sooner in aggregate.
+                    val capThreshold = if (!hasEmittedFirstChunk) 48 else 55
+                    if (candidateLen > capThreshold) {
                         val capEnd = findFirstChunkCapEnd(text)
                         if (capEnd > 0) return capEnd
                     }
