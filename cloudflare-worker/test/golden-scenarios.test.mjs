@@ -569,6 +569,30 @@ test("golden edge quota exhausted on creative request: honest 200 fallback, neve
   assert.match(body.reply, /temporarily exhausted/i);
 });
 
+test("golden edge non-string message: HTTP 400", async () => {
+  const { handler } = makeHandler({});
+  const res = await postChat(handler, { message: 42 });
+  assert.equal(res.status, 400);
+});
+
+test("golden edge missing message field: HTTP 400", async () => {
+  const { handler } = makeHandler({});
+  const res = await postChat(handler, { history: [] });
+  assert.equal(res.status, 400);
+});
+
+test("golden edge history truncated to last 12 turns (matches Android MAX_HISTORY_TURNS)", async () => {
+  const scenario = { id: "history-12", finalReply: "Got it." };
+  const { handler, captured } = makeHandler(scenario);
+  const history = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `Turn ${i}` }));
+  const res = await postChat(handler, { message: "Hello, continue", history });
+  assert.equal(res.status, 200);
+  const sentContents = captured.payloads.flatMap((p) => p.messages || []).map((m) => m.content);
+  assert.ok(!sentContents.includes("Turn 0"), "oldest turns must be dropped beyond 12");
+  assert.ok(sentContents.includes("Turn 19"), "newest turn must reach the model");
+  assert.ok(sentContents.includes("Turn 8"), "turn 8 is the oldest of the last 12");
+});
+
 test("golden edge persona cache isolation: different personas never share a cached reply", async () => {
   const scenario = { id: "persona-cache", finalReply: "Same canned reply." };
   const { handler, captured } = makeHandler(scenario);
