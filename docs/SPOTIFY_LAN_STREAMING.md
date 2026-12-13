@@ -72,6 +72,8 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
    | **SoftAP** | Leave STA SSID empty; phone joins `LoveBot_Studio_AP` | `192.168.4.1` (already the app default) | No — use downloaded/offline songs |
 
 3. **Mobile 1**: Local Wi-Fi mode → enter ESP32 IP → play song → **Start Streaming**.
+   Multiple LAN receivers: comma-separate IPs (e.g. `192.168.1.50,192.168.1.42:8889`)
+   to fan the same stream out to all of them.
 4. Verify on the *LoveBot Audio Output* card: Receiving = Yes, Playing,
    buffer %, packets sent/drop/underrun sane.
 

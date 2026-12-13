@@ -62,6 +62,14 @@ Constants in `cloudflare-worker/src/audioRelayDO.js` (`AUDIO_RELAY_CONSTANTS`):
   returns `429 QUOTA_EXCEEDED` and streaming stops until the reset.
 - The last session of the day is shortened to the remaining daily seconds.
 - LAN / PC-sender streaming is unaffected by these relay limits.
+- **Group sessions (one transmitter → multiple receivers):** session creation
+  accepts `deviceIds[]` (legacy single `deviceId` still works). The coordinator
+  points every group member's `active_session_id` at the one session, the
+  session DO fans each binary packet out to *all* attached receiver sockets,
+  and quota/duration are counted once for the group session. The Android
+  transmitter selects receivers with multi-select chips; receiver firmware
+  (ESP32/phone) is unchanged. Receivers buffer independently, so multi-room
+  playback is approximately — not sample-exactly — synchronized.
 
 ---
 
