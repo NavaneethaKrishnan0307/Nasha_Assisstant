@@ -85,7 +85,13 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
    process before capture started (hence WSS also never connected). Fixed:
    permission declared, observer wrapped in try/catch (optional feature),
    projection-callback registration guarded, service scope has an exception
-   handler. Follow-up hardening: `Process.setThreadPriority` in the capture
+   handler. **Logcat-confirmed root cause (Android 16):**
+   `ForegroundServiceDidNotStartInTimeException` — any early-exit path that
+   stopped the service before `startForeground()` still triggered the FGS
+   watchdog kill. Correct pattern (now implemented): the manager creates the
+   `MediaProjection` token in the consent callback **before**
+   `startForegroundService()`, and the service enters foreground as its
+   first action. Follow-up hardening: `Process.setThreadPriority` in the capture
    job is also guarded, relay/Wi-Fi streaming jobs catch generic `Exception`
    (not only cancellation), and foreground-service start failures surface as
    UI errors. Note WSS legitimately shows **Disconnected while idle** — it
