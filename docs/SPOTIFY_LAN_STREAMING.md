@@ -65,9 +65,16 @@ is downloaded/offline. The LAN audio path itself needs no internet.
 1. **"Unreachable on host:port"** — wrong IP/port, phones not on the same
    network, router/hotspot **client isolation** enabled, or receiver not
    listening. Test phone = `IP:8889`; ESP32 = bare IP (port 80) or `192.168.4.1`.
-2. **Packets sent but level 0% / silence** — source app opts out of
-   `AudioPlaybackCapture` or DRM-protected stream (Android restriction; the
-   screen shows this warning). Test with Spotify downloaded, YouTube, local MP3.
+2. **Packets received but no sound** — check the receiver's **Input Signal**
+   row and **Packets (RX / Silent / …)** count. If it shows
+   `Silent — source blocked` (silent packets climbing), the source app is
+   delivering silent PCM: Android `AudioPlaybackCapture` returns zeros when
+   an app opts out (Spotify and YouTube do) or for DRM streams. This is an
+   Android/source restriction, not a Wi-Fi fault — packet counts still rise
+   and Mobile 1 shows level 0% + the red warning. To prove the LAN pipeline
+   end-to-end, test with a local MP3 in a capturable player (e.g. VLC or the
+   phone's music app). Playing actual Spotify audio to LoveBot would require
+   the Spotify Web API instead of capture (separate feature).
 3. **Crackles / underruns / drops rising** — move devices closer to the router,
    try **24 kHz** PCM rate, reduce other Wi-Fi traffic.
 4. **Dies after a few minutes** — Mobile 2 background/battery kill (2A), Wi-Fi
