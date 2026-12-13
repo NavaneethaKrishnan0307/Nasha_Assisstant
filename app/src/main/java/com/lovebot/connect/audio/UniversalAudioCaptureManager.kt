@@ -7,9 +7,11 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -94,7 +96,18 @@ object UniversalAudioCaptureManager {
     private val _state = MutableStateFlow(AudioStreamingState())
     val state: StateFlow<AudioStreamingState> = _state.asStateFlow()
 
-    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val managerScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            // A background relay task must never crash the app as an uncaught
+            // coroutine exception. Surface the failure in the UI state instead.
+            _state.update {
+                it.copy(
+                    isPairingBusy = false,
+                    errorMessage = throwable.message ?: "Relay request failed"
+                )
+            }
+        }
+    )
 
     @Volatile
     private var pendingResultCode: Int? = null
@@ -268,7 +281,10 @@ object UniversalAudioCaptureManager {
                             errorMessage = null
                         )
                     }
-                    onDone(true, "Paired with ${paired.deviceName}")
+                    // UI callbacks (Toast) MUST run on the main thread: calling
+                    // them from Dispatchers.IO throws (no Looper) and, as an
+                    // uncaught coroutine exception, closed the whole app.
+                    withContext(Dispatchers.Main) { onDone(true, "Paired with ${paired.deviceName}") }
                 }
                 is RelayApiResult.Error -> {
                     _state.update {
@@ -277,7 +293,7 @@ object UniversalAudioCaptureManager {
                             errorMessage = res.message
                         )
                     }
-                    onDone(false, res.message)
+                    withContext(Dispatchers.Main) { onDone(false, res.message) }
                 }
             }
         }
