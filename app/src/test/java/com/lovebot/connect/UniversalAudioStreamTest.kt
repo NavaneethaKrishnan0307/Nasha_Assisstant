@@ -618,6 +618,84 @@ class UniversalAudioStreamTest {
     }
 
     @Test
+    fun cloudflareRelayClient_sessionExpiryAutoRenewsWithNewSession() {
+        val server = MockWebServer()
+        val createCount = AtomicInteger(0)
+        val wsConnections = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/audio/session/create" -> {
+                        val n = createCount.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"ok":true,"sessionId":"sess-$n","deviceId":"lovebot-s3-01","deviceName":"LoveBot","wsPath":"/audio/connect","wsTicket":"ticket-$n","ticketExpiresAt":${System.currentTimeMillis() + 120000},"expiresAt":${System.currentTimeMillis() + 1800000},"maxDurationSec":1800,"dailyRemainingSec":14000,"receiverOnline":true,"audioFormat":{"sampleRate":48000,"channels":1,"bitsPerSample":16,"packetMs":100}}"""
+                        )
+                    }
+                    "/audio/connect" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            val conn = wsConnections.incrementAndGet()
+                            webSocket.send("""{"type":"peer_status","receiverConnected":true}""")
+                            wsConnections.set(conn)
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val json = JSONObject(text)
+                            if (json.optString("type") == "format_negotiation") {
+                                if (wsConnections.get() <= 1) {
+                                    // Simulate the Worker's 30-minute session alarm.
+                                    webSocket.send("""{"type":"quota_exceeded","error":"SESSION_EXPIRED","message":"Relay session expired after maximum duration limit."}""")
+                                    webSocket.close(1008, "Session expired")
+                                } else {
+                                    webSocket.send("""{"type":"receiver_telemetry","receiving":true,"playing":true,"bufferFillPct":50,"underruns":0,"packetsRx":1,"packetsDropped":0,"sampleRate":48000}""")
+                                }
+                            }
+                        }
+                    })
+                    "/audio/session/join" -> MockResponse().setResponseCode(200).setBody("""{"ok":true,"stopped":true}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        val client = CloudflareAudioRelayClient(baseUrl = server.url("/").toString().trimEnd('/'))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val queue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 8)
+        val telemetryUpdates = CopyOnWriteArrayList<RelayTelemetry>()
+        val playingLatch = CountDownLatch(1)
+
+        try {
+            client.startStreaming(
+                scope = scope,
+                profileId = "prof-1",
+                deviceSecret = "secret-token-1234567890",
+                deviceId = "lovebot-s3-01",
+                sampleRateHz = 48000,
+                packetMs = 100,
+                queue = queue,
+                onTelemetry = { t ->
+                    telemetryUpdates.add(t)
+                    if (t.outputStatus.playing && !t.quotaExceeded) playingLatch.countDown()
+                }
+            )
+            assertTrue(
+                "Client must create a fresh session after SESSION_EXPIRED",
+                playingLatch.await(10, TimeUnit.SECONDS)
+            )
+            assertTrue("At least two sessions must have been created", createCount.get() >= 2)
+            assertTrue(
+                "Session expiry must not be reported as daily quota exhaustion",
+                telemetryUpdates.none { it.quotaExceeded }
+            )
+        } finally {
+            client.stopStreaming(queue)
+            scope.cancel()
+            try { server.shutdown() } catch (_: Exception) {}
+        }
+    }
+
+    @Test
     fun cloudflareReceiverClient_registersJoinsReceivesLbraAudioAndSendsTelemetry() {
         val server = MockWebServer()
         val wsAuthHeaders = CopyOnWriteArrayList<String>()

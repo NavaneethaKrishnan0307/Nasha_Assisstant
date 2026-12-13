@@ -449,12 +449,25 @@ class CloudflareAudioRelayClient(
                                     )
                                 }
                                 "quota_exceeded" -> {
-                                    latestQuotaExceeded = true
-                                    latestError = msg.optString("message", "Relay quota limit reached.")
-                                    latestWifiStatus = WifiConnectionStatus.ERROR
-                                    active.set(false)
-                                    wsClosedOrFailed.set(true)
-                                    emit(latestError ?: "Quota limit reached")
+                                    if (msg.optString("error") == "SESSION_EXPIRED") {
+                                        // 30-minute per-session limit reached (not the
+                                        // daily quota): drop this socket and let the
+                                        // loop create a fresh session automatically.
+                                        // The daily QUOTA_EXCEEDED (429 on create)
+                                        // still stops streaming below.
+                                        session = null
+                                        latestError = null
+                                        latestWifiStatus = WifiConnectionStatus.RECONNECTING
+                                        wsClosedOrFailed.set(true)
+                                        emit("Relay session expired — starting a new session...")
+                                    } else {
+                                        latestQuotaExceeded = true
+                                        latestError = msg.optString("message", "Relay quota limit reached.")
+                                        latestWifiStatus = WifiConnectionStatus.ERROR
+                                        active.set(false)
+                                        wsClosedOrFailed.set(true)
+                                        emit(latestError ?: "Quota limit reached")
+                                    }
                                 }
                                 "stop", "stopped" -> {
                                     wsClosedOrFailed.set(true)
