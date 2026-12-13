@@ -77,6 +77,17 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
 
 ## Troubleshooting (in this order)
 
+0c. **App closes right after selecting the app/entire screen in the system
+   “Share your screen” dialog, and “Cloudflare Relay WSS: Disconnected”** —
+   the playback-observer registration (`activePlaybackConfigurations` /
+   `registerAudioPlaybackCallback`) requires `MODIFY_AUDIO_SETTINGS` and
+   threw `SecurityException` on some Android versions/OEMs, killing the
+   process before capture started (hence WSS also never connected). Fixed:
+   permission declared, observer wrapped in try/catch (optional feature),
+   projection-callback registration guarded, service scope has an exception
+   handler. Note WSS legitimately shows **Disconnected while idle** — it
+   only connects during an active streaming session. The Spotify screen is
+   now persisted across process death (reopen returns to Spotify, not Home).
 0b. **Pair fails: “failed to connect to /10.0.2.2 (port 17860) … after 10000ms”** —
    the relay endpoint was derived from the TTS-server URL preference, which
    pointed at the local VoiceBox gateway (`http://10.0.2.2:17860` on
