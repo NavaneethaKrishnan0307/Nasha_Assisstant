@@ -1078,6 +1078,10 @@ function matchDirectAdvancedToolNames(
 
   // 5. Chennai Suburban & MRTS Scheduled Trains (BEFORE general intercity IRCTC train intent)
   if (isChennaiSuburbanTrainQuery(text, history)) {
+    if (/\brefresh\b/i.test(text) && /\btimetable\b/i.test(text)) {
+      matched.add("refreshChennaiSuburbanTimetable");
+      return [...matched];
+    }
     const trainNumMatch = text.match(CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN);
     const pair = extractChennaiSuburbanRoutePair(text);
     if (
@@ -2367,6 +2371,9 @@ async function tryExecuteDeterministicDirect({
 
     // Deterministic Chennai Suburban & MRTS scheduled train lookup (0 AI calls, verified data only)
     if (isChennaiSuburbanTrainQuery(message, history)) {
+      // Explicit timetable refresh must reach refreshChennaiSuburbanTimetable
+      // through normal tool routing, not the deterministic search shortcut.
+      if (/\brefresh\b/i.test(message) && /\btimetable\b/i.test(message)) return null;
       const trainNumMatch = message.match(CHENNAI_SUBURBAN_TRAIN_NUMBER_PATTERN);
       const suburbanTool = byAdvName.get("searchChennaiSuburbanTrains");
       const routeTool = byAdvName.get("getChennaiTrainRoute");
