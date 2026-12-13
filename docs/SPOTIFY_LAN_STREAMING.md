@@ -85,7 +85,10 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
    process before capture started (hence WSS also never connected). Fixed:
    permission declared, observer wrapped in try/catch (optional feature),
    projection-callback registration guarded, service scope has an exception
-   handler. Note WSS legitimately shows **Disconnected while idle** — it
+   handler. Follow-up hardening: `Process.setThreadPriority` in the capture
+   job is also guarded, relay/Wi-Fi streaming jobs catch generic `Exception`
+   (not only cancellation), and foreground-service start failures surface as
+   UI errors. Note WSS legitimately shows **Disconnected while idle** — it
    only connects during an active streaming session. The Spotify screen is
    now persisted across process death (reopen returns to Spotify, not Home).
 0b. **Pair fails: “failed to connect to /10.0.2.2 (port 17860) … after 10000ms”** —
