@@ -699,6 +699,25 @@ class CloudflareAudioRelayClient(
 
     companion object {
         val DEFAULT_BASE_URL: String = NashaAiApiService.DEFAULT_ENDPOINT_URL.trimEnd('/')
+
+        /**
+         * Resolve the relay base URL from the shared TTS-server preference.
+         *
+         * The relay is always the Cloudflare Worker (HTTPS). The TTS preference
+         * may legitimately point at a local VoiceBox gateway for emulator/LAN
+         * testing (http://10.0.2.2:17860, http://192.168.x.x:17860, localhost) —
+         * relay calls to such an address can never succeed, so only an HTTPS
+         * configured URL is honoured; everything else falls back to the
+         * deployed Worker relay.
+         */
+        fun resolveRelayEndpoint(configured: String?): String {
+            val trimmed = configured?.trim()?.trimEnd('/')
+            return if (!trimmed.isNullOrBlank() && trimmed.startsWith("https://")) {
+                trimmed
+            } else {
+                DEFAULT_BASE_URL
+            }
+        }
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val MAX_WS_QUEUE_BYTES = 128 * 1024L
 

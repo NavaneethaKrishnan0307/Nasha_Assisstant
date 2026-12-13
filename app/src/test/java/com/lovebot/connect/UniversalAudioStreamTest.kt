@@ -798,6 +798,25 @@ class UniversalAudioStreamTest {
     }
 
     @Test
+    fun relayEndpoint_ignoresLocalTtsGatewayUrls() {
+        val worker = CloudflareAudioRelayClient.DEFAULT_BASE_URL
+        // Local VoiceBox gateway URLs (emulator / LAN / localhost) must never
+        // be used for Cloudflare relay calls — they caused 10s connect
+        // timeouts to 10.0.2.2:17860 during pairing.
+        assertEquals(worker, CloudflareAudioRelayClient.resolveRelayEndpoint("http://10.0.2.2:17860"))
+        assertEquals(worker, CloudflareAudioRelayClient.resolveRelayEndpoint("http://192.168.1.10:17860"))
+        assertEquals(worker, CloudflareAudioRelayClient.resolveRelayEndpoint("http://127.0.0.1:17860"))
+        assertEquals(worker, CloudflareAudioRelayClient.resolveRelayEndpoint(null))
+        assertEquals(worker, CloudflareAudioRelayClient.resolveRelayEndpoint("   "))
+        // HTTPS Worker URLs are honoured (trailing slash trimmed).
+        assertEquals(worker, CloudflareAudioRelayClient.resolveRelayEndpoint("$worker/"))
+        assertEquals(
+            "https://custom.example.com",
+            CloudflareAudioRelayClient.resolveRelayEndpoint("https://custom.example.com/")
+        )
+    }
+
+    @Test
     fun localWifiReceiver_reportsSilentInputInsteadOfFalselyPlayingSilence() {
         fun freePort(): Int = ServerSocket(0).use { it.localPort }
         val httpPort = freePort()
