@@ -135,7 +135,9 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
    phone's music app). Playing actual Spotify audio to LoveBot would require
    the Spotify Web API instead of capture (separate feature). Note on
    stop/start responsiveness: the transmitter sends an out-of-band
-   `source_silence` control frame on the audio→silence transition and
+   `source_silence` control frame only after ~300 ms of sustained silence
+   (brief quiet moments in music must not flush the receiver queue — that
+   caused audible gaps) and
    receivers flush buffered audio immediately on it (prompt stop), then
    resume with a reduced warm-path prebuffer; a fixed ~0.4–0.8 s
    end-to-end delay on the internet relay is inherent to packetization +
