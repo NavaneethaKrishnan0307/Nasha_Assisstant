@@ -77,6 +77,15 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
 
 ## Troubleshooting (in this order)
 
+0b. **Pair fails: “failed to connect to /10.0.2.2 (port 17860) … after 10000ms”** —
+   the relay endpoint was derived from the TTS-server URL preference, which
+   pointed at the local VoiceBox gateway (`http://10.0.2.2:17860` on
+   emulator). Relay calls now only honour HTTPS Worker URLs and otherwise
+   fall back to the deployed `workers.dev` relay
+   (`CloudflareAudioRelayClient.resolveRelayEndpoint`). Separately, if this
+   error appears in Voice Studio/TTS, the local gateway service itself is
+   not running on the PC (nothing listening on 17860) — start
+   `voice-tts-service` or set the TTS server URL back to the Worker URL.
 0a. **App automatically closes when clicking Pair (Cloudflare relay)** — the
    pair network call ran on `Dispatchers.IO` and its completion callback
    showed a Toast on that Looper-less thread, throwing and killing the app.
