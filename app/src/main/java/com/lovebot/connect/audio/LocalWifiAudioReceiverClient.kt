@@ -353,6 +353,13 @@ class LocalWifiAudioReceiverClient(
                                 // AudioPlaybackCapture and Mobile 1 is sending silence.
                                 playing.set(false)
                                 consecutiveSilentChunks++
+                                if (consecutiveSilentChunks == SILENT_CHUNKS_TO_REPORT) {
+                                    // ~200 ms of silence = source stopped/paused:
+                                    // flush buffered audio so the stop is prompt.
+                                    sink.flushSilence()
+                                    jitterQueue.clear()
+                                    prebuffering.set(true)
+                                }
                                 if (consecutiveSilentChunks >= SILENT_CHUNKS_TO_REPORT && latestStatus != ReceiverStatus.CONNECTED_BUFFERING) {
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                                     latestMessage = "Receiving silent PCM from Mobile 1 — the source app (e.g. Spotify) may block audio capture. Try a local/downloaded song in a capturable player."
@@ -567,9 +574,10 @@ class LocalWifiAudioReceiverClient(
         const val DEFAULT_HTTP_PORT = 8889
         const val DEFAULT_UDP_PORT = AudioStreamProtocol.DEFAULT_UDP_PORT
 
-        // ~1 s of consecutive silent 20 ms chunks while receiving means the
-        // source app is delivering silence (blocked capture), not a pause.
-        const val SILENT_CHUNKS_TO_REPORT = 50
+        // ~200 ms of consecutive silent 20 ms chunks while receiving means the
+        // source app paused/stopped (or is delivering blocked-capture silence):
+        // report it and flush buffered audio for a prompt stop.
+        const val SILENT_CHUNKS_TO_REPORT = 10
 
         fun detectLocalIpv4Addresses(): List<String> {
             val results = mutableListOf<String>()

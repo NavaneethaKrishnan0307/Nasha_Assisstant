@@ -369,6 +369,9 @@ class CloudflareAudioReceiverClient(
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             } catch (_: Throwable) {}
 
+            var consecutiveSilentChunks = 0
+            var flushedForSilence = false
+            var resumePrebufferChunks = prebufferChunks.coerceAtLeast(1)
             try {
                 while (isActive && active.get()) {
                     if (!wsOpen.get()) {
@@ -391,7 +394,7 @@ class CloudflareAudioReceiverClient(
                     }
 
                     if (prebuffering.get()) {
-                        if (jitterQueue.size() >= prebufferChunks.coerceAtLeast(1)) {
+                        if (jitterQueue.size() >= resumePrebufferChunks.coerceAtLeast(1)) {
                             prebuffering.set(false)
                         } else {
                             playing.set(false)
@@ -406,13 +409,36 @@ class CloudflareAudioReceiverClient(
                     val chunk = jitterQueue.poll(timeoutMs = 300L)
                     if (chunk != null) {
                         if (chunk.pcmBytes.isNotEmpty()) {
-                            sink.configure(chunk.sampleRateHz, chunk.channels)
-                            sink.writePcm(chunk.pcmBytes)
-                            playing.set(true)
-                            if (latestStatus != ReceiverStatus.PLAYING) {
-                                latestStatus = ReceiverStatus.PLAYING
-                                latestMessage = "Playing audio from Mobile 1 (${chunk.sampleRateHz / 1000} kHz Mono PCM)"
-                                emitState()
+                            if (chunk.isSilent) {
+                                // Source stopped/paused: flush buffered audio so the
+                                // stop is heard promptly instead of after the whole
+                                // jitter+speaker buffer drains. Silent chunks are
+                                // not written to the speaker at all.
+                                playing.set(false)
+                                consecutiveSilentChunks++
+                                if (consecutiveSilentChunks >= 2 && !flushedForSilence) {
+                                    flushedForSilence = true
+                                    sink.flushSilence()
+                                    jitterQueue.clear()
+                                    prebuffering.set(true)
+                                    // Warm path: resume quickly on next start;
+                                    // a network stall (below) restores full safety.
+                                    resumePrebufferChunks = 2
+                                    latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                                    latestMessage = "Source silent — waiting for playback to resume..."
+                                    emitState()
+                                }
+                            } else {
+                                consecutiveSilentChunks = 0
+                                flushedForSilence = false
+                                sink.configure(chunk.sampleRateHz, chunk.channels)
+                                sink.writePcm(chunk.pcmBytes)
+                                playing.set(true)
+                                if (latestStatus != ReceiverStatus.PLAYING) {
+                                    latestStatus = ReceiverStatus.PLAYING
+                                    latestMessage = "Playing audio from Mobile 1 (${chunk.sampleRateHz / 1000} kHz Mono PCM)"
+                                    emitState()
+                                }
                             }
                         }
                     } else if (receiving.get()) {
@@ -421,6 +447,8 @@ class CloudflareAudioReceiverClient(
                         }
                         playing.set(false)
                         prebuffering.set(true)
+                        // Network stall (not a source stop): restore full buffer.
+                        resumePrebufferChunks = prebufferChunks.coerceAtLeast(1)
                         latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                         emitState()
                     }

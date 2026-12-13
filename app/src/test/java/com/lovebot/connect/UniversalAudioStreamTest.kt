@@ -844,6 +844,97 @@ class UniversalAudioStreamTest {
     }
 
     @Test
+    fun cloudflareReceiver_flushesBufferedAudioOnSourceSilence() {
+        val server = MockWebServer()
+        val flushLatch = CountDownLatch(1)
+        val flushCount = AtomicInteger(0)
+        val writtenChunks = AtomicInteger(0)
+
+        fun relayPacket(seq: Long, silent: Boolean): ByteArray {
+            val payload = if (silent) ByteArray(9600) else ByteArray(9600) { idx -> (idx % 90).toByte() }
+            return AudioStreamProtocol.buildRelayPacket(
+                sequenceNumber = seq,
+                timestampMs = seq * 100L,
+                sampleRateHz = 48000,
+                channels = 1,
+                bitDepth = 16,
+                pcmPayload = payload,
+                packetType = if (silent) AudioStreamProtocol.RELAY_TYPE_SILENCE_FRAME else AudioStreamProtocol.RELAY_TYPE_AUDIO_PCM,
+                isSilent = silent,
+                isSyncMarker = seq == 0L
+            )
+        }
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/audio/pair" -> MockResponse().setResponseCode(200).setBody(
+                        """{"ok":true,"deviceId":"lovebot-phone-01","pairingCode":"K9M4PQ","pairingExpiresAt":${System.currentTimeMillis() + 600000},"paired":true}"""
+                    )
+                    "/audio/session/join" -> MockResponse().setResponseCode(200).setBody(
+                        """{"ok":true,"hasActiveSession":true,"sessionId":"sess-rx-1","deviceId":"lovebot-phone-01","wsPath":"/audio/connect","wsTicket":"rx-ticket-abc","ticketExpiresAt":${System.currentTimeMillis() + 120000},"expiresAt":${System.currentTimeMillis() + 1800000},"audioFormat":{"sampleRate":48000,"channels":1,"bitsPerSample":16,"packetMs":100}}"""
+                    )
+                    "/audio/connect" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("""{"type":"format_negotiation","sampleRate":48000,"channels":1,"bitsPerSample":16,"packetMs":100}""")
+                            webSocket.send(ByteString.of(*relayPacket(0L, silent = false)))
+                            webSocket.send(ByteString.of(*relayPacket(1L, silent = false)))
+                            webSocket.send(ByteString.of(*relayPacket(2L, silent = true)))
+                            webSocket.send(ByteString.of(*relayPacket(3L, silent = true)))
+                        }
+                    })
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        val fakeSink = object : ReceiverPcmSink {
+            override fun configure(sampleRateHz: Int, channels: Int) {}
+            override fun writePcm(pcmBytes: ByteArray) { writtenChunks.incrementAndGet() }
+            override fun flushSilence() {
+                flushCount.incrementAndGet()
+                flushLatch.countDown()
+            }
+            override fun release() {}
+        }
+
+        val client = CloudflareAudioReceiverClient(
+            baseUrl = server.url("/").toString().trimEnd('/'),
+            sinkFactory = { fakeSink }
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val states = CopyOnWriteArrayList<PhoneReceiverState>()
+
+        try {
+            val reg = client.registerForPairingCode(deviceId = "lovebot-phone-01", deviceToken = "rx-secret-token-1234567890123456")
+            assertTrue(reg is RelayApiResult.Success)
+            client.startListening(
+                scope = scope,
+                deviceId = "lovebot-phone-01",
+                deviceToken = "rx-secret-token-1234567890123456",
+                prebufferChunks = 2
+            ) { states.add(it) }
+
+            assertTrue("Receiver must flush buffered audio when source goes silent", flushLatch.await(8, TimeUnit.SECONDS))
+            val deadline = System.currentTimeMillis() + 5000L
+            var silentState: PhoneReceiverState? = null
+            while (System.currentTimeMillis() < deadline) {
+                silentState = states.lastOrNull { it.statusMessage.contains("Source silent") }
+                if (silentState != null) break
+                Thread.sleep(25L)
+            }
+            assertNotNull("Receiver must report source-silent state", silentState)
+            assertFalse("Receiver must not claim playing after source stop", silentState!!.playingAudio)
+            assertTrue("Non-silent packets before the stop must have been written", writtenChunks.get() >= 2)
+        } finally {
+            client.stopListening()
+            scope.cancel()
+            try { server.shutdown() } catch (_: Exception) {}
+        }
+    }
+
+    @Test
     fun esp32CloudflareFirmware_usesTlsVerificationPsramMax98357AAndNoBluetooth() {
         val ino = Esp32AudioReceiverFirmware.CLOUDFLARE_RELAY_INO
         assertTrue(ino.contains("setCACert(CLOUDFLARE_ROOT_CA)"))
