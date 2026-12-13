@@ -426,7 +426,9 @@ class CloudflareAudioRelayClient(
                                 }
                                 "receiver_telemetry" -> {
                                     receiverReady.set(true)
-                                    val err = msg.optString("error", "").takeIf { it.isNotBlank() }
+                                    // org.json optString returns the literal string
+                                    // "null" for a JSON null value — never surface it.
+                                    val err = msg.optString("error", "").takeIf { it.isNotBlank() && it != "null" }
                                     latestOutput = LoveBotAudioOutputStatus(
                                         connected = true,
                                         receiving = msg.optBoolean("receiving", false),
@@ -705,9 +707,10 @@ class CloudflareAudioRelayClient(
                 }
                 if (!resp.isSuccessful || !json.optBoolean("ok", resp.isSuccessful)) {
                     val code = json.optString("error", "HTTP_${resp.code}")
-                    val msg = json.optString("message", "").ifBlank {
-                        resp.message.ifBlank { "Request failed (${resp.code})" }
-                    }
+                    val msg = json.optString("message", "")
+                        .takeIf { it.isNotBlank() && it != "null" }
+                        ?: resp.message.takeIf { it.isNotBlank() && it != "null" }
+                        ?: "Request failed (${resp.code})"
                     RelayApiResult.Error(code = code, message = msg, httpStatus = resp.code)
                 } else {
                     RelayApiResult.Success(mapper(json))

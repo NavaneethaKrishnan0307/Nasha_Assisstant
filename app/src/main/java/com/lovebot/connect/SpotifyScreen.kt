@@ -1006,7 +1006,7 @@ fun SpotifyScreen(
                     }
                 }
 
-                if (!state.errorMessage.isNullOrBlank()) {
+                if (!state.errorMessage.isNullOrBlank() && state.errorMessage != "null") {
                     Spacer(modifier = Modifier.height(10.dp))
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -1355,7 +1355,7 @@ fun SpotifyScreen(
                     }
                 }
 
-                if (!receiverState.errorMessage.isNullOrBlank()) {
+                if (!receiverState.errorMessage.isNullOrBlank() && receiverState.errorMessage != "null") {
                     Spacer(modifier = Modifier.height(10.dp))
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -1731,7 +1731,7 @@ fun SpotifyScreen(
                     }
                 }
 
-                if (!localRxState.errorMessage.isNullOrBlank()) {
+                if (!localRxState.errorMessage.isNullOrBlank() && localRxState.errorMessage != "null") {
                     Spacer(modifier = Modifier.height(10.dp))
                     Surface(
                         shape = RoundedCornerShape(12.dp),
