@@ -571,6 +571,17 @@ class CloudflareAudioRelayClient(
                     backoffMs = (backoffMs * 2).coerceAtMost(8000L)
                 }
             } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                // Never escape the coroutine with an uncaught exception:
+                // that crashes the whole app. Surface it as telemetry instead.
+                if (active.get()) {
+                    latestError = e.message ?: "Relay streaming failed"
+                    latestWifiStatus = WifiConnectionStatus.RECONNECTING
+                    try {
+                        emit(latestError ?: "Relay streaming failed")
+                    } catch (_: Exception) {
+                    }
+                }
             } finally {
                 wsOpen.set(false)
                 activeSocketRef.getAndSet(null)?.let { sock ->

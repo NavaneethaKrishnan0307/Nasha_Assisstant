@@ -272,6 +272,17 @@ class WifiAudioStreamer(
                 }
             } catch (_: CancellationException) {
                 // Normal stop
+            } catch (e: Exception) {
+                // Never escape with an uncaught exception (app crash):
+                // surface the failure via telemetry/state instead.
+                latestWifiStatus = WifiConnectionStatus.ERROR
+                latestOutput = latestOutput.copy(
+                    connected = false,
+                    receiving = false,
+                    playing = false,
+                    errorMessage = e.message ?: "Wi-Fi streaming failed"
+                )
+                emit(latestOutput.errorMessage ?: "Wi-Fi streaming failed")
             } finally {
                 try {
                     socket?.close()

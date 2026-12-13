@@ -443,7 +443,22 @@ object UniversalAudioCaptureManager {
             putExtra(UniversalAudioCaptureService.EXTRA_HOST, current.espHost)
             putExtra(UniversalAudioCaptureService.EXTRA_SAMPLE_RATE, current.sampleRateHz)
         }
-        ContextCompat.startForegroundService(context, serviceIntent)
+        try {
+            ContextCompat.startForegroundService(context, serviceIntent)
+        } catch (e: Exception) {
+            // e.g. ForegroundServiceStartNotAllowedException on strict OEMs:
+            // surface as a UI error instead of crashing from the consent callback.
+            clearPendingProjection()
+            _state.update {
+                it.copy(
+                    projectionConsentGranted = false,
+                    streamingStatus = StreamingStatus.ERROR,
+                    wifiStatus = WifiConnectionStatus.DISCONNECTED,
+                    errorMessage = e.message ?: "Could not start audio capture service",
+                    statusMessage = "Could not start audio capture service."
+                )
+            }
+        }
     }
 
     fun consumePendingProjection(): Pair<Int, Intent>? {

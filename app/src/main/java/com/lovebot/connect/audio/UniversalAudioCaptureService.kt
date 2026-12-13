@@ -118,16 +118,25 @@ class UniversalAudioCaptureService : Service() {
                     AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS
                 ).coerceIn(AudioStreamProtocol.MIN_RELAY_PACKET_MS, AudioStreamProtocol.MAX_RELAY_PACKET_MS)
 
-                startCaptureSession(
-                    transportMode = transportMode,
-                    relayUrl = intent.getStringExtra(EXTRA_RELAY_URL) ?: CloudflareAudioRelayClient.DEFAULT_BASE_URL,
-                    profileId = intent.getStringExtra(EXTRA_PROFILE_ID) ?: "",
-                    deviceSecret = intent.getStringExtra(EXTRA_DEVICE_SECRET) ?: "",
-                    deviceId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: "",
-                    localHost = intent.getStringExtra(EXTRA_HOST) ?: UniversalAudioCaptureManager.state.value.espHost,
-                    targetSampleRateHz = targetSampleRate,
-                    packetMs = packetMs
-                )
+                try {
+                    startCaptureSession(
+                        transportMode = transportMode,
+                        relayUrl = intent.getStringExtra(EXTRA_RELAY_URL) ?: CloudflareAudioRelayClient.DEFAULT_BASE_URL,
+                        profileId = intent.getStringExtra(EXTRA_PROFILE_ID) ?: "",
+                        deviceSecret = intent.getStringExtra(EXTRA_DEVICE_SECRET) ?: "",
+                        deviceId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: "",
+                        localHost = intent.getStringExtra(EXTRA_HOST) ?: UniversalAudioCaptureManager.state.value.espHost,
+                        targetSampleRateHz = targetSampleRate,
+                        packetMs = packetMs
+                    )
+                } catch (e: Exception) {
+                    // Any startup failure must become a UI error, not a crash.
+                    stopAllAndFinish(
+                        finalStatus = StreamingStatus.ERROR,
+                        statusMessage = "Audio capture failed to start.",
+                        errorMessage = e.message
+                    )
+                }
                 return START_NOT_STICKY
             }
         }
@@ -384,7 +393,12 @@ class UniversalAudioCaptureService : Service() {
         }
 
         captureJob = serviceScope.launch(Dispatchers.IO) {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            } catch (_: Throwable) {
+                // Priority is an optimisation only; some devices throw
+                // SecurityException here. Never let it crash capture start.
+            }
             val readSliceMs = 20
             val chunkSamplesIn = (captureRateHz * readSliceMs) / 1000
             val readBufferSize = chunkSamplesIn * captureChannels * 2
@@ -637,9 +651,15 @@ class UniversalAudioCaptureService : Service() {
         } catch (_: Exception) {}
         mediaProjection = null
 
-        relayClient?.stopStreaming(audioQueue)
+        try {
+            relayClient?.stopStreaming(audioQueue)
+        } catch (_: Exception) {
+        }
         relayClient = null
-        wifiStreamer.stop(audioQueue)
+        try {
+            wifiStreamer.stop(audioQueue)
+        } catch (_: Exception) {
+        }
         audioQueue.clear()
     }
 
