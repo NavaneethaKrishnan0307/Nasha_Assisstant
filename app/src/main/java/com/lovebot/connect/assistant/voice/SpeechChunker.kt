@@ -124,6 +124,15 @@ class SpeechChunker(
                     (!flushAll || hasLaterStrongTerminator(text, i + 1))
 
                 if (isTerminated && !belowSubsequentMinimum && (candidateLen >= minRequired || flushAll)) {
+                    // Cap the very first chunk even when deltas arrive in one
+                    // burst and the first sentence is long: synthesizing a
+                    // 78-char opening sentence delays first audio by seconds,
+                    // while a ~30-48 char opening chunk syntheses far faster
+                    // and remaining text follows in later chunks.
+                    if (!hasEmittedFirstChunk && !flushAll && candidateLen > 48) {
+                        val capEnd = findFirstChunkCapEnd(text)
+                        if (capEnd > 0) return capEnd
+                    }
                     var end = i + 1
                     while (end < len && text[end] in charArrayOf('"', '\'', ')', '」', '』', ' ', '\t')) {
                         if (text[end] == ' ' || text[end] == '\t') {
@@ -185,6 +194,23 @@ class SpeechChunker(
             return len
         }
         return -1
+    }
+
+    private fun findFirstChunkCapEnd(text: String): Int {
+        val limit = minOf(text.length, 48)
+        var clauseEnd = -1
+        for (j in 0 until limit) {
+            val ch = text[j]
+            if (!isClauseBoundary(ch)) continue
+            val nextChar = if (j + 1 < text.length) text[j + 1] else null
+            val ready = nextChar != null &&
+                (nextChar.isWhitespace() || isImmediateClause(ch)) &&
+                !(ch == ',' && j > 0 && text[j - 1].isDigit() && nextChar.isDigit())
+            if (j + 1 >= 14 && ready) clauseEnd = j + 1
+        }
+        if (clauseEnd > 0) return clauseEnd
+        val spaceAt = text.substring(0, limit).lastIndexOf(' ')
+        return if (spaceAt >= 20) spaceAt + 1 else -1
     }
 
     private fun hasLaterStrongTerminator(text: String, fromIndex: Int): Boolean {

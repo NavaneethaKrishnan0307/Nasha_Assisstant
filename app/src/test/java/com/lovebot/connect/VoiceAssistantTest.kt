@@ -824,6 +824,22 @@ class VoiceAssistantTest {
     }
 
     @Test
+    fun speechChunker_capsLongFirstSentenceForFastFirstAudio() {
+        val longSentence = "I went to the market yesterday morning to buy fresh vegetables for dinner tonight."
+        val chunker = SpeechChunker()
+        val first = chunker.append(longSentence)
+        assertTrue("first chunk must emit immediately, got $first", first.isNotEmpty())
+        assertTrue(
+            "first chunk must be capped at 48 chars for fast synth, got ${first[0].length}: ${first[0]}",
+            first[0].length <= 48
+        )
+        assertTrue(first[0].startsWith("I went to the market"))
+
+        val all = (first + chunker.flush()).joinToString(" ")
+        assertEquals(longSentence, all)
+    }
+
+    @Test
     fun apiService_sendMessageStreamingParsesSseDeltasAndDoneWithLanguageParams() = runTest {
         val server = MockWebServer()
         val sseBody = buildString {

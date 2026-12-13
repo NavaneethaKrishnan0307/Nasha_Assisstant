@@ -403,12 +403,12 @@ class DynamicVoiceTtsClient(
                                 err.message ?: "Dynamic voice synthesis failed."
                             )
                         }
-                        if (chunkIndex == 0) {
+                        run {
                             val now = System.currentTimeMillis()
-                            firstSynthDoneMs.compareAndSet(-1L, now)
+                            if (chunkIndex == 0) firstSynthDoneMs.compareAndSet(-1L, now)
                             safeTimingLog(
-                                "chunk0_synth_done synthMs=${now - synthStart} " +
-                                    "sinceSessionMs=${now - sessionStartMs} chars=${cleaned.length} voice=${settings.selectedVoiceId}"
+                                "chunk${chunkIndex}_synth_done synthMs=${now - synthStart} " +
+                                    "sinceSessionMs=${now - sessionStartMs} chars=${cleaned.length} voice=${settings.selectedVoiceId} local=${payload.synthesizedLocally}"
                             )
                         }
                         chunkIndex++

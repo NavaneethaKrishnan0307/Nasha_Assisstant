@@ -153,8 +153,12 @@ class SherpaOnnxKokoroEngine(
         offlineTts = null
         loadedRootPath = ""
 
+        // Kokoro-82M generation is the latency bottleneck for streaming speech:
+        // measured synth ran slower than realtime with only 2-4 threads, so
+        // every chunk finished after the previous one stopped playing (audible
+        // gaps). Allow up to 8 intra-op threads on modern 8-core chipsets.
         val cpuThreads = Runtime.getRuntime().availableProcessors()
-            .coerceIn(2, 4)
+            .coerceIn(4, 8)
 
         val initLexicon = resolveInitLexicon(paths)
 
