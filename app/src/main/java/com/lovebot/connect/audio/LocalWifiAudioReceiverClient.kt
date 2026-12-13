@@ -574,10 +574,11 @@ class LocalWifiAudioReceiverClient(
         const val DEFAULT_HTTP_PORT = 8889
         const val DEFAULT_UDP_PORT = AudioStreamProtocol.DEFAULT_UDP_PORT
 
-        // ~200 ms of consecutive silent 20 ms chunks while receiving means the
+        // ~300 ms of consecutive silent 20 ms chunks while receiving means the
         // source app paused/stopped (or is delivering blocked-capture silence):
-        // report it and flush buffered audio for a prompt stop.
-        const val SILENT_CHUNKS_TO_REPORT = 10
+        // report it and flush buffered audio for a prompt stop. Shorter
+        // thresholds false-flushed on brief quiet moments in music.
+        const val SILENT_CHUNKS_TO_REPORT = 15
 
         fun detectLocalIpv4Addresses(): List<String> {
             val results = mutableListOf<String>()

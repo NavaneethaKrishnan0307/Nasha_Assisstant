@@ -411,8 +411,6 @@ class UniversalAudioCaptureService : Service() {
             val accumulator = ByteArrayOutputStream(targetPacketBytes * 2)
             val silentThresholdChunks = (2500 / effectiveChunkMs).coerceAtLeast(10)
             var silentChunksDuringPlayback = 0
-            var consecutiveSilentSlices = 0
-            var silenceControlSent = false
 
             try {
                 record.startRecording()
@@ -451,22 +449,6 @@ class UniversalAudioCaptureService : Service() {
                         targetSampleRateHz = targetSampleRateHz
                     )
                     if (monoPcm.isEmpty()) continue
-
-                    // Capture-time silence detection (20 ms slices): signal the
-                    // relay receiver immediately on the audio->silence transition
-                    // instead of waiting for a full packet + send-loop poll.
-                    if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
-                        if (AudioStreamProtocol.analyzePcm16(monoPcm).isSilent) {
-                            consecutiveSilentSlices++
-                            if (consecutiveSilentSlices >= 2 && !silenceControlSent) {
-                                silenceControlSent = true
-                                relayClient?.sendSourceSilenceControl()
-                            }
-                        } else {
-                            consecutiveSilentSlices = 0
-                            silenceControlSent = false
-                        }
-                    }
 
                     accumulator.write(monoPcm)
                     if (accumulator.size() < targetPacketBytes) {

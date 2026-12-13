@@ -321,7 +321,8 @@ class CloudflareAudioRelayClient(
             var backoffMs = 1000L
             var needSyncMarker = true
             var lastPingAt = 0L
-            var lastChunkSilent: Boolean? = null
+            var consecutiveSilentPackets = 0
+            var sourceSilenceControlSent = false
 
             try {
                 while (isActive && active.get()) {
@@ -535,15 +536,22 @@ class CloudflareAudioRelayClient(
                         val chunk = queue.poll(timeoutMs = 50L) ?: continue
                         if (!wsOpen.get()) continue
 
-                        // Out-of-band stop signal: tell the receiver to flush its
-                        // buffered audio NOW instead of playing out the whole
-                        // jitter buffer before it reaches the silent packets.
-                        if (chunk.isSilent && lastChunkSilent == false) {
-                            socket.send(JSONObject().apply {
-                                put("type", "source_silence")
-                            }.toString())
+                        // Out-of-band stop signal, but only after ~300 ms of
+                        // SUSTAINED silence (3 packets at 100 ms): brief quiet
+                        // moments in music must not flush/clear the receiver
+                        // queue (that caused audible gaps/cracks).
+                        if (chunk.isSilent) {
+                            consecutiveSilentPackets++
+                            if (consecutiveSilentPackets >= 3 && !sourceSilenceControlSent) {
+                                sourceSilenceControlSent = true
+                                socket.send(JSONObject().apply {
+                                    put("type", "source_silence")
+                                }.toString())
+                            }
+                        } else {
+                            consecutiveSilentPackets = 0
+                            sourceSilenceControlSent = false
                         }
-                        lastChunkSilent = chunk.isSilent
 
                         // Backpressure guard: prevent OkHttp WebSocket send queue from bloating
                         if (socket.queueSize() > MAX_WS_QUEUE_BYTES) {

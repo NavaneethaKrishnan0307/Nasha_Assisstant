@@ -568,17 +568,20 @@ class UniversalAudioStreamTest {
                 serverControlMessages.any { it.contains("format_negotiation") && it.contains("48000") }
             )
 
-            // Audio -> silence transition must emit the out-of-band
-            // source_silence control frame so the receiver can flush promptly.
-            queue.offer(
-                AudioStreamProtocol.PcmChunk(
-                    pcmBytes = ByteArray(9600),
-                    sampleRateHz = 48000,
-                    channels = 1,
-                    timestampMs = System.currentTimeMillis(),
-                    isSilent = true
+            // Sustained silence (~300 ms = 3 packets) must emit the out-of-band
+            // source_silence control frame so the receiver can flush promptly,
+            // while brief quiet moments must not.
+            repeat(3) {
+                queue.offer(
+                    AudioStreamProtocol.PcmChunk(
+                        pcmBytes = ByteArray(9600),
+                        sampleRateHz = 48000,
+                        channels = 1,
+                        timestampMs = System.currentTimeMillis(),
+                        isSilent = true
+                    )
                 )
-            )
+            }
             val silenceDeadline = System.currentTimeMillis() + 5000L
             var sawSourceSilence = false
             while (System.currentTimeMillis() < silenceDeadline && !sawSourceSilence) {
@@ -900,6 +903,7 @@ class UniversalAudioStreamTest {
                             webSocket.send(ByteString.of(*relayPacket(1L, silent = false)))
                             webSocket.send(ByteString.of(*relayPacket(2L, silent = true)))
                             webSocket.send(ByteString.of(*relayPacket(3L, silent = true)))
+                            webSocket.send(ByteString.of(*relayPacket(4L, silent = true)))
                         }
                     })
                     else -> MockResponse().setResponseCode(404)

@@ -303,12 +303,12 @@ class CloudflareAudioReceiverClient(
         deviceId: String,
         deviceToken: String,
         deviceName: String = "LoveBot Phone Receiver",
-        // Internet relay jitter needs a deeper buffer than LAN: 4 packets at
-        // 100 ms = ~400 ms prebuffer (800 ms at 200 ms) absorbs Cloudflare/
-        // mobile-network arrival jitter that otherwise caused constant
-        // underrun/rebuffer gaps with the previous 2-packet prebuffer, while
-        // keeping end-to-end delay lower than a 6-packet buffer.
-        prebufferChunks: Int = 4,
+        // Internet relay jitter needs a deeper buffer than LAN: 6 packets at
+        // 100 ms = ~600 ms prebuffer (1.2 s at 200 ms) absorbs Cloudflare/
+        // mobile-network arrival jitter. This is the configuration verified
+        // crack-free on real phones; prompt stop is handled by the
+        // source_silence flush, not by shrinking this buffer.
+        prebufferChunks: Int = 6,
         onStateUpdate: (PhoneReceiverState) -> Unit
     ) {
         stopListening()
@@ -421,7 +421,7 @@ class CloudflareAudioReceiverClient(
                                 // not written to the speaker at all.
                                 playing.set(false)
                                 consecutiveSilentChunks++
-                                if (consecutiveSilentChunks >= 2 && !flushedForSilence) {
+                                if (consecutiveSilentChunks >= 3 && !flushedForSilence) {
                                     flushedForSilence = true
                                     sink.flushSilence()
                                     jitterQueue.clear()
