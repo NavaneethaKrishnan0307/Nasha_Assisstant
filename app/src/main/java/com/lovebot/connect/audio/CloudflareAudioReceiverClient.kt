@@ -87,8 +87,11 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
         release()
         val channelMask = if (safeCh == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-            .coerceAtLeast(safeRate * safeCh * 2 / 5)
-        val bufBytes = maxOf(minBuf * 2, (safeRate * safeCh * 2 * 4) / 10)
+        // ~120 ms of AudioTrack buffering (was ~400 ms): WRITE_BLOCKING keeps
+        // this buffer near-full in steady state, so its size is pure playout
+        // delay. The jitter queue + poll timeout handle network smoothing.
+        val targetBuf = (safeRate * safeCh * 2 * 12) / 100
+        val bufBytes = maxOf(minBuf * 2, targetBuf)
 
         val audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
@@ -298,11 +301,12 @@ class CloudflareAudioReceiverClient(
         deviceId: String,
         deviceToken: String,
         deviceName: String = "LoveBot Phone Receiver",
-        // Internet relay jitter needs a deeper buffer than LAN: 6 packets at
-        // 100 ms = ~600 ms prebuffer (1.2 s at 200 ms) absorbs Cloudflare/
+        // Internet relay jitter needs a deeper buffer than LAN: 4 packets at
+        // 100 ms = ~400 ms prebuffer (800 ms at 200 ms) absorbs Cloudflare/
         // mobile-network arrival jitter that otherwise caused constant
-        // underrun/rebuffer gaps with the previous 2-packet prebuffer.
-        prebufferChunks: Int = 6,
+        // underrun/rebuffer gaps with the previous 2-packet prebuffer, while
+        // keeping end-to-end delay lower than a 6-packet buffer.
+        prebufferChunks: Int = 4,
         onStateUpdate: (PhoneReceiverState) -> Unit
     ) {
         stopListening()
