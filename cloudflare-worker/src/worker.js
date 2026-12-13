@@ -11,6 +11,7 @@ import {
 } from "./preferenceStore.js";
 import {
   buildFallbackToolArgs,
+  buildPersonaInstruction,
   classifyUnifiedIntent,
   detectClearTier2ToolNames,
   matchBasicTools,
@@ -288,11 +289,12 @@ export function createWorkerHandler({
               {
                 role: "system",
                 content:
-                  `You are LoveBot, a friendly tiny AI companion. ${langInstruction || "Reply concisely in plain spoken English"} (1-3 short sentences, no emojis or markdown).`
+                  `${buildPersonaInstruction({ personality: parsedBody?.personality, botName: parsedBody?.botName, userNickname: parsedBody?.userNickname })} ${langInstruction || "Reply concisely in plain spoken English"} (1-3 short sentences, no emojis or markdown).`
               },
               { role: "user", content: msgText }
             ],
-            max_tokens: 180
+            max_tokens: 180,
+            temperature: 0.6
           });
           const replyText = cleanReplyText(String(aiResp?.response || aiResp?.text || "").trim());
           if (!replyText) {
@@ -1193,6 +1195,9 @@ export function createWorkerHandler({
           : [];
       const history = sanitizeConversationHistory(rawHistory);
       const memory = typeof body.memory === "string" ? body.memory.trim() : "";
+      const personality = typeof body.personality === "string" ? body.personality.trim().slice(0, 32) : "";
+      const botName = typeof body.botName === "string" ? body.botName.trim().slice(0, 32) : "";
+      const userNickname = typeof body.userNickname === "string" ? body.userNickname.trim().slice(0, 32) : "";
       const profileId = normalizeProfileId(
         body.profileId || request.headers.get("X-LoveBot-Profile-Id") || "default"
       );
@@ -1256,6 +1261,7 @@ export function createWorkerHandler({
           history,
           memory,
           profileId,
+          personality,
           language: langConfig.tag,
           matchedBasicToolNames,
           matchedLifestyleToolNames,
@@ -1375,6 +1381,7 @@ export function createWorkerHandler({
               history,
               memory,
               profileId,
+              personality,
               language: langConfig.tag,
               matchedBasicToolNames,
               matchedLifestyleToolNames,
@@ -1437,6 +1444,9 @@ export function createWorkerHandler({
                   history,
                   memory,
                   profileId,
+                  personality,
+                  botName,
+                  userNickname,
                   language: langConfig.name,
                   languageTag: langConfig.tag,
                   preferenceStore: activePreferenceStore,
@@ -1498,6 +1508,9 @@ export function createWorkerHandler({
           history,
           memory,
           profileId,
+          personality,
+          botName,
+          userNickname,
           language: langConfig.name,
           languageTag: langConfig.tag,
           preferenceStore: activePreferenceStore,
