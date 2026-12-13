@@ -46,6 +46,22 @@ Audio bytes are **never stored** in Durable Object SQLite or Workers KV.
 - **Short-lived WebSocket Tickets**: `POST /audio/session/create` and `POST /audio/session/join` issue 120-second HMAC-SHA256 signed tickets (`AUDIO_RELAY_TOKEN_SECRET`) passed in `Authorization: Bearer <wsTicket>` during the WSS upgrade.
 - **Verified TLS**: ESP32-S3 uses `WiFiClientSecure.setCACert(CLOUDFLARE_ROOT_CA)` and `WebSocketsClient.beginSslWithCA(...)` (ISRG Root X1) — never `setInsecure()`.
 
+## 2b. Session & Daily Limits (Free-plan guard)
+
+Constants in `cloudflare-worker/src/audioRelayDO.js` (`AUDIO_RELAY_CONSTANTS`):
+
+- **Per-session limit: 30 minutes** (`MAX_SESSION_DURATION_SEC`). At expiry the
+  session Durable Object alarm closes the sockets with `SESSION_EXPIRED`.
+  The Android transmitter now treats this as *renewable*: it drops the socket
+  and automatically creates a fresh session (brief gap, song keeps playing on
+  Mobile 1). The receiver resumes polling and rejoins the new session.
+- **Daily limit: 4 hours/day per profile** (`DAILY_SESSION_QUOTA_SEC`, max 40
+  sessions/day). Usage is keyed by UTC date (`usage_daily`), so the allowance
+  resets at **00:00 UTC (05:30 IST)**. Once exhausted, session creation
+  returns `429 QUOTA_EXCEEDED` and streaming stops until the reset.
+- The last session of the day is shortened to the remaining daily seconds.
+- LAN / PC-sender streaming is unaffected by these relay limits.
+
 ---
 
 ## 3. Cloudflare Worker Deployment Instructions
