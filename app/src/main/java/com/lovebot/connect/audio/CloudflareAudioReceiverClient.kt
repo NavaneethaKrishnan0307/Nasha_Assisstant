@@ -298,12 +298,16 @@ class CloudflareAudioReceiverClient(
         deviceId: String,
         deviceToken: String,
         deviceName: String = "LoveBot Phone Receiver",
-        prebufferChunks: Int = 2,
+        // Internet relay jitter needs a deeper buffer than LAN: 6 packets at
+        // 100 ms = ~600 ms prebuffer (1.2 s at 200 ms) absorbs Cloudflare/
+        // mobile-network arrival jitter that otherwise caused constant
+        // underrun/rebuffer gaps with the previous 2-packet prebuffer.
+        prebufferChunks: Int = 6,
         onStateUpdate: (PhoneReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 16)
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 64)
         val sink = sinkFactory()
         val cleanBase = normalizeHttpBase(baseUrl)
 
@@ -392,7 +396,10 @@ class CloudflareAudioReceiverClient(
                         }
                     }
 
-                    val chunk = jitterQueue.poll(timeoutMs = 80L)
+                    // Poll timeout must exceed the packet interval (100-200 ms):
+                    // the previous 80 ms timeout declared an underrun on almost
+                    // every normally-timed packet gap, causing crackle/gaps.
+                    val chunk = jitterQueue.poll(timeoutMs = 300L)
                     if (chunk != null) {
                         if (chunk.pcmBytes.isNotEmpty()) {
                             sink.configure(chunk.sampleRateHz, chunk.channels)
