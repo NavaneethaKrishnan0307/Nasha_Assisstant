@@ -550,7 +550,7 @@ test("VOICE_SYSTEM_PROMPT, sanitizeConversationHistory, tool schemas, and isQuot
   assert.equal(managePref.parameters.properties.action.type, "string");
   assert.equal(managePref.parameters.properties.confirmed.type, "boolean");
 
-  // sanitizeConversationHistory keeps max 6 turns, removes empty/tool dumps, truncates bloat
+  // sanitizeConversationHistory keeps max 12 turns (matches Android MAX_HISTORY_TURNS), removes empty/tool dumps, truncates bloat
   const noisyHistory = [
     { role: "user", content: "   " },
     { role: "tool", name: "getWeather", content: '{"ok":true}' },
@@ -566,9 +566,9 @@ test("VOICE_SYSTEM_PROMPT, sanitizeConversationHistory, tool schemas, and isQuot
     { role: "user", content: "Turn 4 " + "x".repeat(3000) }
   ];
   const sanitized = sanitizeConversationHistory(noisyHistory);
-  assert.equal(sanitized.length, 6);
-  assert.equal(sanitized[0].content, "Reply 1");
-  assert.equal(sanitized[5].content.length, 600);
+  assert.equal(sanitized.length, 7);
+  assert.equal(sanitized[0].content, "Turn 1");
+  assert.equal(sanitized[6].content.length, 600);
   assert.equal(sanitized.some((m) => m.role === "tool" || m.content.includes("<|tool_call>")), false);
 
   // isQuotaLimitError distinguishes 4006 quota from 401 auth / 503 transient errors

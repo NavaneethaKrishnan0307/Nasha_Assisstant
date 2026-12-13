@@ -1630,7 +1630,7 @@ function isRawToolDumpContent(content) {
   return false;
 }
 
-export function sanitizeConversationHistory(history = [], maxTurns = 6) {
+export function sanitizeConversationHistory(history = [], maxTurns = 12) {
   if (!Array.isArray(history) || history.length === 0) return [];
   const cleaned = [];
   for (const item of history) {
