@@ -321,6 +321,7 @@ class CloudflareAudioRelayClient(
             var backoffMs = 1000L
             var needSyncMarker = true
             var lastPingAt = 0L
+            var lastChunkSilent: Boolean? = null
 
             try {
                 while (isActive && active.get()) {
@@ -533,6 +534,16 @@ class CloudflareAudioRelayClient(
 
                         val chunk = queue.poll(timeoutMs = 50L) ?: continue
                         if (!wsOpen.get()) continue
+
+                        // Out-of-band stop signal: tell the receiver to flush its
+                        // buffered audio NOW instead of playing out the whole
+                        // jitter buffer before it reaches the silent packets.
+                        if (chunk.isSilent && lastChunkSilent == false) {
+                            socket.send(JSONObject().apply {
+                                put("type", "source_silence")
+                            }.toString())
+                        }
+                        lastChunkSilent = chunk.isSilent
 
                         // Backpressure guard: prevent OkHttp WebSocket send queue from bloating
                         if (socket.queueSize() > MAX_WS_QUEUE_BYTES) {

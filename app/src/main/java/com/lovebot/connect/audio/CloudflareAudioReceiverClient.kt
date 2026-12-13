@@ -616,6 +616,18 @@ class CloudflareAudioReceiverClient(
                                     latestMessage = json.optString("reason", "Stream stopped by Mobile 1")
                                     wsClosed.set(true)
                                 }
+                                "source_silence" -> {
+                                    // Transmitter detected the source stopped/paused and
+                                    // signalled out-of-band: flush buffered audio NOW
+                                    // instead of playing through the jitter queue.
+                                    playing.set(false)
+                                    prebuffering.set(true)
+                                    jitterQueue.clear()
+                                    sink.flushSilence()
+                                    latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                                    latestMessage = "Source paused — waiting for playback to resume..."
+                                    emitState()
+                                }
                                 "quota_exceeded" -> {
                                     latestError = json.optString("message", "Relay quota limit reached")
                                     wsClosed.set(true)

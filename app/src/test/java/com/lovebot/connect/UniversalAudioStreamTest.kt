@@ -568,6 +568,25 @@ class UniversalAudioStreamTest {
                 serverControlMessages.any { it.contains("format_negotiation") && it.contains("48000") }
             )
 
+            // Audio -> silence transition must emit the out-of-band
+            // source_silence control frame so the receiver can flush promptly.
+            queue.offer(
+                AudioStreamProtocol.PcmChunk(
+                    pcmBytes = ByteArray(9600),
+                    sampleRateHz = 48000,
+                    channels = 1,
+                    timestampMs = System.currentTimeMillis(),
+                    isSilent = true
+                )
+            )
+            val silenceDeadline = System.currentTimeMillis() + 5000L
+            var sawSourceSilence = false
+            while (System.currentTimeMillis() < silenceDeadline && !sawSourceSilence) {
+                sawSourceSilence = serverControlMessages.any { it.contains("source_silence") }
+                if (!sawSourceSilence) Thread.sleep(25L)
+            }
+            assertTrue("source_silence control frame must be sent on audio->silence transition", sawSourceSilence)
+
             client.stopStreaming(queue)
             assertTrue("Stop streaming must invoke remote session stop", stopApiLatch.await(3, TimeUnit.SECONDS))
             assertEquals(0, queue.size())
