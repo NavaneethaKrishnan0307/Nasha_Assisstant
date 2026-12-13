@@ -28,11 +28,20 @@ secret configured → `500`.
 ```json
 {
   "reply": "spoken, markdown-free text",
+  "requestId": "8f770ed1-f73",
   "deviceAction": { "type": "…", "hour": 7, "minute": 30 },
   "deviceActions": [ ],
-  "richPayload": { }
+  "richPayload": { },
+  "display": {
+    "type": "general", "status": "success", "title": "LoveBot",
+    "requestId": "8f770ed1-f73", "results": [],
+    "speech": "spoken, markdown-free text", "expression": "speaking"
+  }
 }
 ```
+
+`requestId`/`display` are the additive ESP32 display protocol (see
+`ESP32_DISPLAY_PROTOCOL.md`); Android ignores unknown fields.
 
 Headers: `X-Nasha-Language`, `X-Nasha-Cache: HIT|MISS|BYPASS`,
 `X-Nasha-Cache-Scope`, `X-Nasha-Ai-Provider`, `X-Nasha-Ai-Model`,
