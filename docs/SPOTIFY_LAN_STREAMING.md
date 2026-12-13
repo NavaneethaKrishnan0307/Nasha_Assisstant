@@ -77,6 +77,13 @@ The receiver side (Mobile 2 emulator / ESP32 firmware) is unchanged.
 
 ## Troubleshooting (in this order)
 
+0. **App automatically closes on Start Streaming** — on Android 14+ the
+   `MediaProjection` token must be created **before** starting the
+   media-projection foreground service, otherwise the system kills the app
+   (`SecurityException`). Fixed in `UniversalAudioCaptureService` (create
+   projection → then `startForeground`); update to the latest build. If it
+   still closes at a different step, capture `adb logcat AndroidRuntime:E *:S`
+   right after the close and share the stack trace.
 1. **"Unreachable on host:port"** — wrong IP/port, phones not on the same
    network, router/hotspot **client isolation** enabled, or receiver not
    listening. Test phone = `IP:8889`; ESP32 = bare IP (port 80) or `192.168.4.1`.
