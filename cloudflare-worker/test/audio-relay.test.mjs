@@ -466,6 +466,100 @@ test("Pairing, device auth, session creation, WebSocket ticket security, and bin
   assert.ok(rxServerWs.closed);
 });
 
+test("Group session fans out one transmitter stream to multiple paired receivers", async () => {
+  let nowMs = 1_750_200_000_000;
+  const nowProvider = () => new Date(nowMs);
+  const kv = createMemoryKv();
+  const harness = createDurableObjectTestHarness({ nowFn: () => nowMs });
+  const worker = createWorkerHandler({ nowProvider });
+  const env = {
+    USER_PREFERENCES_KV: kv,
+    AUDIO_RELAY: harness.binding,
+    AUDIO_RELAY_TOKEN_SECRET: TEST_RELAY_SECRET
+  };
+  const post = async (path, headers, body) => {
+    const res = await worker.fetch(
+      new Request(`https://worker.local${path}`, { method: "POST", headers, body: JSON.stringify(body) }),
+      env
+    );
+    return { status: res.status, json: await res.json() };
+  };
+
+  // Register + pair two receivers to the same transmitter profile
+  const deviceIds = ["lovebot-s3-group-a", "lovebot-s3-group-b"];
+  for (const devId of deviceIds) {
+    const reg = await post("/audio/pair", ESP_HEADERS, { deviceId: devId, deviceName: devId });
+    assert.equal(reg.json.ok, true);
+    const pair = await post("/audio/pair", MOBILE_HEADERS, { pairingCode: reg.json.pairingCode });
+    assert.equal(pair.json.ok, true);
+  }
+
+  // One group session for both receivers
+  const created = await post("/audio/session/create", MOBILE_HEADERS, {
+    deviceIds,
+    sampleRate: 48000,
+    channels: 1,
+    bitsPerSample: 16,
+    packetMs: 100
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.json.ok, true);
+  assert.deepEqual(created.json.deviceIds, deviceIds);
+
+  const connect = async (joinJson) => {
+    const up = await worker.fetch(
+      new Request("https://worker.local/audio/connect", {
+        headers: {
+          Upgrade: "websocket",
+          Authorization: `Bearer ${joinJson.wsTicket}`,
+          "X-Audio-Session-Id": joinJson.sessionId
+        }
+      }),
+      env
+    );
+    assert.equal(up.status, 101);
+    return up;
+  };
+
+  const rxUpgrades = [];
+  for (const devId of deviceIds) {
+    const join = await post(
+      "/audio/session/join",
+      { "Content-Type": "application/json", Authorization: ESP_HEADERS.Authorization, "X-LoveBot-Device-Id": devId },
+      { deviceId: devId }
+    );
+    assert.equal(join.json.hasActiveSession, true);
+    assert.equal(join.json.sessionId, created.json.sessionId);
+    rxUpgrades.push(await connect(join.json));
+  }
+
+  const txUpgrade = await connect(created.json);
+  const sessionDo = txUpgrade.__doInstance;
+  const txServerWs = txUpgrade.__serverWs;
+
+  await sessionDo.webSocketMessage(
+    txServerWs,
+    JSON.stringify({ type: "format_negotiation", sampleRate: 48000, channels: 1, bitsPerSample: 16, packetMs: 100 })
+  );
+  for (const rx of rxUpgrades) {
+    assert.equal(JSON.parse(rx.webSocket.sent.at(-1)).type, "format_negotiation");
+  }
+
+  const pkt = buildLbraPacket({ seq: 3 });
+  await sessionDo.webSocketMessage(txServerWs, pkt);
+  for (const rx of rxUpgrades) {
+    const forwarded = rx.webSocket.sent.at(-1);
+    assert.ok(forwarded instanceof Uint8Array);
+    assert.deepEqual(Array.from(forwarded), Array.from(pkt));
+  }
+
+  const stop = await post("/audio/session/join", MOBILE_HEADERS, { action: "stop", sessionId: created.json.sessionId });
+  assert.equal(stop.json.stopped, true);
+  for (const rx of rxUpgrades) {
+    assert.ok(rx.__serverWs.closed);
+  }
+});
+
 test("Free-plan rate limiting, session alarm expiry, and preserving existing Gemma AI POST / endpoint", async () => {
   let nowMs = 1_750_100_000_000;
   const nowProvider = () => new Date(nowMs);

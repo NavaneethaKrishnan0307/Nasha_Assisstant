@@ -306,6 +306,7 @@ export async function handleAudioRelayRequest({
     const authorized = await callDoJson(coordinator, "/coordinator/session-authorize-create", {
       profileId: auth.profileId,
       deviceId: body?.deviceId,
+      deviceIds: body?.deviceIds,
       sampleRate: body?.sampleRate,
       channels: body?.channels,
       bitsPerSample: body?.bitsPerSample,
@@ -328,17 +329,25 @@ export async function handleAudioRelayRequest({
       dailyRemainingSec,
       receiverOnline
     } = authorized.json;
+    const deviceIds = Array.isArray(authorized.json.deviceIds) && authorized.json.deviceIds.length > 0
+      ? authorized.json.deviceIds
+      : [deviceId];
 
-    // Cleanly terminate previous active session for this device if replaced
-    if (previousSessionId && previousSessionId !== sessionId) {
-      const prevStub = getSessionStub(env, previousSessionId);
+    // Cleanly terminate previous active sessions for these devices if replaced
+    const previousSessionIds = [...new Set(
+      [...(Array.isArray(authorized.json.previousSessionIds) ? authorized.json.previousSessionIds : []), previousSessionId]
+        .filter(Boolean)
+    )];
+    for (const prevSessionId of previousSessionIds) {
+      if (prevSessionId === sessionId) continue;
+      const prevStub = getSessionStub(env, prevSessionId);
       if (prevStub) {
         const prevTerm = await callDoJson(prevStub, "/session/terminate", {
           reason: "Replaced by a new streaming session"
         }).catch(() => null);
         if (prevTerm?.json?.durationSec > 0) {
           await callDoJson(coordinator, "/coordinator/session-mark-stopped", {
-            sessionId: previousSessionId,
+            sessionId: prevSessionId,
             profileId: auth.profileId,
             durationSec: prevTerm.json.durationSec
           }).catch(() => null);
@@ -377,6 +386,7 @@ export async function handleAudioRelayRequest({
         ok: true,
         sessionId,
         deviceId,
+        deviceIds,
         deviceName,
         wsPath: "/audio/connect",
         wsTicket,

@@ -588,24 +588,49 @@ export class AudioRelay {
 
   async handleAuthorizeCreate(body, now) {
     const profileId = coerceOptionalString(body.profileId);
-    const deviceId = coerceOptionalString(body.deviceId);
-    if (!profileId || !deviceId) {
+    // Group session: one transmitter session fanned out to multiple paired
+    // receivers. Accepts deviceIds[] (preferred) or legacy single deviceId.
+    const deviceIds = [...new Set(
+      [body.deviceId, ...(Array.isArray(body.deviceIds) ? body.deviceIds : [])]
+        .map((v) => coerceOptionalString(v))
+        .filter(Boolean)
+    )].slice(0, 8);
+    if (!profileId || deviceIds.length === 0) {
       return Response.json({ ok: false, error: "MISSING_PARAMETERS", message: "deviceId is required." }, { status: 400 });
     }
 
-    const link = this.queryOne(
-      "SELECT * FROM device_links WHERE profile_id = ? AND device_id = ?",
-      profileId,
-      deviceId
-    );
-    if (!link) {
-      return Response.json({ ok: false, error: "DEVICE_NOT_PAIRED", message: "This LoveBot device is not paired to your phone." }, { status: 403 });
-    }
+    let primaryLink = null;
+    let primaryRow = null;
+    const previousSessionIds = [];
+    let receiverOnline = false;
+    for (const devId of deviceIds) {
+      const link = this.queryOne(
+        "SELECT * FROM device_links WHERE profile_id = ? AND device_id = ?",
+        profileId,
+        devId
+      );
+      if (!link) {
+        return Response.json({ ok: false, error: "DEVICE_NOT_PAIRED", message: "This LoveBot device is not paired to your phone." }, { status: 403 });
+      }
 
-    const deviceRow = this.queryOne("SELECT * FROM devices WHERE device_id = ?", deviceId);
-    if (!deviceRow) {
-      return Response.json({ ok: false, error: "DEVICE_NOT_FOUND", message: "Paired LoveBot device not found." }, { status: 404 });
+      const deviceRow = this.queryOne("SELECT * FROM devices WHERE device_id = ?", devId);
+      if (!deviceRow) {
+        return Response.json({ ok: false, error: "DEVICE_NOT_FOUND", message: "Paired LoveBot device not found." }, { status: 404 });
+      }
+      if (!primaryLink) {
+        primaryLink = link;
+        primaryRow = deviceRow;
+      }
+      if (deviceRow.active_session_id && !previousSessionIds.includes(deviceRow.active_session_id)) {
+        previousSessionIds.push(deviceRow.active_session_id);
+      }
+      if (now - Number(deviceRow.last_seen_at || 0) <= AUDIO_RELAY_CONSTANTS.RECEIVER_ONLINE_WINDOW_MS) {
+        receiverOnline = true;
+      }
     }
+    const link = primaryLink;
+    const deviceRow = primaryRow;
+    const deviceId = deviceIds[0];
 
     const dayKey = getDayKey(now);
     const usageKey = `${profileId}:${dayKey}`;
@@ -625,13 +650,17 @@ export class AudioRelay {
       );
     }
 
-    const previousSessionId = deviceRow.active_session_id || null;
+    const previousSessionId = previousSessionIds[0] || null;
     const sessionId = generateSessionId();
     const audioFormat = validateAudioConfig(body);
     const remainingDailySec = Math.max(60, AUDIO_RELAY_CONSTANTS.DAILY_SESSION_QUOTA_SEC - usedSec);
     const maxDurationSec = Math.min(AUDIO_RELAY_CONSTANTS.MAX_SESSION_DURATION_SEC, remainingDailySec);
 
-    this.sql.exec("UPDATE devices SET active_session_id = ? WHERE device_id = ?", sessionId, deviceId);
+    // Point every group member at this session so each receiver's existing
+    // join/poll flow finds it via its own active_session_id.
+    for (const devId of deviceIds) {
+      this.sql.exec("UPDATE devices SET active_session_id = ? WHERE device_id = ?", sessionId, devId);
+    }
     this.sql.exec(
       `INSERT INTO usage_daily (usage_key, total_seconds, session_count)
        VALUES (?, 0, 1)
@@ -639,12 +668,13 @@ export class AudioRelay {
       usageKey
     );
 
-    const receiverOnline = now - Number(deviceRow.last_seen_at || 0) <= AUDIO_RELAY_CONSTANTS.RECEIVER_ONLINE_WINDOW_MS;
     return Response.json({
       ok: true,
       sessionId,
       previousSessionId,
+      previousSessionIds,
       deviceId,
+      deviceIds,
       deviceName: link.device_name,
       audioFormat,
       maxDurationSec,
@@ -865,12 +895,24 @@ export class AudioRelay {
     if (role !== "transmitter" && role !== "receiver") {
       return Response.json({ ok: false, error: "INVALID_ROLE" }, { status: 403 });
     }
-    if (deviceId !== session.device_id || (role === "transmitter" && profileId !== session.profile_id)) {
+    // Transmitter must own the session. Receivers are authorized upstream by
+    // the coordinator via their signed ticket (group members included), so a
+    // receiver socket is accepted for its ticket-claimed device even when it
+    // is not the session's primary device_id.
+    if ((role === "transmitter" && deviceId !== session.device_id) ||
+        (role === "transmitter" && profileId !== session.profile_id)) {
       return Response.json({ ok: false, error: "SESSION_OWNERSHIP_MISMATCH" }, { status: 403 });
     }
 
-    // Close any stale socket for the same role so reconnects replace cleanly without duplicates
+    // Close any stale socket for the same role so reconnects replace cleanly
+    // without duplicates. Receivers: only the same device's stale socket —
+    // group sessions keep every member receiver connected simultaneously.
+    const deviceTag = `device:${deviceId}`;
     for (const existingWs of this.getAttachedSockets(role)) {
+      if (role === "receiver") {
+        const tags = typeof this.ctx?.getTags === "function" ? this.ctx.getTags(existingWs) : [];
+        if (Array.isArray(tags) && tags.length > 0 && !tags.includes(deviceTag)) continue;
+      }
       try {
         existingWs.close(1000, "Replaced by newer connection");
       } catch {
@@ -884,7 +926,7 @@ export class AudioRelay {
     const server = pair[1];
 
     if (typeof this.ctx?.acceptWebSocket === "function") {
-      this.ctx.acceptWebSocket(server, [role, session.session_id]);
+      this.ctx.acceptWebSocket(server, [role, session.session_id, deviceTag]);
     } else if (typeof server.accept === "function") {
       server.accept();
     }
