@@ -37,7 +37,11 @@ class SherpaOnnxKokoroEngine(
     private val modelManager: KokoroModelManager
 ) : LocalNeuralTtsEngine {
 
-    private val mutex = Mutex()
+    // Serializes OfflineTts initialization only. Generation itself runs
+    // outside the lock: sherpa-onnx creates a fresh synthesis stream per
+    // generate() call, so concurrent chunk generation uses multiple cores
+    // instead of queueing every chunk behind one slow single-core generate.
+    private val initMutex = Mutex()
 
     @Volatile
     private var offlineTts: OfflineTts? = null
@@ -52,7 +56,7 @@ class SherpaOnnxKokoroEngine(
             ?: return@withContext Result.failure(
                 IllegalStateException("Offline Kokoro-82M pack is not downloaded yet.")
             )
-        mutex.withLock {
+        initMutex.withLock {
             try {
                 ensureInitializedLocked(paths)
                 Result.success(Unit)
@@ -86,56 +90,55 @@ class SherpaOnnxKokoroEngine(
                 )
             )
 
-        mutex.withLock {
-            try {
-                val kokoroLang = KokoroVoiceCatalog.resolveKokoroLangCode(
-                    voiceIdOrPreset = settings.selectedVoiceId,
-                    fallbackLanguageTag = settings.languageTag
-                )
-                val espeakVoice = KokoroVoiceCatalog.resolveEspeakVoiceId(kokoroLang)
-                val speakerId = KokoroVoiceCatalog.resolveSpeakerForLanguage(
-                    voiceIdOrPreset = settings.selectedVoiceId,
-                    isMalePersona = settings.isMalePersona,
-                    languageTag = settings.languageTag
-                )
+        try {
+            val kokoroLang = KokoroVoiceCatalog.resolveKokoroLangCode(
+                voiceIdOrPreset = settings.selectedVoiceId,
+                fallbackLanguageTag = settings.languageTag
+            )
+            val espeakVoice = KokoroVoiceCatalog.resolveEspeakVoiceId(kokoroLang)
+            val speakerId = KokoroVoiceCatalog.resolveSpeakerForLanguage(
+                voiceIdOrPreset = settings.selectedVoiceId,
+                isMalePersona = settings.isMalePersona,
+                languageTag = settings.languageTag
+            )
 
-                val tts = ensureInitializedLocked(paths)
-                val speed = settings.speed.coerceIn(0.5f, 2.0f)
+            val tts = initMutex.withLock { ensureInitializedLocked(paths) }
+            val speed = settings.speed.coerceIn(0.5f, 2.0f)
 
-                val genConfig = GenerationConfig(
-                    sid = speakerId,
-                    speed = speed,
-                    extra = mapOf("lang" to espeakVoice)
-                )
-                val generated = tts.generateWithConfig(
-                    text = cleanText,
-                    config = genConfig
-                )
+            val genConfig = GenerationConfig(
+                sid = speakerId,
+                speed = speed,
+                extra = mapOf("lang" to espeakVoice)
+            )
+            // Outside initMutex: concurrent calls on different cores/chunks.
+            val generated = tts.generateWithConfig(
+                text = cleanText,
+                config = genConfig
+            )
 
-                val decoded = KokoroVoiceCatalog.floatSamplesToDecodedWav(
-                    samples = generated.samples,
-                    sampleRateHz = generated.sampleRate,
-                    voiceEffect = settings.voiceEffect
-                )
-                if (decoded.pcmBytes.isEmpty()) {
-                    return@withContext Result.failure(
-                        IllegalStateException(
-                            "On-device Kokoro returned empty audio for speaker $speakerId ($espeakVoice)."
-                        )
-                    )
-                }
-                Result.success(decoded)
-            } catch (e: UnsatisfiedLinkError) {
-                Result.failure(
+            val decoded = KokoroVoiceCatalog.floatSamplesToDecodedWav(
+                samples = generated.samples,
+                sampleRateHz = generated.sampleRate,
+                voiceEffect = settings.voiceEffect
+            )
+            if (decoded.pcmBytes.isEmpty()) {
+                return@withContext Result.failure(
                     IllegalStateException(
-                        "On-device Kokoro native runtime is unavailable on this ABI (${e.message ?: "UnsatisfiedLinkError"})."
+                        "On-device Kokoro returned empty audio for speaker $speakerId ($espeakVoice)."
                     )
-                )
-            } catch (e: Exception) {
-                Result.failure(
-                    IllegalStateException("On-device Kokoro synthesis failed: ${e.message ?: "unknown error"}")
                 )
             }
+            Result.success(decoded)
+        } catch (e: UnsatisfiedLinkError) {
+            Result.failure(
+                IllegalStateException(
+                    "On-device Kokoro native runtime is unavailable on this ABI (${e.message ?: "UnsatisfiedLinkError"})."
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(
+                IllegalStateException("On-device Kokoro synthesis failed: ${e.message ?: "unknown error"}")
+            )
         }
     }
 
@@ -183,6 +186,13 @@ class SherpaOnnxKokoroEngine(
         )
 
         val created = OfflineTts(assetManager = null, config = ttsConfig)
+        try {
+            android.util.Log.d(
+                "LoveBotTtsTiming",
+                "kokoro_init threads=$cpuThreads detectedProcessors=${Runtime.getRuntime().availableProcessors()}"
+            )
+        } catch (_: Exception) {
+        }
         offlineTts = created
         loadedRootPath = desiredRoot
         return created

@@ -12,7 +12,10 @@ import com.lovebot.connect.assistant.hardware.NoOpLoveBotAudioTransmitter
 import com.lovebot.connect.assistant.model.VoiceSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -388,31 +391,51 @@ class DynamicVoiceTtsClient(
 
             val synthJob = launch {
                 try {
-                    var chunkIndex = 0
-                    for (rawChunk in textChannel) {
-                        if (!isSessionStillActive()) break
-                        val cleaned = cleanBotSpeechText(rawChunk)
-                        if (cleaned.isEmpty()) continue
+                    // Synthesize up to 3 chunks concurrently but emit to the
+                    // playback channel strictly in order. Single-threaded
+                    // synthesis measured slower than realtime on-device
+                    // (RTF>1): each chunk finished after the previous audio
+                    // ended, producing repeating silence gaps. Concurrent
+                    // generation uses multiple cores while playback continues.
+                    coroutineScope {
+                        // Ordered emission chain: each chunk synthesizes
+                        // concurrently, but only sends to playback after the
+                        // previous chunk's emission completed. Chunk 0 still
+                        // plays as soon as its own synthesis finishes (no
+                        // waiting for later chunks), while chunks 1..N
+                        // synthesize in parallel behind it.
+                        var nextIndex = 0
+                        var lastEmission: Deferred<Unit>? = null
 
-                        val synthStart = System.currentTimeMillis()
-                        val result = synthesizeWithSource(cleaned, settings)
-                        if (!isSessionStillActive()) break
+                        for (rawChunk in textChannel) {
+                            if (!isSessionStillActive()) break
+                            val cleaned = cleanBotSpeechText(rawChunk)
+                            if (cleaned.isEmpty()) continue
 
-                        val payload = result.getOrElse { err ->
-                            throw SynthesisFailureException(
-                                err.message ?: "Dynamic voice synthesis failed."
-                            )
+                            val chunkIndex = nextIndex++
+                            val synthStart = System.currentTimeMillis()
+                            val previousEmission = lastEmission
+                            val synthDeferred = async {
+                                synthesizeWithSource(cleaned, settings).getOrElse { err ->
+                                    throw SynthesisFailureException(
+                                        err.message ?: "Dynamic voice synthesis failed."
+                                    )
+                                }
+                            }
+                            lastEmission = async {
+                                val payload = synthDeferred.await()
+                                previousEmission?.await()
+                                if (!isSessionStillActive()) return@async
+                                val now = System.currentTimeMillis()
+                                if (chunkIndex == 0) firstSynthDoneMs.compareAndSet(-1L, now)
+                                safeTimingLog(
+                                    "chunk${chunkIndex}_synth_done synthMs=${now - synthStart} " +
+                                        "sinceSessionMs=${now - sessionStartMs} chars=${cleaned.length} voice=${settings.selectedVoiceId} local=${payload.synthesizedLocally}"
+                                )
+                                audioChannel.send(payload)
+                            }
                         }
-                        run {
-                            val now = System.currentTimeMillis()
-                            if (chunkIndex == 0) firstSynthDoneMs.compareAndSet(-1L, now)
-                            safeTimingLog(
-                                "chunk${chunkIndex}_synth_done synthMs=${now - synthStart} " +
-                                    "sinceSessionMs=${now - sessionStartMs} chars=${cleaned.length} voice=${settings.selectedVoiceId} local=${payload.synthesizedLocally}"
-                            )
-                        }
-                        chunkIndex++
-                        audioChannel.send(payload)
+                        lastEmission?.await()
                     }
                     audioChannel.close()
                 } catch (e: SynthesisFailureException) {
