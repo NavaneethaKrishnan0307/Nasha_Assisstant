@@ -499,8 +499,13 @@ export async function callGeminiGenerateContent({
     const data = await response.json().catch(() => null);
     if (!response.ok) {
       lastError = classifyGeminiHttpError(response.status, data, model, env);
+      // Never retry quota exhaustion: Gemini is primary and Gemma is the
+      // quota fallback, so fail fast to the backup provider instead of
+      // burning ~1.5s on retries that cannot succeed within the quota window.
       const isTransientRetryable =
-        (response.status === 429 || (response.status >= 500 && response.status <= 599)) &&
+        response.status >= 500 &&
+        response.status <= 599 &&
+        lastError.code !== "QUOTA_EXCEEDED" &&
         attempt < MAX_TRANSIENT_ATTEMPTS;
       if (isTransientRetryable) {
         await new Promise((r) => setTimeout(r, attempt * 500));

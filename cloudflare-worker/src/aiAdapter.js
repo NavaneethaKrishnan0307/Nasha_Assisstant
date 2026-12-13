@@ -558,11 +558,21 @@ export function createCompatibleAiRunner(
     typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim().length > 0;
   const geminiModel = resolveGeminiModel(env);
 
-  let activeProvider = "cloudflare";
+  // Gemini Flash is the primary provider (faster first token); Cloudflare
+  // Gemma takes over for the rest of the request when Gemini quota is
+  // exhausted (or otherwise fallback-eligible). Without a Gemini key the
+  // runner behaves exactly as before: Cloudflare primary, no backup.
+  const primaryProvider = hasGeminiKey ? "google_ai_studio" : "cloudflare";
+  let activeProvider = primaryProvider;
   const providerState = {
-    selectedProvider: "cloudflare",
-    primaryModel: DEFAULT_MODEL,
-    backupModel: hasGeminiKey ? geminiModel : null,
+    selectedProvider: primaryProvider,
+    primaryModel: primaryProvider === "google_ai_studio" ? geminiModel : DEFAULT_MODEL,
+    backupModel:
+      primaryProvider === "google_ai_studio"
+        ? DEFAULT_MODEL
+        : hasGeminiKey
+          ? geminiModel
+          : null,
     primaryOutcome: null,
     backupActivated: false,
     fallbackReason: null,
@@ -985,7 +995,7 @@ export function createCompatibleAiRunner(
         model:
           providerState.selectedProvider === "google_ai_studio"
             ? geminiModel
-            : providerState.primaryModel,
+            : DEFAULT_MODEL,
         calls: providerState.calls.slice()
       };
     },
@@ -1035,6 +1045,78 @@ export function createCompatibleAiRunner(
         await onDelta?.(chunk);
       };
 
+      // Gemini primary path (sticky Gemma fallback takes over below on
+      // quota/rate-limit/server errors when no delta has been emitted yet).
+      if (activeProvider === "google_ai_studio") {
+        const geminiStartMs = Date.now();
+        try {
+          const { normalized, httpStatus } = await callGeminiStreamGenerateContent({
+            apiKey: env.GEMINI_API_KEY,
+            model: geminiModel,
+            messages: normalizedMessages,
+            tools: effectiveTools,
+            temperature: input.temperature,
+            maxTokens: requestedMaxTokens,
+            fetchImpl,
+            timeoutMs,
+            env,
+            onDelta: wrappedDelta
+          });
+          const latencyMs = Date.now() - geminiStartMs;
+          providerState.primaryOutcome = "success";
+          providerState.primaryHttpStatus = httpStatus;
+          providerState.httpStatus = httpStatus;
+          providerState.totalLatencyMs += latencyMs;
+          providerState.calls.push({
+            provider: "google_ai_studio",
+            model: geminiModel,
+            outcome: "success",
+            httpStatus,
+            latencyMs
+          });
+          if (normalized.tool_calls.length === 0 && normalized.response) {
+            noToolResponseCache.set(cacheKey, normalized);
+          }
+          return normalized;
+        } catch (geminiError) {
+          const latencyMs = Date.now() - geminiStartMs;
+          const classification = classifyCloudflareAiError(geminiError);
+          providerState.primaryOutcome = "failure";
+          providerState.primaryHttpStatus = classification.upstreamStatus;
+          providerState.httpStatus = classification.upstreamStatus;
+          providerState.totalLatencyMs += latencyMs;
+          providerState.calls.push({
+            provider: "google_ai_studio",
+            model: geminiModel,
+            outcome: "failure",
+            httpStatus: classification.upstreamStatus,
+            latencyMs,
+            errorCode: geminiError?.code || classification.category
+          });
+          if (geminiError?.backupAuthError) {
+            console.error(
+              JSON.stringify({
+                aiPrimaryDiagnostic: {
+                  provider: "google_ai_studio",
+                  model: geminiModel,
+                  httpStatus: classification.upstreamStatus,
+                  errorCode: "AUTH_ERROR",
+                  diagnostic:
+                    "Google AI Studio authentication failed. Verify the GEMINI_API_KEY Worker secret."
+                }
+              })
+            );
+          }
+          if (emittedAnyDelta || !classification.fallbackEligible) {
+            throw geminiError;
+          }
+          activeProvider = "cloudflare";
+          providerState.selectedProvider = "cloudflare";
+          providerState.backupActivated = true;
+          providerState.fallbackReason = classification.reason;
+        }
+      }
+
       if (activeProvider === "cloudflare") {
         providerState.primaryModel = model;
         const cfStartMs = Date.now();
@@ -1078,7 +1160,12 @@ export function createCompatibleAiRunner(
             latencyMs,
             errorCode: cfError?.code || classification.category
           });
-          if (emittedAnyDelta || !classification.fallbackEligible || !hasGeminiKey) {
+          if (
+            emittedAnyDelta ||
+            !classification.fallbackEligible ||
+            !hasGeminiKey ||
+            primaryProvider !== "cloudflare"
+          ) {
             throw cfError;
           }
           activeProvider = "google_ai_studio";
@@ -1175,6 +1262,105 @@ export function createCompatibleAiRunner(
         return noToolResponseCache.get(cacheKey);
       }
 
+      // Gemini primary path (sticky Gemma fallback takes over below on
+      // quota_exceeded / rate_limited / server errors).
+      if (activeProvider === "google_ai_studio") {
+        const geminiStartMs = Date.now();
+        try {
+          const { normalized, httpStatus } = await callGeminiGenerateContent({
+            apiKey: env.GEMINI_API_KEY,
+            model: geminiModel,
+            messages: normalizedMessages,
+            tools: effectiveTools,
+            temperature: input.temperature,
+            maxTokens: requestedMaxTokens,
+            fetchImpl,
+            timeoutMs,
+            env
+          });
+          const latencyMs = Date.now() - geminiStartMs;
+          providerState.primaryOutcome = "success";
+          providerState.primaryHttpStatus = httpStatus;
+          providerState.httpStatus = httpStatus;
+          providerState.totalLatencyMs += latencyMs;
+          providerState.calls.push({
+            provider: "google_ai_studio",
+            model: geminiModel,
+            outcome: "success",
+            httpStatus,
+            latencyMs
+          });
+          logProviderEvent({
+            provider: "google_ai_studio",
+            model: geminiModel,
+            outcome: "success",
+            httpStatus,
+            latencyMs
+          });
+          if (normalized.tool_calls.length === 0 && normalized.response) {
+            noToolResponseCache.set(cacheKey, normalized);
+          }
+          return normalized;
+        } catch (geminiError) {
+          const latencyMs = Date.now() - geminiStartMs;
+          const classification = classifyCloudflareAiError(geminiError);
+          providerState.primaryOutcome = "failure";
+          providerState.primaryHttpStatus = classification.upstreamStatus;
+          providerState.httpStatus = classification.upstreamStatus;
+          providerState.totalLatencyMs += latencyMs;
+          providerState.calls.push({
+            provider: "google_ai_studio",
+            model: geminiModel,
+            outcome: "failure",
+            httpStatus: classification.upstreamStatus,
+            latencyMs,
+            errorCode: geminiError?.code || classification.category
+          });
+          logProviderEvent({
+            provider: "google_ai_studio",
+            model: geminiModel,
+            outcome: "failure",
+            httpStatus: classification.upstreamStatus,
+            latencyMs,
+            errorCode: geminiError?.code || classification.category
+          });
+          if (geminiError?.backupAuthError) {
+            console.error(
+              JSON.stringify({
+                aiPrimaryDiagnostic: {
+                  provider: "google_ai_studio",
+                  model: geminiModel,
+                  httpStatus: classification.upstreamStatus,
+                  errorCode: "AUTH_ERROR",
+                  diagnostic:
+                    "Google AI Studio authentication failed. Verify the GEMINI_API_KEY Worker secret."
+                }
+              })
+            );
+          }
+          if (!classification.fallbackEligible) {
+            throw geminiError;
+          }
+          activeProvider = "cloudflare";
+          providerState.selectedProvider = "cloudflare";
+          providerState.backupActivated = true;
+          providerState.fallbackReason = classification.reason;
+          console.warn(
+            JSON.stringify({
+              aiFallbackEvent: {
+                fromProvider: "google_ai_studio",
+                toProvider: "cloudflare",
+                primaryModel: geminiModel,
+                backupModel: model,
+                fallbackReason: classification.reason,
+                primaryHttpStatus: classification.upstreamStatus,
+                primaryErrorCode: geminiError?.code || null
+              }
+            })
+          );
+        }
+      }
+
       if (activeProvider === "cloudflare") {
         providerState.primaryModel = model;
         const cfStartMs = Date.now();
@@ -1236,6 +1422,33 @@ export function createCompatibleAiRunner(
 
           if (!classification.fallbackEligible || !hasGeminiKey) {
             throw cfError;
+          }
+
+          // Gemini already failed as primary in this request; do not bounce
+          // back to it — report both providers failed.
+          if (primaryProvider === "google_ai_studio") {
+            throw new UpstreamAiError(
+              "Both primary Google AI Studio and backup Cloudflare AI providers are unavailable",
+              {
+                status: 502,
+                upstreamStatus: classification.upstreamStatus,
+                code: "ALL_PROVIDERS_FAILED",
+                provider: "cloudflare",
+                bothProvidersFailed: true,
+                details: {
+                  primary_provider: "google_ai_studio",
+                  primary_status:
+                    providerState.calls.find(
+                      (c) => c.provider === "google_ai_studio" && c.outcome === "failure"
+                    )?.httpStatus || null,
+                  backup_provider: "cloudflare",
+                  backup_model: model,
+                  backup_status: classification.upstreamStatus,
+                  backup_code: cfError?.code || null,
+                  fallback_reason: providerState.fallbackReason
+                }
+              }
+            );
           }
 
           activeProvider = "google_ai_studio";

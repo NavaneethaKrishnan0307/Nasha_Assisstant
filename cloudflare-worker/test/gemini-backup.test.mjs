@@ -49,46 +49,39 @@ function captureConsoleLogs(fn) {
     .then((result) => ({ result, logs }));
 }
 
-test("Test 1 & 8: Cloudflare primary success handles normal conversation without calling Google AI Studio", async () => {
-  let geminiCalled = 0;
+test("Test 1 & 8: Gemini Flash primary success handles normal conversation without calling Cloudflare", async () => {
+  let geminiCalls = 0;
   let cfCalls = 0;
 
   const mockFetch = createDualProviderFetchMock({
-    cfResponder: async (payload) => {
+    cfResponder: async () => {
       cfCalls++;
-      const toolNames = (payload.tools || []).map((t) => t.function?.name || t.name);
-      if (toolNames.includes("chooseTool")) {
+      throw new Error("Cloudflare must not be called when Gemini primary succeeds");
+    },
+    geminiResponder: async (payload) => {
+      geminiCalls++;
+      if (payload.tools?.[0]?.functionDeclarations?.[0]?.name === "chooseTool") {
         return Response.json({
-          success: true,
-          result: {
-            choices: [
-              {
-                message: {
-                  role: "assistant",
-                  content: "",
-                  tool_calls: [
-                    {
-                      id: "c1",
-                      type: "function",
-                      function: { name: "chooseTool", arguments: JSON.stringify({ tools: [] }) }
-                    }
-                  ]
-                }
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [{ functionCall: { name: "chooseTool", args: { tools: [] } } }]
               }
-            ]
-          }
+            }
+          ]
         });
       }
       return Response.json({
-        success: true,
-        result: {
-          choices: [{ message: { role: "assistant", content: "I am doing great! How can I help?" } }]
-        }
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [{ text: "I am doing great! How can I help?" }]
+            }
+          }
+        ]
       });
-    },
-    geminiResponder: async () => {
-      geminiCalled++;
-      throw new Error("Google AI Studio must not be called when Cloudflare succeeds");
     },
     externalResponder: async () => {
       throw new Error("Unexpected external fetch");
@@ -110,20 +103,21 @@ test("Test 1 & 8: Cloudflare primary success handles normal conversation without
   );
 
   assert.equal(res.status, 200);
-  assert.equal(geminiCalled, 0);
-  assert.equal(cfCalls, 2);
-  assert.equal(res.headers.get("X-Nasha-Ai-Provider"), "cloudflare");
-  assert.equal(res.headers.get("X-Nasha-Ai-Model"), DEFAULT_MODEL);
+  assert.equal(cfCalls, 0);
+  assert.equal(geminiCalls, 2, "trim + final both run on Gemini primary");
+  assert.equal(res.headers.get("X-Nasha-Ai-Provider"), "google_ai_studio");
+  assert.equal(res.headers.get("X-Nasha-Ai-Model"), DEFAULT_GEMINI_MODEL);
   assert.equal(res.headers.get("X-Nasha-Fallback-Reason"), null);
 
   const json = await res.json();
   assert.equal(json.reply, "I am doing great! How can I help?");
   assert.equal(logs.some((l) => l.text.includes("AIzaFakeSecretKeyForTestingOnly12345")), false);
-  assert.equal(logs.some((l) => l.text.includes('"selectedProvider":"cloudflare"')), true);
+  assert.equal(logs.some((l) => l.text.includes('"selectedProvider":"google_ai_studio"')), true);
 });
 
-test("Test 2 & 4: Cloudflare 4006 quota exceeded triggers Google AI Studio backup and preserves Android response format", async () => {
+test("Test 2 & 4: Gemini quota exceeded triggers Cloudflare Gemma backup and preserves Android response format", async () => {
   let geminiCalls = 0;
+  let cfBindingCalls = 0;
   let seenUrl = "";
   let seenHeaders = null;
   let seenBody = null;
@@ -137,48 +131,45 @@ test("Test 2 & 4: Cloudflare 4006 quota exceeded triggers Google AI Studio backu
       seenUrl = url;
       seenHeaders = options.headers;
       seenBody = payload;
-
-      if (payload.tools?.[0]?.functionDeclarations?.[0]?.name === "chooseTool") {
-        return Response.json({
-          candidates: [
-            {
-              content: {
-                role: "model",
-                parts: [
-                  { thought: true, text: "Internal thinking should be stripped." },
-                  {
-                    functionCall: { name: "chooseTool", args: { tools: [] } },
-                    thoughtSignature: "sig_choose_1"
-                  }
-                ]
-              },
-              finishReason: "STOP"
-            }
-          ]
-        });
-      }
-
-      return Response.json({
-        candidates: [
-          {
-            content: {
-              role: "model",
-              parts: [{ text: "**Monsoon Rain**: Silver clouds drift across the warm evening sky." }]
-            },
-            finishReason: "STOP"
+      return Response.json(
+        {
+          error: {
+            code: 429,
+            message: "Resource has been exhausted. Check your quota.",
+            status: "RESOURCE_EXHAUSTED"
           }
-        ]
-      });
+        },
+        { status: 429 }
+      );
     },
     externalResponder: async () => new Response("")
   });
 
   const env = {
     AI: {
-      async run() {
-        const err = new Error("AiError: you have used up your daily free allocation of 10,000 neurons (4006)");
-        err.code = 4006;
-        throw err;
+      async run(model, payload) {
+        cfBindingCalls++;
+        const toolNames = (payload.tools || []).map((t) => t.function?.name || t.name);
+        if (toolNames.includes("chooseTool")) {
+          return {
+            choices: [{
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [{
+                  id: "c1",
+                  type: "function",
+                  function: { name: "chooseTool", arguments: JSON.stringify({ tools: [] }) }
+                }]
+              }
+            }]
+          };
+        }
+        return {
+          choices: [{
+            message: { role: "assistant", content: "**Monsoon Rain**: Silver clouds drift across the warm evening sky." }
+          }]
+        };
       }
     },
     GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
@@ -196,13 +187,14 @@ test("Test 2 & 4: Cloudflare 4006 quota exceeded triggers Google AI Studio backu
   );
 
   assert.equal(res.status, 200);
-  assert.equal(geminiCalls, 2);
+  assert.equal(geminiCalls, 1, "Gemini quota failure on first call must switch to Gemma for the rest of the request");
+  assert.equal(cfBindingCalls, 2, "Gemma handles trim + final after failover");
   assert.match(seenUrl, /generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-3\.5-flash-lite:generateContent$/);
   assert.equal(seenUrl.includes("AIza"), false, "API key must never appear in URL");
   assert.equal(new Headers(seenHeaders).get("x-goog-api-key"), "AIzaFakeSecretKeyForTestingOnly12345");
-  assert.ok(seenBody.systemInstruction?.parts?.[0]?.text);
-  assert.equal(res.headers.get("X-Nasha-Ai-Provider"), "google_ai_studio");
-  assert.equal(res.headers.get("X-Nasha-Ai-Model"), DEFAULT_GEMINI_MODEL);
+  assert.ok(seenBody.contents?.[0]?.parts?.[0]?.text?.includes("monsoon rain"), "trim payload must carry the user request");
+  assert.equal(res.headers.get("X-Nasha-Ai-Provider"), "cloudflare");
+  assert.equal(res.headers.get("X-Nasha-Ai-Model"), DEFAULT_MODEL);
   assert.equal(res.headers.get("X-Nasha-Fallback-Reason"), "quota_exceeded");
 
   const json = await res.json();
@@ -214,37 +206,60 @@ test("Test 2 & 4: Cloudflare 4006 quota exceeded triggers Google AI Studio backu
   assert.equal(logs.some((l) => l.text.includes('"backupActivated":true')), true);
 });
 
-test("Test 3: Eligible Cloudflare 429 and 503 errors fallback to Google, while 401 and 400 bad-request do NOT", async () => {
+test("Test 3: Eligible Gemini 429 quota and 503 errors fallback to Cloudflare Gemma, while 401 and 400 bad-request do NOT", async () => {
+  const geminiErrorFor = (mode) =>
+    mode === "429"
+      ? Response.json(
+          { error: { code: 429, message: "Resource has been exhausted. Check your quota.", status: "RESOURCE_EXHAUSTED" } },
+          { status: 429 }
+        )
+      : Response.json(
+          { error: { code: 503, message: "The service is currently unavailable.", status: "UNAVAILABLE" } },
+          { status: 503 }
+        );
+
   for (const mode of ["429", "503"]) {
     let geminiCalled = 0;
+    let cfBindingCalls = 0;
     const mockFetch = createDualProviderFetchMock({
-      cfResponder: async () =>
-        Response.json(
-          { success: false, errors: [{ message: mode === "429" ? "Too many requests" : "Service busy" }] },
-          { status: Number(mode) }
-        ),
-      geminiResponder: async (payload) => {
+      cfResponder: async () => {
+        throw new Error("Should use env.AI binding in this test");
+      },
+      geminiResponder: async () => {
         geminiCalled++;
-        if (payload.tools?.[0]?.functionDeclarations?.[0]?.name === "chooseTool") {
-          return Response.json({
-            candidates: [
-              {
-                content: {
-                  role: "model",
-                  parts: [{ functionCall: { name: "chooseTool", args: { tools: [] } } }]
-                }
-              }
-            ]
-          });
-        }
-        return Response.json({
-          candidates: [
-            { content: { role: "model", parts: [{ text: `Recovered via backup after ${mode}.` }] } }
-          ]
-        });
+        return geminiErrorFor(mode);
       },
       externalResponder: async () => new Response("")
     });
+
+    const env = {
+      AI: {
+        async run(model, payload) {
+          cfBindingCalls++;
+          const toolNames = (payload.tools || []).map((t) => t.function?.name || t.name);
+          if (toolNames.includes("chooseTool")) {
+            return {
+              choices: [{
+                message: {
+                  role: "assistant",
+                  content: "",
+                  tool_calls: [{
+                    id: "c1",
+                    type: "function",
+                    function: { name: "chooseTool", arguments: JSON.stringify({ tools: [] }) }
+                  }]
+                }
+              }]
+            };
+          }
+          return {
+            choices: [{ message: { role: "assistant", content: `Recovered via Gemma after ${mode}.` } }]
+          };
+        }
+      },
+      Nasha_Assistant: "cf-secret",
+      GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
+    };
 
     const handler = createWorkerHandler({ fetchImpl: mockFetch });
     const res = await handler.fetch(
@@ -252,43 +267,51 @@ test("Test 3: Eligible Cloudflare 429 and 503 errors fallback to Google, while 4
         method: "POST",
         body: JSON.stringify({ message: `Tell me a fun fact about oceans (${mode})` })
       }),
-      {
-        Nasha_Assistant: "cf-secret",
-        GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
-      }
+      env
     );
     assert.equal(res.status, 200);
     assert.ok(geminiCalled >= 1);
+    assert.ok(cfBindingCalls >= 1, "Gemma backup must take over after Gemini failure");
     assert.equal(
       res.headers.get("X-Nasha-Fallback-Reason"),
-      mode === "429" ? "rate_limited" : "upstream_http_503"
+      mode === "429" ? "quota_exceeded" : "upstream_http_503"
     );
+    assert.match((await res.clone().json()).reply, new RegExp(`Recovered via Gemma after ${mode}`));
   }
 
   for (const nonFallbackStatus of [401, 400]) {
-    let geminiCalled = 0;
+    let cfBindingCalls = 0;
     const mockFetch = createDualProviderFetchMock({
-      cfResponder: async () =>
+      cfResponder: async () => {
+        throw new Error("Should use env.AI binding in this test");
+      },
+      geminiResponder: async () =>
         Response.json(
           {
-            success: false,
-            errors: [
-              {
-                message:
-                  nonFallbackStatus === 401
-                    ? "Authentication error: Unauthorized"
-                    : "Bad request: invalid input parameter"
-              }
-            ]
+            error: {
+              code: nonFallbackStatus,
+              message:
+                nonFallbackStatus === 401
+                  ? "API key not valid. Please pass a valid API key."
+                  : "Invalid JSON payload received. Expecting a valid request.",
+              status: nonFallbackStatus === 401 ? "UNAUTHENTICATED" : "INVALID_ARGUMENT"
+            }
           },
           { status: nonFallbackStatus }
         ),
-      geminiResponder: async () => {
-        geminiCalled++;
-        throw new Error("Must NOT fallback on auth or invalid user request");
-      },
       externalResponder: async () => new Response("")
     });
+
+    const env = {
+      AI: {
+        async run() {
+          cfBindingCalls++;
+          throw new Error("Must NOT fallback on auth or invalid user request");
+        }
+      },
+      Nasha_Assistant: "cf-secret",
+      GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
+    };
 
     const handler = createWorkerHandler({ fetchImpl: mockFetch });
     const res = await handler.fetch(
@@ -296,13 +319,10 @@ test("Test 3: Eligible Cloudflare 429 and 503 errors fallback to Google, while 4
         method: "POST",
         body: JSON.stringify({ message: `Hello test ${nonFallbackStatus}` })
       }),
-      {
-        Nasha_Assistant: "cf-secret",
-        GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
-      }
+      env
     );
     assert.equal(res.status, 502);
-    assert.equal(geminiCalled, 0, `Status ${nonFallbackStatus} must NOT trigger Google backup`);
+    assert.equal(cfBindingCalls, 0, `Status ${nonFallbackStatus} must NOT trigger Gemma backup`);
   }
 
   assert.equal(
@@ -313,8 +333,9 @@ test("Test 3: Eligible Cloudflare 429 and 503 errors fallback to Google, while 4
 
 test("Test 5: Both providers unavailable returns graceful error response without exposing secrets", async () => {
   const mockFetch = createDualProviderFetchMock({
-    cfResponder: async () =>
-      Response.json({ success: false, errors: [{ message: "Cloudflare AI outage" }] }, { status: 503 }),
+    cfResponder: async () => {
+      throw new Error("Should use env.AI binding in this test");
+    },
     geminiResponder: async () =>
       Response.json(
         { error: { code: 503, message: "The service is currently unavailable.", status: "UNAVAILABLE" } },
@@ -323,6 +344,18 @@ test("Test 5: Both providers unavailable returns graceful error response without
     externalResponder: async () => new Response("")
   });
 
+  const env = {
+    AI: {
+      async run() {
+        const err = new Error("Cloudflare AI outage");
+        err.code = 503;
+        throw err;
+      }
+    },
+    Nasha_Assistant: "cf-secret",
+    GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
+  };
+
   const handler = createWorkerHandler({ fetchImpl: mockFetch });
   const { result: res, logs } = await captureConsoleLogs(() =>
     handler.fetch(
@@ -330,16 +363,13 @@ test("Test 5: Both providers unavailable returns graceful error response without
         method: "POST",
         body: JSON.stringify({ message: "Explain quantum entanglement simply" })
       }),
-      {
-        Nasha_Assistant: "cf-secret",
-        GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
-      }
+      env
     )
   );
 
   assert.equal(res.status, 502);
   const json = await res.json();
-  assert.match(json.error, /Both primary Cloudflare AI and backup Google AI Studio providers are unavailable/i);
+  assert.match(json.error, /Both primary Google AI Studio and backup Cloudflare AI providers are unavailable/i);
   assert.equal(JSON.stringify(json).includes("AIza"), false);
   assert.equal(JSON.stringify(json).includes("cf-secret"), false);
   assert.equal(logs.some((l) => l.text.includes("AIzaFakeSecretKeyForTestingOnly12345")), false);
@@ -348,46 +378,11 @@ test("Test 5: Both providers unavailable returns graceful error response without
 test("Test 6 & 7: BASIC_TOOLS and ADVANCED_TOOLS work through Google backup and NEVER execute the same tool twice on mid-flight failover", async () => {
   let externalWeatherCalls = 0;
   let externalHolidayCalls = 0;
-  let cfCallsForHoliday = 0;
+  let cfSynthesisCalls = 0;
 
   const mockFetch = createDualProviderFetchMock({
-    cfResponder: async (payload) => {
-      const toolNames = (payload.tools || []).map((t) => t.function?.name || t.name);
-      const hasToolOutput = payload.messages.some((m) => m.role === "tool");
-
-      // For public holidays: CF succeeds on turn 1 (requests tool), then fails with 4006 on turn 2!
-      if (toolNames.includes("getPublicHolidays")) {
-        cfCallsForHoliday++;
-        if (!hasToolOutput) {
-          return Response.json({
-            success: true,
-            result: {
-              choices: [
-                {
-                  message: {
-                    role: "assistant",
-                    content: "",
-                    tool_calls: [
-                      {
-                        id: "cf_hol_1",
-                        type: "function",
-                        function: { name: "getPublicHolidays", arguments: JSON.stringify({ country: "India" }) }
-                      }
-                    ]
-                  }
-                }
-              ]
-            }
-          });
-        }
-        return Response.json(
-          { success: false, errors: [{ code: 4006, message: "Daily free allocation exhausted" }] },
-          { status: 400 }
-        );
-      }
-
-      // For combined time + weather, and wiki/dictionary: CF fails immediately with 503
-      return Response.json({ success: false, errors: [{ message: "CF unavailable" }] }, { status: 503 });
+    cfResponder: async () => {
+      throw new Error("Holiday synthesis must use env.AI binding in this test");
     },
     geminiResponder: async (payload) => {
       const declNames = (payload.tools?.[0]?.functionDeclarations || []).map((d) => d.name);
@@ -395,16 +390,19 @@ test("Test 6 & 7: BASIC_TOOLS and ADVANCED_TOOLS work through Google backup and 
         c.parts?.some((p) => Boolean(p.functionResponse))
       );
 
-      // Verify mid-flight holiday synthesis has functionCall with skip_thought_signature_validator & functionResponse
+      // Mid-flight holiday failover: Gemini requests the tool on turn 1,
+      // the tool executes once, then Gemini quota is exhausted on turn 2
+      // synthesis -> Cloudflare Gemma finishes WITHOUT re-running the tool.
       const holidayRespPart = payload.contents
         .flatMap((c) => c.parts || [])
         .find((p) => p.functionResponse?.name === "getPublicHolidays");
       if (holidayRespPart) {
-        const prevFnCallPart = payload.contents
-          .flatMap((c) => c.parts || [])
-          .find((p) => p.functionCall?.name === "getPublicHolidays");
-        assert.equal(prevFnCallPart.thoughtSignature, "skip_thought_signature_validator");
-        const holidayData = holidayRespPart.functionResponse.response;
+        return Response.json(
+          { error: { code: 429, message: "Resource has been exhausted. Check your quota.", status: "RESOURCE_EXHAUSTED" } },
+          { status: 429 }
+        );
+      }
+      if (declNames.includes("getPublicHolidays")) {
         return Response.json({
           candidates: [
             {
@@ -412,7 +410,8 @@ test("Test 6 & 7: BASIC_TOOLS and ADVANCED_TOOLS work through Google backup and 
                 role: "model",
                 parts: [
                   {
-                    text: `The next public holiday in India is ${holidayData.nextHoliday.name} on ${holidayData.nextHoliday.date}.`
+                    functionCall: { id: "g_hol_1", name: "getPublicHolidays", args: { country: "India" } },
+                    thoughtSignature: "sig_hol_1"
                   }
                 ]
               }
@@ -580,11 +579,32 @@ test("Test 6 & 7: BASIC_TOOLS and ADVANCED_TOOLS work through Google backup and 
     nowProvider: () => new Date("2026-12-06T14:30:00Z")
   });
   const env = {
+    AI: {
+      async run(model, payload) {
+        cfSynthesisCalls++;
+        const toolMsg = (payload.messages || []).find(
+          (m) => m.role === "tool" && m.name === "getPublicHolidays"
+        );
+        if (!toolMsg) {
+          throw new Error("Gemma synthesis expected the holiday tool output in messages");
+        }
+        const holidayData = JSON.parse(toolMsg.content);
+        return {
+          choices: [{
+            message: {
+              role: "assistant",
+              content: `The next public holiday in India is ${holidayData.nextHoliday.name} on ${holidayData.nextHoliday.date}.`
+            }
+          }]
+        };
+      }
+    },
     Nasha_Assistant: "cf-secret",
     GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345"
   };
 
-  // Mid-flight failover: CF called getPublicHolidays -> tool ran ONCE -> CF failed on turn 2 -> Gemini finished without re-running tool
+  // Mid-flight failover: Gemini called getPublicHolidays -> tool ran ONCE ->
+  // Gemini quota exhausted on turn 2 -> Gemma finished without re-running tool
   const holidayRes = await handler.fetch(
     new Request("https://example.com/", {
       method: "POST",
@@ -594,7 +614,10 @@ test("Test 6 & 7: BASIC_TOOLS and ADVANCED_TOOLS work through Google backup and 
   );
   assert.equal(holidayRes.status, 200);
   assert.equal(externalHolidayCalls, 1, "Public holiday tool must execute ONCE even across mid-flight failover");
-  assert.equal(cfCallsForHoliday, 2);
+  // ai-utils invokes the synthesis turn twice (recursive + top-level) with the
+  // same tool-output payload; the invariant that matters is the holiday tool
+  // executed exactly once (asserted above via externalHolidayCalls).
+  assert.ok(cfSynthesisCalls >= 1, "Gemma must synthesize after Gemini quota failover");
   assert.match((await holidayRes.json()).reply, /Christmas on 2026-12-25/);
 
   // Combined BASIC_TOOLS via Gemini backup
@@ -633,10 +656,13 @@ test("Test 6 & 7: BASIC_TOOLS and ADVANCED_TOOLS work through Google backup and 
 
 test("Test 9: Invalid Google API key produces clear server-side diagnostic without exposing the key", async () => {
   const fakeBadKey = "AIzaInvalidTestKey9876543210987654321";
+  let cfCalls = 0;
 
   const mockFetch = createDualProviderFetchMock({
-    cfResponder: async () =>
-      Response.json({ success: false, errors: [{ code: 4006, message: "Neurons exhausted" }] }, { status: 400 }),
+    cfResponder: async () => {
+      cfCalls++;
+      return Response.json({ success: false, errors: [{ code: 4006, message: "Neurons exhausted" }] }, { status: 400 });
+    },
     geminiResponder: async () =>
       Response.json(
         {
@@ -672,17 +698,19 @@ test("Test 9: Invalid Google API key produces clear server-side diagnostic witho
   const json = JSON.parse(bodyText);
   assert.match(json.error, /authentication failed/i);
 
-  const diagnosticLog = logs.find((l) => l.text.includes("aiBackupDiagnostic"));
+  assert.equal(cfCalls, 0, "Auth failure on the Gemini primary must NOT fall back to Cloudflare");
+  const diagnosticLog = logs.find((l) => l.text.includes("aiPrimaryDiagnostic"));
   assert.ok(diagnosticLog, "Must log clear server-side diagnostic for invalid GEMINI_API_KEY");
   assert.match(diagnosticLog.text, /Verify the GEMINI_API_KEY Worker secret/);
   assert.equal(logs.some((l) => l.text.includes(fakeBadKey)), false, "API key must NEVER appear in logs");
 });
 
-test("Configured GEMINI_MODEL override and explicit BACKUP_TOOLS_UNSUPPORTED handling work cleanly", async () => {
+test("Configured GEMINI_MODEL override falls back to Gemma when the Gemini model cannot call tools", async () => {
   let requestedModelUrl = "";
   const mockFetch = createDualProviderFetchMock({
-    cfResponder: async () =>
-      Response.json({ success: false, errors: [{ message: "Unavailable" }] }, { status: 503 }),
+    cfResponder: async () => {
+      throw new Error("Should use env.AI binding in this test");
+    },
     geminiResponder: async (_payload, url) => {
       requestedModelUrl = url;
       return Response.json(
@@ -696,8 +724,70 @@ test("Configured GEMINI_MODEL override and explicit BACKUP_TOOLS_UNSUPPORTED han
         { status: 400 }
       );
     },
-    externalResponder: async () => new Response("")
+    externalResponder: async (url) => {
+      if (url.includes("date.nager.at")) return new Response(null, { status: 204 });
+      if (url.includes("calendar.google.com/calendar/ical/en.indian")) {
+        return new Response(
+          "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261225\r\nSUMMARY:Christmas\r\nEND:VEVENT\r\nEND:VCALENDAR",
+          { status: 200 }
+        );
+      }
+      return new Response("");
+    }
   });
+
+  const env = {
+    AI: {
+      async run(model, payload) {
+        const toolNames = (payload.tools || []).map((t) => t.function?.name || t.name);
+        const toolMsg = (payload.messages || []).find(
+          (m) => m.role === "tool" && m.name === "getPublicHolidays"
+        );
+        if (toolMsg) {
+          const holidayData = JSON.parse(toolMsg.content);
+          return {
+            choices: [{
+              message: {
+                role: "assistant",
+                content: `The next public holiday in India is ${holidayData.nextHoliday.name} on ${holidayData.nextHoliday.date}.`
+              }
+            }]
+          };
+        }
+        if (toolNames.includes("chooseTool")) {
+          return {
+            choices: [{
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [{
+                  id: "c1",
+                  type: "function",
+                  function: { name: "chooseTool", arguments: JSON.stringify({ tools: ["getPublicHolidays"] }) }
+                }]
+              }
+            }]
+          };
+        }
+        return {
+          choices: [{
+            message: {
+              role: "assistant",
+              content: "",
+              tool_calls: [{
+                id: "cf_hol_1",
+                type: "function",
+                function: { name: "getPublicHolidays", arguments: JSON.stringify({ country: "India" }) }
+              }]
+            }
+          }]
+        };
+      }
+    },
+    Nasha_Assistant: "cf-secret",
+    GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345",
+    GEMINI_MODEL: "gemma-3-27b-it"
+  };
 
   const handler = createWorkerHandler({ fetchImpl: mockFetch });
   const res = await handler.fetch(
@@ -705,17 +795,14 @@ test("Configured GEMINI_MODEL override and explicit BACKUP_TOOLS_UNSUPPORTED han
       method: "POST",
       body: JSON.stringify({ message: "What is the next public holiday in India?" })
     }),
-    {
-      Nasha_Assistant: "cf-secret",
-      GEMINI_API_KEY: "AIzaFakeSecretKeyForTestingOnly12345",
-      GEMINI_MODEL: "gemma-3-27b-it"
-    }
+    env
   );
 
-  assert.equal(res.status, 502);
+  assert.equal(res.status, 200, "Gemma backup must complete the request when the Gemini model cannot call tools");
   assert.match(requestedModelUrl, /models\/gemma-3-27b-it:generateContent$/);
-  const json = await res.json();
-  assert.match(json.error, /does not support tool calling/i);
+  assert.equal(res.headers.get("X-Nasha-Ai-Provider"), "cloudflare");
+  assert.equal(res.headers.get("X-Nasha-Fallback-Reason"), "primary_tools_unsupported");
+  assert.match((await res.json()).reply, /Christmas on 2026-12-25/);
 });
 
 test("buildGeminiRequestPayload and normalizeGeminiResponse preserve thoughtSignature and tool call IDs", () => {
@@ -772,18 +859,19 @@ test("buildGeminiRequestPayload and normalizeGeminiResponse preserve thoughtSign
   assert.deepEqual(normalized.tool_calls, []);
 });
 
-test("Failover Scenarios 3, 4, 5, 6, 8: Backup enforces webSearch via ANY toolConfig, recovers when primary lacks tool access, and blocks outdated memory on search failure", async () => {
-  // Scenario 3 + 4 + 5: Primary fails because it cannot access/use tools -> backup activates,
-  // buildGeminiRequestPayload forces webSearch via mode=ANY, and backup summarizes verified results.
+test("Failover Scenarios 3, 4, 5, 6, 8: Gemini primary enforces webSearch via ANY toolConfig when search is required, and router blocks outdated memory on search failure", async () => {
+  // Scenario 3 + 4 + 5: Gemini is primary now; buildGeminiRequestPayload
+  // forces webSearch via mode=ANY for required-search routes, and Gemini
+  // summarizes verified results. Cloudflare must not be called.
   const observedGeminiToolConfigs = [];
   let webSearchHits = 0;
+  let cfCalls = 0;
 
   const mockFetchSuccess = createDualProviderFetchMock({
-    cfResponder: async () =>
-      Response.json(
-        { success: false, errors: [{ message: "Function calling is not supported for this request" }] },
-        { status: 400 }
-      ),
+    cfResponder: async () => {
+      cfCalls++;
+      throw new Error("Cloudflare must not be called when Gemini primary succeeds");
+    },
     geminiResponder: async (payload) => {
       observedGeminiToolConfigs.push(payload.toolConfig || null);
       const hasFnResponse = payload.contents.some((c) =>
@@ -854,8 +942,9 @@ test("Failover Scenarios 3, 4, 5, 6, 8: Backup enforces webSearch via ANY toolCo
   );
 
   assert.equal(okRes.status, 200);
+  assert.equal(cfCalls, 0);
   assert.equal(okRes.headers.get("X-Nasha-Ai-Provider"), "google_ai_studio");
-  assert.equal(okRes.headers.get("X-Nasha-Fallback-Reason"), "primary_tools_unsupported");
+  assert.equal(okRes.headers.get("X-Nasha-Fallback-Reason"), null);
   assert.equal(observedGeminiToolConfigs[0]?.functionCallingConfig?.mode, "ANY");
   assert.deepEqual(observedGeminiToolConfigs[0]?.functionCallingConfig?.allowedFunctionNames, ["webSearch"]);
   assert.equal(observedGeminiToolConfigs[1], null, "Turn 2 synthesis must NOT force another tool call");
@@ -864,11 +953,12 @@ test("Failover Scenarios 3, 4, 5, 6, 8: Backup enforces webSearch via ANY toolCo
   assert.match(okJson.reply, /Joseph Vijay/);
   assert.match(okJson.reply, /https:\/\/www\.tn\.gov\.in\/cm/);
 
-  // Scenario 6 + 8: Web search fails and backup attempts to answer from outdated memory ("M.K. Stalin") ->
+  // Scenario 6 + 8: Web search fails and the model attempts to answer from outdated memory ("M.K. Stalin") ->
   // Router safety guard blocks outdated memory and reports verification failure honestly.
   const mockFetchSearchFails = createDualProviderFetchMock({
-    cfResponder: async () =>
-      Response.json({ success: false, errors: [{ code: 4006, message: "Quota exhausted" }] }, { status: 400 }),
+    cfResponder: async () => {
+      throw new Error("Cloudflare must not be called when Gemini primary handles the request");
+    },
     geminiResponder: async (payload) => {
       const hasFnResponse = payload.contents.some((c) =>
         c.parts?.some((p) => Boolean(p.functionResponse))
