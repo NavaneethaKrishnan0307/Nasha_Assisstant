@@ -103,15 +103,16 @@ class LocalWifiAudioReceiverClient(
         scope: CoroutineScope,
         httpPort: Int = DEFAULT_HTTP_PORT,
         udpPort: Int = DEFAULT_UDP_PORT,
-        prebufferChunks: Int = 2,
+        prebufferChunks: Int = 3,
         onStateUpdate: (LocalWifiReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 8)
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 12)
         val sink = sinkFactory()
         val prebuffering = AtomicBoolean(true)
         val resumePrebufferTarget = AtomicInteger(prebufferChunks.coerceAtLeast(1))
+        val needFadeIn = AtomicBoolean(false)
 
         active.set(true)
         receiving.set(false)
@@ -237,7 +238,9 @@ class LocalWifiAudioReceiverClient(
                                 latestMessage = msg
                                 latestError = null
                                 emitState()
-                            }
+                            },
+                            resumePrebufferTarget = resumePrebufferTarget,
+                            needFadeIn = needFadeIn
                         )
                     }
                 }
@@ -287,11 +290,6 @@ class LocalWifiAudioReceiverClient(
                     if (!parsed.isNonSilent) packetsSilent.incrementAndGet()
 
                     if (parsed.payload.isNotEmpty()) {
-                        // Live catch-up: keep backlog small so receivers stay closely
-                        // synced with the transmitter instead of drifting behind.
-                        while (jitterQueue.size() > 5) {
-                            jitterQueue.poll(timeoutMs = 0L) ?: break
-                        }
                         jitterQueue.offer(
                             AudioStreamProtocol.PcmChunk(
                                 pcmBytes = parsed.payload,
@@ -384,11 +382,11 @@ class LocalWifiAudioReceiverClient(
                         if (chunk.pcmBytes.isNotEmpty()) {
                             lastChunkSilent = chunk.isSilent
                             sink.configure(chunk.sampleRateHz, chunk.channels)
-                            sink.writePcm(chunk.pcmBytes)
                             if (chunk.isSilent) {
                                 // Keep feeding the speaker (timing), but do not claim
                                 // audible playback: the source app is likely blocking
                                 // AudioPlaybackCapture and Mobile 1 is sending silence.
+                                sink.writePcm(chunk.pcmBytes)
                                 playing.set(false)
                                 consecutiveSilentChunks++
                                 if (consecutiveSilentChunks == SILENT_CHUNKS_TO_REPORT) {
@@ -406,6 +404,12 @@ class LocalWifiAudioReceiverClient(
                                 }
                             } else {
                                 consecutiveSilentChunks = 0
+                                val pcmToWrite = if (needFadeIn.getAndSet(false)) {
+                                    AudioStreamProtocol.applyFadeInPcm16(chunk.pcmBytes, chunk.sampleRateHz, chunk.channels)
+                                } else {
+                                    chunk.pcmBytes
+                                }
+                                sink.writePcm(pcmToWrite)
                                 playing.set(true)
                                 if (latestStatus != ReceiverStatus.PLAYING) {
                                     latestStatus = ReceiverStatus.PLAYING
@@ -452,7 +456,9 @@ class LocalWifiAudioReceiverClient(
         jitterQueue: AudioStreamProtocol.BufferedAudioQueue,
         sink: ReceiverPcmSink,
         prebuffering: AtomicBoolean,
-        onStatusUpdate: (ReceiverStatus, String) -> Unit
+        onStatusUpdate: (ReceiverStatus, String) -> Unit,
+        resumePrebufferTarget: AtomicInteger,
+        needFadeIn: AtomicBoolean
     ) {
         try {
             socket.soTimeout = 3000
@@ -519,6 +525,32 @@ class LocalWifiAudioReceiverClient(
                         "OK",
                         """{"ok":true,"udpPort":$udpPort,"sampleRate":$sr}"""
                     )
+                }
+
+                method == "POST" && path == "/audio/stream/pause" -> {
+                    playing.set(false)
+                    prebuffering.set(true)
+                    resumePrebufferTarget.set(1)
+                    needFadeIn.set(true)
+                    jitterQueue.clear()
+                    sink.flushSilence()
+                    onStatusUpdate(
+                        ReceiverStatus.CONNECTED_BUFFERING,
+                        "Paused by transmitter — waiting to resume live song..."
+                    )
+                    Triple(200, "OK", """{"paused":true}""")
+                }
+
+                method == "POST" && path == "/audio/stream/resume" -> {
+                    jitterQueue.clear()
+                    prebuffering.set(true)
+                    resumePrebufferTarget.set(1)
+                    needFadeIn.set(true)
+                    onStatusUpdate(
+                        ReceiverStatus.CONNECTED_BUFFERING,
+                        "Resuming live song from Mobile 1..."
+                    )
+                    Triple(200, "OK", """{"resumed":true}""")
                 }
 
                 method == "POST" && path == "/audio/stream/stop" -> {
@@ -614,10 +646,10 @@ class LocalWifiAudioReceiverClient(
         const val DEFAULT_HTTP_PORT = 8889
         const val DEFAULT_UDP_PORT = AudioStreamProtocol.DEFAULT_UDP_PORT
 
-        // ~60 ms of consecutive silent 20 ms chunks while receiving means the
-        // source app paused/stopped (or is delivering blocked-capture silence):
-        // flush buffered audio promptly for an immediate pause.
-        const val SILENT_CHUNKS_TO_REPORT = 3
+        // Energy-only fallback (~200 ms of sustained silence) so quiet intros
+        // in music do not false-break playback; explicit /audio/stream/pause
+        // still flushes immediately.
+        const val SILENT_CHUNKS_TO_REPORT = 10
 
         fun detectLocalIpv4Addresses(): List<String> {
             val results = mutableListOf<String>()

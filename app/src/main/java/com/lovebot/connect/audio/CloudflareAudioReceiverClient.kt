@@ -88,9 +88,11 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
         release()
         val channelMask = if (safeCh == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        // ~160 ms of AudioTrack buffering: tighter sync with the transmitter
-        // than 240 ms while still avoiding crackle on slower devices (e.g. vivo 8.1).
-        val targetBuf = (safeRate * safeCh * 2 * 16) / 100
+        // Adaptive AudioTrack buffer: 200 ms on older/slower devices (API < 28,
+        // e.g. vivo Android 8.1) to prevent crackle/breaking; 140 ms on modern
+        // devices (API 28+) for tighter live sync with the transmitter.
+        val bufferMs = if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P) 20 else 14
+        val targetBuf = (safeRate * safeCh * 2 * bufferMs) / 100
         val bufBytes = maxOf(minBuf * 2, targetBuf)
 
         val audioTrack = AudioTrack.Builder()
@@ -304,15 +306,15 @@ class CloudflareAudioReceiverClient(
         deviceId: String,
         deviceToken: String,
         deviceName: String = "LoveBot Phone Receiver",
-        // Balanced for tighter sync with the transmitter over the internet:
-        // 4 packets at 100 ms = ~400 ms prebuffer (down from 1,000 ms), with
-        // live catch-up trimming below to prevent drift.
-        prebufferChunks: Int = 4,
+        // Smooth headroom over internet relay: 6 packets at 100 ms = ~600 ms
+        // prevents mid-song breaking/crackle during mobile-network jitter while
+        // explicit playback_paused / playback_resumed signals handle instant sync.
+        prebufferChunks: Int = 6,
         onStateUpdate: (PhoneReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 16)
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 24)
         val sink = sinkFactory()
         val cleanBase = normalizeHttpBase(baseUrl)
 
@@ -340,6 +342,7 @@ class CloudflareAudioReceiverClient(
         // lower the resume target immediately (warm path), while a network
         // stall (playback underrun) restores the full safety prebuffer.
         val resumePrebufferTarget = AtomicInteger(prebufferChunks.coerceAtLeast(1))
+        val needFadeIn = AtomicBoolean(false)
 
         fun emitState() {
             onStateUpdate(
@@ -453,8 +456,9 @@ class CloudflareAudioReceiverClient(
                                 // not written to the speaker at all.
                                 playing.set(false)
                                 consecutiveSilentChunks++
-                                if (consecutiveSilentChunks >= 2 && !flushedForSilence) {
+                                if (consecutiveSilentChunks >= 3 && !flushedForSilence) {
                                     flushedForSilence = true
+                                    needFadeIn.set(true)
                                     sink.flushSilence()
                                     jitterQueue.clear()
                                     prebuffering.set(true)
@@ -469,7 +473,12 @@ class CloudflareAudioReceiverClient(
                                 consecutiveSilentChunks = 0
                                 flushedForSilence = false
                                 sink.configure(chunk.sampleRateHz, chunk.channels)
-                                sink.writePcm(chunk.pcmBytes)
+                                val pcmToWrite = if (needFadeIn.getAndSet(false)) {
+                                    AudioStreamProtocol.applyFadeInPcm16(chunk.pcmBytes, chunk.sampleRateHz, chunk.channels)
+                                } else {
+                                    chunk.pcmBytes
+                                }
+                                sink.writePcm(pcmToWrite)
                                 playing.set(true)
                                 if (latestStatus != ReceiverStatus.PLAYING) {
                                     latestStatus = ReceiverStatus.PLAYING
@@ -623,11 +632,6 @@ class CloudflareAudioReceiverClient(
                             packetsRx.incrementAndGet()
 
                             if (parsed.payload.isNotEmpty()) {
-                                // Live catch-up: trim oldest excess packets if backlog
-                                // grows beyond ~800 ms so playback stays synced with live.
-                                while (jitterQueue.size() > 8) {
-                                    jitterQueue.poll(timeoutMs = 0L) ?: break
-                                }
                                 jitterQueue.offer(
                                     AudioStreamProtocol.PcmChunk(
                                         pcmBytes = parsed.payload,
@@ -657,6 +661,26 @@ class CloudflareAudioReceiverClient(
                                     sink.flushSilence()
                                     latestMessage = json.optString("reason", "Stream stopped by Mobile 1")
                                     wsClosed.set(true)
+                                }
+                                "playback_paused" -> {
+                                    playing.set(false)
+                                    prebuffering.set(true)
+                                    resumePrebufferTarget.set(1)
+                                    needFadeIn.set(true)
+                                    jitterQueue.clear()
+                                    sink.flushSilence()
+                                    latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                                    latestMessage = "Paused by transmitter — waiting to resume live song..."
+                                    emitState()
+                                }
+                                "playback_resumed" -> {
+                                    jitterQueue.clear()
+                                    prebuffering.set(true)
+                                    resumePrebufferTarget.set(1)
+                                    needFadeIn.set(true)
+                                    latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                                    latestMessage = "Resuming live song from Mobile 1..."
+                                    emitState()
                                 }
                                 "source_silence" -> {
                                     // Transmitter detected the source stopped/paused and

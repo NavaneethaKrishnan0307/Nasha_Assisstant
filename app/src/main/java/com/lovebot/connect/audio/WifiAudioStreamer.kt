@@ -463,12 +463,34 @@ class WifiAudioStreamer(
         host: String = currentHost,
         httpPort: Int = currentHttpPort
     ): Boolean {
+        return sendSimpleControlSync("stop", host, httpPort)
+    }
+
+    fun sendPauseControlSync(
+        host: String = currentHost,
+        httpPort: Int = currentHttpPort
+    ): Boolean {
+        return sendSimpleControlSync("pause", host, httpPort)
+    }
+
+    fun sendResumeControlSync(
+        host: String = currentHost,
+        httpPort: Int = currentHttpPort
+    ): Boolean {
+        return sendSimpleControlSync("resume", host, httpPort)
+    }
+
+    private fun sendSimpleControlSync(
+        action: String,
+        host: String = currentHost,
+        httpPort: Int = currentHttpPort
+    ): Boolean {
         val targets = parseTargets(host, httpPort)
         if (targets.isEmpty()) return false
         return targets.any { (cleaned, effectivePort) ->
             try {
                 val req = Request.Builder()
-                    .url("http://$cleaned:$effectivePort/audio/stream/stop")
+                    .url("http://$cleaned:$effectivePort/audio/stream/$action")
                     .post(ByteArray(0).toRequestBody(null))
                     .build()
                 httpClient.newCall(req).execute().use { it.isSuccessful }
