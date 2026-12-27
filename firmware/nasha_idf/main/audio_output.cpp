@@ -14,7 +14,8 @@ namespace nasha::audio_out {
 
 static const char* TAG = "nasha_spk";
 static constexpr size_t kRingCapacityBytes   = 1024 * 1024; // ~21.8 s @ 24 kHz mono s16le in 8 MB PSRAM
-static constexpr size_t kPrebufferBytes      = 24000;       // 0.5 s initial cushion (gapless Alexa start)
+static constexpr size_t kPrebufferBytes      = 24000;       // 0.5 s initial cushion for fast TTS voice start
+static constexpr size_t kMusicPrebufferBytes = 96000;       // 2.0 s jitter cushion for continuous gapless music
 static constexpr size_t kFadeInSamples       = 64;          // ~2.6 ms pop-free start ramp
 
 static i2s_chan_handle_t s_txChan = nullptr;
@@ -102,9 +103,13 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
             popped = avail;
             if (s_count == 0 && s_streaming) {
                 s_underrunCount = s_underrunCount + 1;
+                if (s_currentStreamIsMusic) {
+                    ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering 2.0 s for smooth playback",
+                             static_cast<unsigned long>(s_underrunCount));
+                    s_prebufferTarget = kMusicPrebufferBytes;
+                    s_prebuffering = true;
+                }
             }
-            // Do NOT re-enter prebuffering mid-utterance — resume immediately as soon as the next packet lands!
-            // Hardware I2S DMA auto_clear emits clean silence during any momentary network gap.
         }
     }
     xSemaphoreGive(s_ringMtx);
@@ -266,7 +271,11 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
             ESP_LOGI(TAG, "First 24kHz audio frame received (type=%u, %u bytes) -> buffering",
                      hdr.streamType, hdr.payloadBytes);
         }
-        s_currentStreamIsMusic = (hdr.streamType == nasha::protocol::kStreamMusicDownlink24k);
+        bool isMusic = (hdr.streamType == nasha::protocol::kStreamMusicDownlink24k);
+        s_currentStreamIsMusic = isMusic;
+        if (isMusic && s_prebuffering) {
+            s_prebufferTarget = kMusicPrebufferBytes;
+        }
         s_packetsRx = s_packetsRx + 1;
         ringPush(data + nasha::protocol::kBinaryHeaderSize, hdr.payloadBytes);
         if ((hdr.flags & nasha::protocol::kFlagEndOfUtterance) != 0) {

@@ -417,7 +417,7 @@ class UniversalAudioCaptureService : Service() {
             // Target mono PCM byte count per outbound packet (e.g. 9600 bytes = 100ms @ 48kHz 16-bit mono)
             val targetPacketBytes = ((targetSampleRateHz * effectiveChunkMs) / 1000) * 2
             val accumulator = ByteArrayOutputStream(targetPacketBytes * 2)
-            val nashaMusicPacketBytes = 7680 // 160 ms @ 24 kHz mono s16le (6.25 pkt/s, single WS/TLS frame)
+            val nashaMusicPacketBytes = 3840 // 80 ms @ 24 kHz mono s16le (fits inside ESP32 5760B TCP RX window, 12.5 pkt/s)
             val nashaMusicBuf = ByteArrayOutputStream(nashaMusicPacketBytes * 2)
             var nashaMusicSeq = 1L
             var nashaMusicSynced = false
@@ -548,12 +548,12 @@ class UniversalAudioCaptureService : Service() {
                         )
                     )
 
-                    // Forward captured playback audio straight into Nasha v1 Relay -> ESP32-S3 speaker
-                    // (skipped while Kokoro TTS is speaking so voice replies stay crystal clear and unbroken).
+                    // Forward captured playback audio straight into Nasha v1 Relay -> ESP32-S3 speaker.
+                    // Keep sending quiet beats during active playback so timing stays unbroken (skip only during TTS).
                     val relayState = com.lovebot.connect.service.NashaRelayService.uiState.value
                     val canSendToNashaV1 = relayState.peerOnline &&
                         relayState.phase != com.lovebot.connect.service.NashaRelayUiState.Phase.SPEAKING &&
-                        !stats.isSilent
+                        (playbackRunning || !stats.isSilent)
                     if (canSendToNashaV1) {
                         val pcm24k = AudioStreamProtocol.resamplePcm16ToMono(
                             inputBytes = packetPcm,
@@ -591,7 +591,7 @@ class UniversalAudioCaptureService : Service() {
                                     sampleRateHz = com.lovebot.connect.network.NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
                                     sessionId = nashaMusicSessionId,
                                     payload = slice,
-                                    flags = com.lovebot.connect.network.NashaRelayProtocol.FLAG_NON_SILENT
+                                    flags = if (stats.isSilent) 0 else com.lovebot.connect.network.NashaRelayProtocol.FLAG_NON_SILENT
                                 )
                                 com.lovebot.connect.service.NashaRelayService.sendMusicFrame(frame)
                             }
