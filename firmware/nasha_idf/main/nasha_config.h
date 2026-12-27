@@ -25,7 +25,7 @@ constexpr gpio_num_t NASHA_TFT_MOSI_PIN = GPIO_NUM_11;
 constexpr gpio_num_t NASHA_TFT_SCK_PIN  = GPIO_NUM_12;
 constexpr gpio_num_t NASHA_TFT_MISO_PIN = GPIO_NUM_13;
 constexpr gpio_num_t NASHA_TFT_RST_PIN  = GPIO_NUM_8;
-constexpr uint8_t    NASHA_TFT_MADCTL   = 0x20; // MV=1, RGB, full 320x240 landscape (no mirror, no snow)
+constexpr uint8_t    NASHA_TFT_MADCTL   = 0x00; // Hardware 240x320 RGB un-mirrored (320x240 landscape rotated in software)
 
 // Shared SPI chip selects kept HIGH when unused
 constexpr gpio_num_t NASHA_TOUCH_SPI_CS = GPIO_NUM_14;
