@@ -260,6 +260,18 @@ class NashaRelayService : Service() {
                 resumeMusicIfDucked()
                 _uiState.value = _uiState.value.copy(phase = NashaRelayUiState.Phase.CONNECTED)
             }
+            // ---- Serial/Terminal text turn (skips STT, runs full AI + tools + Kokoro TTS) ----
+            "transcript" -> {
+                val text = json.optString("text", "").trim()
+                if (text.isNotBlank()) {
+                    pendingMusicDuck = true
+                    connectionManager.sendControl("media_control", extras = mapOf("action" to "duck"))
+                    runTextConversationTurn(
+                        sessionId = sessionId.ifBlank { "cli-${System.currentTimeMillis()}" },
+                        transcript = text
+                    )
+                }
+            }
             // ---- Telemetry / Dashboard ----
             "device_status" -> {
                 val telemetry = Esp32DeviceTelemetry.fromJson(json)
@@ -387,77 +399,7 @@ class NashaRelayService : Service() {
                 }
                 _uiState.value = _uiState.value.copy(lastTranscript = transcript, lastError = null)
                 connectionManager.sendControl("transcript", sessionId, mapOf("text" to transcript))
-
-                val outcome = aiApi.sendMessage(
-                    message = transcript,
-                    profileId = settingsProvider.getOrCreateProfileId(),
-                    deviceSecret = settingsProvider.getOrCreateDeviceSecret(),
-                    languageTag = settingsProvider.getVoiceSettings().languageTag
-                )
-                val (rawReply, deviceAction) = when (outcome) {
-                    is NashaAiApiService.ApiOutcome.Success -> outcome.reply to outcome.deviceAction
-                    is NashaAiApiService.ApiOutcome.Failure -> {
-                        resumeMusicIfDucked()
-                        _uiState.value = _uiState.value.copy(
-                            phase = NashaRelayUiState.Phase.CONNECTED,
-                            lastError = outcome.error.toString()
-                        )
-                        return@launch
-                    }
-                }
-
-                // Execute phone-side actions (Control Manager gated WhatsApp, Reminders, Spotify, Alarms, etc.)
-                val finalReply = if (deviceAction != null) {
-                    val result = runDeviceActionFromRelay(deviceAction)
-                    when (result) {
-                        is DeviceActionExecutionResult.Executed ->
-                            result.spokenFeedback?.takeIf { it.isNotBlank() } ?: rawReply
-                        is DeviceActionExecutionResult.Failed ->
-                            result.reason
-                        is DeviceActionExecutionResult.NeedsContactsPermission ->
-                            "Please grant Contacts permission in the LoveBot app first."
-                    }
-                } else {
-                    rawReply
-                }
-
-                // Persist ESP32 voice turn in Chat History and mirror to bot
-                chatHistoryStore.saveTurn(
-                    rawPrompt = transcript,
-                    rawReply = finalReply,
-                    source = "esp32",
-                    notifyRemote = true
-                )
-
-                _uiState.value = _uiState.value.copy(
-                    phase = NashaRelayUiState.Phase.SPEAKING,
-                    lastReply = finalReply
-                )
-
-                connectionManager.sendControl("tts_start", sessionId)
-                connectionManager.sendAudioFrame(
-                    NashaRelayProtocol.encodeBinaryFrame(
-                        streamType = NashaRelayProtocol.STREAM_SYNC,
-                        sequenceNumber = 0,
-                        sampleRateHz = NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
-                        sessionId = sessionId,
-                        payload = ByteArray(0),
-                        flags = 0
-                    )
-                )
-
-                kokoroManager.synthesizeStreaming(finalReply) { pcm24k, _, isLast ->
-                    streamManager.streamDownlinkPcm24k(
-                        sessionId = sessionId,
-                        pcm24kLe = pcm24k,
-                        isLastChunkOfUtterance = isLast,
-                        sendBinary = { frame -> connectionManager.sendAudioFrame(frame) }
-                    )
-                }
-
-                connectionManager.sendControl("tts_end", sessionId)
-                resumeMusicIfDucked()
-                _uiState.value = _uiState.value.copy(phase = NashaRelayUiState.Phase.CONNECTED)
+                completeConversationTurn(sessionId, transcript)
             } catch (_: CancellationException) {
                 connectionManager.sendControl("cancel", sessionId)
                 resumeMusicIfDucked()
@@ -469,6 +411,103 @@ class NashaRelayService : Service() {
                 )
             }
         }
+    }
+
+    private fun runTextConversationTurn(sessionId: String, transcript: String) {
+        cancelActiveTurn()
+        activeTurnJob = scope.launch {
+            try {
+                _uiState.value = _uiState.value.copy(
+                    phase = NashaRelayUiState.Phase.THINKING,
+                    lastTranscript = transcript,
+                    lastError = null
+                )
+                connectionManager.sendControl("thinking", sessionId)
+                completeConversationTurn(sessionId, transcript)
+            } catch (_: CancellationException) {
+                connectionManager.sendControl("cancel", sessionId)
+                resumeMusicIfDucked()
+            } catch (e: Exception) {
+                resumeMusicIfDucked()
+                _uiState.value = _uiState.value.copy(
+                    phase = NashaRelayUiState.Phase.CONNECTED,
+                    lastError = e.message ?: "Turn failed"
+                )
+            }
+        }
+    }
+
+    private suspend fun completeConversationTurn(sessionId: String, transcript: String) {
+        val outcome = aiApi.sendMessage(
+            message = transcript,
+            profileId = settingsProvider.getOrCreateProfileId(),
+            deviceSecret = settingsProvider.getOrCreateDeviceSecret(),
+            languageTag = settingsProvider.getVoiceSettings().languageTag
+        )
+        val (rawReply, deviceAction) = when (outcome) {
+            is NashaAiApiService.ApiOutcome.Success -> outcome.reply to outcome.deviceAction
+            is NashaAiApiService.ApiOutcome.Failure -> {
+                resumeMusicIfDucked()
+                _uiState.value = _uiState.value.copy(
+                    phase = NashaRelayUiState.Phase.CONNECTED,
+                    lastError = outcome.error.toString()
+                )
+                return
+            }
+        }
+
+        // Execute phone-side actions (Control Manager gated WhatsApp, Reminders, Spotify, Alarms, etc.)
+        val finalReply = if (deviceAction != null) {
+            val result = runDeviceActionFromRelay(deviceAction)
+            when (result) {
+                is DeviceActionExecutionResult.Executed ->
+                    result.spokenFeedback?.takeIf { it.isNotBlank() } ?: rawReply
+                is DeviceActionExecutionResult.Failed ->
+                    result.reason
+                is DeviceActionExecutionResult.NeedsContactsPermission ->
+                    "Please grant Contacts permission in the LoveBot app first."
+            }
+        } else {
+            rawReply
+        }
+
+        // Persist ESP32 voice/CLI turn in Chat History and mirror to bot
+        chatHistoryStore.saveTurn(
+            rawPrompt = transcript,
+            rawReply = finalReply,
+            source = "esp32",
+            notifyRemote = true
+        )
+
+        _uiState.value = _uiState.value.copy(
+            phase = NashaRelayUiState.Phase.SPEAKING,
+            lastReply = finalReply
+        )
+
+        connectionManager.sendControl("tts_start", sessionId)
+        connectionManager.sendAudioFrame(
+            NashaRelayProtocol.encodeBinaryFrame(
+                streamType = NashaRelayProtocol.STREAM_SYNC,
+                sequenceNumber = 0,
+                sampleRateHz = NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
+                sessionId = sessionId,
+                payload = ByteArray(0),
+                flags = 0
+            )
+        )
+
+        kokoroManager.synthesizeStreaming(finalReply) { pcm24k, _, isLast ->
+            streamManager.streamDownlinkPcm24k(
+                sessionId = sessionId,
+                pcm24kLe = pcm24k,
+                isLastChunkOfUtterance = isLast,
+                sendBinary = { frame -> connectionManager.sendAudioFrame(frame) }
+            )
+        }
+
+        connectionManager.sendControl("tts_end", sessionId)
+        resumeMusicIfDucked()
+        _uiState.value = _uiState.value.copy(phase = NashaRelayUiState.Phase.CONNECTED)
     }
 
     private fun runDeviceActionFromRelay(

@@ -10,13 +10,17 @@
 #include "sync_store.h"
 #include "http_server.h"
 #include "display_ili9341.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -82,6 +86,183 @@ static void touchInputTask(void*) {
 
 static std::string s_activeDeviceId;
 static volatile bool s_peerOnline = false;
+
+static void handleSerialLine(const std::string& rawLine) {
+    size_t start = rawLine.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return;
+    size_t end = rawLine.find_last_not_of(" \t\r\n");
+    std::string line = rawLine.substr(start, end - start + 1);
+    std::string lower = line;
+    for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+    ESP_LOGI(TAG, "[CLI] > %s", line.c_str());
+
+    if (lower == "help" || lower == "?") {
+        ESP_LOGI(TAG, "=== Nasha Serial Test Commands ===");
+        ESP_LOGI(TAG, "  <any sentence>  -> Send text turn to Android app (AI + tools + Spotify + Kokoro TTS)");
+        ESP_LOGI(TAG, "  status          -> Wi-Fi, Relay, Peer, Heap, PSRAM, Volume, Reminders, Chats");
+        ESP_LOGI(TAG, "  pair            -> Issue a fresh 6-char pairing code on TFT");
+        ESP_LOGI(TAG, "  sync            -> Request reminders + chat history sync from phone");
+        ESP_LOGI(TAG, "  chime           -> Play speaker test chime on MAX98357A");
+        ESP_LOGI(TAG, "  vol+ / vol-     -> Adjust volume +/-10%% (or + / -)");
+        ESP_LOGI(TAG, "  mute / unmute   -> Toggle speaker mute");
+        ESP_LOGI(TAG, "  stop / cancel   -> Cancel active reply / return to IDLE");
+        ESP_LOGI(TAG, "  mic             -> Show mic noise floor & wake diagnostics");
+        ESP_LOGI(TAG, "  disp idle|listen|think|speak|clear -> Preview TFT modes");
+        return;
+    }
+
+    if (lower == "status") {
+        ESP_LOGI(TAG, "Wi-Fi=%s IP=%s | Relay=%s Peer=%s | Vol=%.0f%% Mute=%d | Rem=%d Chats=%d | Heap=%u B PSRAM=%u B",
+                 nasha::wifi::isConnected() ? "OK" : "DOWN",
+                 nasha::wifi::getIpAddress().c_str(),
+                 nasha::relay::isConnected() ? "OK" : "DOWN",
+                 s_peerOnline ? "ONLINE" : "OFFLINE",
+                 nasha::audio_out::getVolume() * 100.0f,
+                 nasha::audio_out::isMuted() ? 1 : 0,
+                 nasha::sync::getActiveReminderCount(),
+                 nasha::sync::getChatCount(),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+        return;
+    }
+
+    if (lower == "pair") {
+        auto pairRes = nasha::relay::startPairing(CONFIG_NASHA_RELAY_HOST, deriveDefaultDeviceId(), CONFIG_NASHA_DEVICE_NAME);
+        if (pairRes.ok) {
+            ESP_LOGI(TAG, ">>> NEW PAIRING CODE: %s <<<", pairRes.pairingCode.c_str());
+            nasha::display::showPairingCode(pairRes.pairingCode.c_str(), nasha::wifi::getIpAddress().c_str());
+        } else {
+            ESP_LOGW(TAG, "Pairing request failed");
+        }
+        return;
+    }
+
+    if (lower == "sync") {
+        if (nasha::relay::isConnected()) {
+            nasha::relay::sendControlJson(nasha::protocol::buildControlJson("reminders_request"));
+            nasha::relay::sendControlJson(nasha::protocol::buildControlJson("chat_history_request"));
+            ESP_LOGI(TAG, "Requested reminders + chat history sync");
+        } else {
+            ESP_LOGW(TAG, "Relay not connected");
+        }
+        return;
+    }
+
+    if (lower == "chime") {
+        nasha::audio_out::playChime("LoveBot Chime");
+        ESP_LOGI(TAG, "Played test chime");
+        return;
+    }
+
+    if (lower == "vol+" || lower == "+") {
+        float v = std::fmin(1.0f, nasha::audio_out::getVolume() + 0.1f);
+        nasha::audio_out::setVolume(v);
+        ESP_LOGI(TAG, "Volume -> %.0f%%", v * 100.0f);
+        return;
+    }
+
+    if (lower == "vol-" || lower == "-") {
+        float v = std::fmax(0.1f, nasha::audio_out::getVolume() - 0.1f);
+        nasha::audio_out::setVolume(v);
+        ESP_LOGI(TAG, "Volume -> %.0f%%", v * 100.0f);
+        return;
+    }
+
+    if (lower == "mute") {
+        nasha::audio_out::setMuted(true);
+        ESP_LOGI(TAG, "Speaker MUTED");
+        return;
+    }
+
+    if (lower == "unmute") {
+        nasha::audio_out::setMuted(false);
+        ESP_LOGI(TAG, "Speaker UNMUTED");
+        return;
+    }
+
+    if (lower == "stop" || lower == "cancel") {
+        nasha::wake::cancelActiveSession("serial_stop");
+        nasha::audio_out::cancelAndClear();
+        nasha::display::showMode(nasha::display::Mode::IDLE);
+        if (nasha::relay::isConnected()) {
+            nasha::relay::sendControlJson(nasha::protocol::buildControlJson("cancel"));
+        }
+        ESP_LOGI(TAG, "Stopped active session -> IDLE");
+        return;
+    }
+
+    if (lower == "mic") {
+        auto d = nasha::wake::getDiagnostics();
+        auto c = nasha::wake::getConfig();
+        ESP_LOGI(TAG, "Mic diag: noiseFloor=%.0f lastSpeech=%.0f lastRef=%.0f triggers=%lu echoSupp=%lu autoVad=%d",
+                 d.noiseFloorRms, d.lastSpeechRms, d.lastRefRms,
+                 static_cast<unsigned long>(d.triggerCount),
+                 static_cast<unsigned long>(d.echoSuppressedCount),
+                 c.autoTriggerOnVad ? 1 : 0);
+        return;
+    }
+
+    if (lower.rfind("disp ", 0) == 0) {
+        std::string m = lower.substr(5);
+        if (m == "idle") nasha::display::showMode(nasha::display::Mode::IDLE);
+        else if (m == "listen") nasha::display::showMode(nasha::display::Mode::LISTENING);
+        else if (m == "think") nasha::display::showMode(nasha::display::Mode::THINKING);
+        else if (m == "speak") nasha::display::showMode(nasha::display::Mode::SPEAKING);
+        else if (m == "clear") nasha::display::clearFullScreen();
+        else ESP_LOGW(TAG, "Unknown disp mode: %s", m.c_str());
+        return;
+    }
+
+    // Any other non-empty text -> send directly as a transcript turn to the Android app over relay!
+    if (!nasha::relay::isConnected()) {
+        ESP_LOGW(TAG, "Relay not connected — cannot send text turn");
+        return;
+    }
+    if (!s_peerOnline) {
+        ESP_LOGW(TAG, "Android app is OFFLINE — open app -> Nasha v1 Remote Relay first");
+        return;
+    }
+    char sid[32];
+    snprintf(sid, sizeof(sid), "cli-%lld", static_cast<long long>(esp_timer_get_time() / 1000LL));
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "transcript");
+    cJSON_AddStringToObject(root, "sessionId", sid);
+    cJSON_AddStringToObject(root, "text", line.c_str());
+    char* printed = cJSON_PrintUnformatted(root);
+    if (printed) {
+        bool ok = nasha::relay::sendControlJson(printed);
+        cJSON_free(printed);
+        if (ok) {
+            nasha::display::showMode(nasha::display::Mode::THINKING);
+            ESP_LOGI(TAG, "Sent text turn (%s) -> waiting for Android reply + Kokoro TTS", sid);
+        } else {
+            ESP_LOGW(TAG, "Failed to send text turn over relay");
+        }
+    }
+    cJSON_Delete(root);
+}
+
+static void serialConsoleTask(void*) {
+    std::string buf;
+    buf.reserve(192);
+    ESP_LOGI(TAG, "Serial test console ready! Type 'help' or any sentence (e.g. 'play Believer on Spotify').");
+    while (true) {
+        int ch = std::getchar();
+        if (ch == EOF) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+            continue;
+        }
+        if (ch == '\n' || ch == '\r') {
+            if (!buf.empty()) {
+                handleSerialLine(buf);
+                buf.clear();
+            }
+        } else if (buf.size() < 240 && ch >= 32 && ch < 127) {
+            buf.push_back(static_cast<char>(ch));
+        }
+    }
+}
 
 static void heartbeatTask(void*) {
     while (true) {
@@ -280,4 +461,5 @@ extern "C" void app_main(void) {
     xTaskCreatePinnedToCore(touchInputTask, "nasha_tch", 4096, nullptr, 2, nullptr, 0);
     xTaskCreatePinnedToCore(heartbeatTask, "nasha_hb", 4096, nullptr, 1, nullptr, 0);
     xTaskCreatePinnedToCore(reminderTickTask, "nasha_rem", 4096, nullptr, 2, nullptr, 0);
+    xTaskCreatePinnedToCore(serialConsoleTask, "nasha_cli", 4096, nullptr, 1, nullptr, 0);
 }
