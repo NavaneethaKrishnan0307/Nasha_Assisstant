@@ -111,6 +111,7 @@ class LocalWifiAudioReceiverClient(
         val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 8)
         val sink = sinkFactory()
         val prebuffering = AtomicBoolean(true)
+        val resumePrebufferTarget = AtomicInteger(prebufferChunks.coerceAtLeast(1))
 
         active.set(true)
         receiving.set(false)
@@ -341,6 +342,7 @@ class LocalWifiAudioReceiverClient(
                         jitterQueue.clear()
                         sink.flushSilence()
                         prebuffering.set(true)
+                        resumePrebufferTarget.set(1)
                         latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                         latestMessage = "Call ended — resuming live song..."
                         emitState()
@@ -368,7 +370,7 @@ class LocalWifiAudioReceiverClient(
                     }
 
                     if (prebuffering.get()) {
-                        if (jitterQueue.size() >= prebufferChunks.coerceAtLeast(1)) {
+                        if (jitterQueue.size() >= resumePrebufferTarget.get().coerceAtLeast(1)) {
                             prebuffering.set(false)
                         } else {
                             playing.set(false)
@@ -390,11 +392,12 @@ class LocalWifiAudioReceiverClient(
                                 playing.set(false)
                                 consecutiveSilentChunks++
                                 if (consecutiveSilentChunks == SILENT_CHUNKS_TO_REPORT) {
-                                    // ~200 ms of silence = source stopped/paused:
-                                    // flush buffered audio so the stop is prompt.
+                                    // Source stopped/paused: flush buffered audio immediately
+                                    // so the pause is heard right away, and resume on chunk #1.
                                     sink.flushSilence()
                                     jitterQueue.clear()
                                     prebuffering.set(true)
+                                    resumePrebufferTarget.set(1)
                                 }
                                 if (consecutiveSilentChunks >= SILENT_CHUNKS_TO_REPORT && latestStatus != ReceiverStatus.CONNECTED_BUFFERING) {
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
@@ -417,6 +420,7 @@ class LocalWifiAudioReceiverClient(
                         }
                         playing.set(false)
                         prebuffering.set(true)
+                        resumePrebufferTarget.set(prebufferChunks.coerceAtLeast(1))
                         latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                         emitState()
                     }
@@ -610,11 +614,10 @@ class LocalWifiAudioReceiverClient(
         const val DEFAULT_HTTP_PORT = 8889
         const val DEFAULT_UDP_PORT = AudioStreamProtocol.DEFAULT_UDP_PORT
 
-        // ~300 ms of consecutive silent 20 ms chunks while receiving means the
+        // ~60 ms of consecutive silent 20 ms chunks while receiving means the
         // source app paused/stopped (or is delivering blocked-capture silence):
-        // report it and flush buffered audio for a prompt stop. Shorter
-        // thresholds false-flushed on brief quiet moments in music.
-        const val SILENT_CHUNKS_TO_REPORT = 15
+        // flush buffered audio promptly for an immediate pause.
+        const val SILENT_CHUNKS_TO_REPORT = 3
 
         fun detectLocalIpv4Addresses(): List<String> {
             val results = mutableListOf<String>()

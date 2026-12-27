@@ -543,13 +543,12 @@ class CloudflareAudioRelayClient(
                         val chunk = queue.poll(timeoutMs = 50L) ?: continue
                         if (!wsOpen.get()) continue
 
-                        // Out-of-band stop signal, but only after ~300 ms of
-                        // SUSTAINED silence (3 packets at 100 ms): brief quiet
-                        // moments in music must not flush/clear the receiver
-                        // queue (that caused audible gaps/cracks).
+                        // Out-of-band stop signal after ~200 ms of sustained
+                        // silence (2 packets at 100 ms) so receivers pause
+                        // promptly when the transmitter pauses the song.
                         if (chunk.isSilent) {
                             consecutiveSilentPackets++
-                            if (consecutiveSilentPackets >= 3 && !sourceSilenceControlSent) {
+                            if (consecutiveSilentPackets >= 2 && !sourceSilenceControlSent) {
                                 sourceSilenceControlSent = true
                                 socket.send(JSONObject().apply {
                                     put("type", "source_silence")

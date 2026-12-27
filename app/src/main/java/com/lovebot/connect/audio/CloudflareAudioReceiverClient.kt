@@ -410,8 +410,8 @@ class CloudflareAudioReceiverClient(
                         jitterQueue.clear()
                         sink.flushSilence()
                         prebuffering.set(true)
-                        // Warm resume after hang-up so audio returns quickly.
-                        resumePrebufferTarget.set(2)
+                        // Warm resume after hang-up so audio returns on the first live packet.
+                        resumePrebufferTarget.set(1)
                         latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                         latestMessage = "Call ended — resuming live song..."
                         emitState()
@@ -453,14 +453,14 @@ class CloudflareAudioReceiverClient(
                                 // not written to the speaker at all.
                                 playing.set(false)
                                 consecutiveSilentChunks++
-                                if (consecutiveSilentChunks >= 3 && !flushedForSilence) {
+                                if (consecutiveSilentChunks >= 2 && !flushedForSilence) {
                                     flushedForSilence = true
                                     sink.flushSilence()
                                     jitterQueue.clear()
                                     prebuffering.set(true)
-                                    // Warm path: resume quickly on next start;
-                                    // a network stall (below) restores full safety.
-                                    resumePrebufferTarget.set(2)
+                                    // Warm path: resume on the first live packet after pause;
+                                    // a network stall (below) restores full safety prebuffer.
+                                    resumePrebufferTarget.set(1)
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                                     latestMessage = "Source silent — waiting for playback to resume..."
                                     emitState()
@@ -664,7 +664,7 @@ class CloudflareAudioReceiverClient(
                                     // instead of playing through the jitter queue.
                                     playing.set(false)
                                     prebuffering.set(true)
-                                    resumePrebufferTarget.set(2)
+                                    resumePrebufferTarget.set(1)
                                     jitterQueue.clear()
                                     sink.flushSilence()
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
