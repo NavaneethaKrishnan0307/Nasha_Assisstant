@@ -1,0 +1,19 @@
+name = "nasha-relay"
+main = "src/index.ts"
+compatibility_date = "2025-12-01"
+
+[durable_objects]
+bindings = [
+  { name = "NASHA_RELAY", class_name = "NashaRelay" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NashaRelay"]
+
+[vars]
+PAIRING_TTL_SECONDS = "300"
+MAX_CONTROL_BYTES = "16384"
+MAX_AUDIO_FRAME_BYTES = "32768"
+RATE_LIMIT_PER_SEC = "40"
+# Set optional secret via: npx wrangler secret put RELAY_PEPPER

@@ -575,9 +575,21 @@ export function createBasicTools({
     send_whatsapp: "send_whatsapp",
     whatsapp: "send_whatsapp",
     create_calendar_event: "create_calendar_event",
-    set_reminder: "create_calendar_event",
-    reminder: "create_calendar_event",
+    set_reminder: "create_reminder",
+    create_reminder: "create_reminder",
+    reminder: "create_reminder",
     calendar: "create_calendar_event",
+    play_spotify: "play_spotify",
+    play_music: "play_spotify",
+    play_song: "play_spotify",
+    spotify_play: "play_spotify",
+    spotify: "play_spotify",
+    media_control: "media_control",
+    pause_music: "media_control",
+    resume_music: "media_control",
+    stop_music: "media_control",
+    next_song: "media_control",
+    previous_song: "media_control",
     open_app: "open_app",
     launch_app: "open_app",
     open: "open_app",
@@ -593,14 +605,14 @@ export function createBasicTools({
   const executeDeviceAction = {
     name: "executeDeviceAction",
     description:
-      "Run an Android phone action: set_alarm, set_timer, make_call, send_sms, send_whatsapp, create_calendar_event, open_app, toggle_flashlight, open_wifi_settings, open_bluetooth_settings.",
+      "Run an Android phone action: set_alarm, set_timer, make_call, send_sms, send_whatsapp, create_reminder, create_calendar_event, play_spotify, media_control, open_app, toggle_flashlight, open_wifi_settings, open_bluetooth_settings.",
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
           description:
-            "set_alarm, set_timer, make_call, send_sms, send_whatsapp, create_calendar_event, open_app, toggle_flashlight, open_wifi_settings, open_bluetooth_settings"
+            "set_alarm, set_timer, make_call, send_sms, send_whatsapp, create_reminder, create_calendar_event, play_spotify, media_control, open_app, toggle_flashlight, open_wifi_settings, open_bluetooth_settings"
         },
         hour: {
           type: "integer",
@@ -649,6 +661,22 @@ export function createBasicTools({
         isGroup: {
           type: "boolean",
           description: "True when sending a WhatsApp message to a WhatsApp group"
+        },
+        query: {
+          type: "string",
+          description: "Song, artist, album, or playlist query for play_spotify"
+        },
+        artist: {
+          type: "string",
+          description: "Optional artist name for play_spotify"
+        },
+        title: {
+          type: "string",
+          description: "Optional song title for play_spotify"
+        },
+        mediaAction: {
+          type: "string",
+          description: "play, pause, resume, stop, next, or prev for media_control"
         }
       }
     },
@@ -753,7 +781,7 @@ export function createBasicTools({
         };
       }
 
-      if (action === "create_calendar_event") {
+      if (action === "create_reminder" || action === "create_calendar_event") {
         const label = coerceOptionalString(args?.label) || "Reminder";
         const date = coerceOptionalString(args?.date);
         const time = coerceOptionalString(args?.time);
@@ -761,10 +789,49 @@ export function createBasicTools({
           ok: true,
           clientExecutionRequired: true,
           deviceAction: {
-            type: "create_calendar_event",
+            type: action,
             label,
             ...(date ? { date } : {}),
             ...(time ? { time } : {})
+          }
+        };
+      }
+
+      if (action === "play_spotify") {
+        const query = coerceOptionalString(args?.query) || coerceOptionalString(args?.title) || coerceOptionalString(args?.label);
+        const artist = coerceOptionalString(args?.artist);
+        const title = coerceOptionalString(args?.title);
+        if (!query && !title && !artist) {
+          return {
+            ok: false,
+            error: "MISSING_SONG_QUERY",
+            message: "Please tell me which song or artist to play on Spotify."
+          };
+        }
+        return {
+          ok: true,
+          clientExecutionRequired: true,
+          deviceAction: {
+            type: "play_spotify",
+            query: query || [title, artist].filter(Boolean).join(" "),
+            ...(artist ? { artist } : {}),
+            ...(title ? { title } : {}),
+            mediaAction: "play"
+          }
+        };
+      }
+
+      if (action === "media_control") {
+        const rawMedia = coerceOptionalString(args?.mediaAction) || rawAction.replace(/_(music|song)$/, "");
+        const mediaAction = ["play", "pause", "resume", "stop", "next", "prev", "previous"].includes(rawMedia)
+          ? (rawMedia === "previous" ? "prev" : rawMedia)
+          : "play";
+        return {
+          ok: true,
+          clientExecutionRequired: true,
+          deviceAction: {
+            type: "media_control",
+            mediaAction
           }
         };
       }

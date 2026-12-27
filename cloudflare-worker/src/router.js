@@ -130,7 +130,10 @@ const DEVICE_ACTION_POSITIVE_PATTERNS = [
   /^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+(?:lovebot|nasha)[,\s]+)?(?:open|launch)\s+(?!the\s+webpage|a\s+webpage|a\s+technical\s+article|an?\s+article|https?:\/\/|the\s+url|the\s+link|the\s+website|the\s+booking|official\s+booking|booking\s+page|provider\s+page|ticket\s+page|movie\s+booking|train\s+booking|bus\s+booking|zomato\s+page)[a-z0-9][a-z0-9\s.+&-]{1,30}(?:\s+app)?$/i,
   /\b(?:turn|switch)\s+(?:on|off)\s+(?:the\s+|my\s+)?(?:flashlight|torch|flash|wi-?fi|bluetooth)\b/i,
   /\b(?:toggle|enable|disable)\s+(?:the\s+|my\s+)?(?:flashlight|torch|wi-?fi|bluetooth)\b/i,
-  /\b(?:open|show)\s+(?:the\s+|my\s+)?(?:wi-?fi|bluetooth)\s+settings\b/i
+  /\b(?:open|show)\s+(?:the\s+|my\s+)?(?:wi-?fi|bluetooth)\s+settings\b/i,
+  /\b(?:play|stream|put\s+on)\s+(?:the\s+song\s+|song\s+|music\s+|track\s+)?[a-z0-9][a-z0-9\s'&.,-]{1,60}(?:\s+on\s+spotify|\s+by\s+[a-z0-9\s'-]+)?$/i,
+  /\b(?:pause|resume|stop|skip)\s+(?:the\s+)?(?:music|song|track|spotify|playback)\b/i,
+  /\b(?:next|previous|prev)\s+(?:song|track)\b/i
 ];
 
 const TIER2_CLAUSE_INTENT_SIGNAL =
