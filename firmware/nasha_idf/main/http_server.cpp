@@ -220,16 +220,20 @@ static std::string readBody(httpd_req_t* req, size_t maxBytes) {
     return body;
 }
 
+static esp_err_t sendJsonClose(httpd_req_t* req, const char* json, ssize_t len = HTTPD_RESP_USE_STRLEN) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    return httpd_resp_send(req, json, len);
+}
+
 static esp_err_t handleWifiStatus(httpd_req_t* req) {
     std::string json = nasha::wifi::getStatusJson();
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, json.c_str(), static_cast<ssize_t>(json.size()));
+    return sendJsonClose(req, json.c_str(), static_cast<ssize_t>(json.size()));
 }
 
 static esp_err_t handleWifiScan(httpd_req_t* req) {
     std::string json = nasha::wifi::scanNetworksJson();
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, json.c_str(), static_cast<ssize_t>(json.size()));
+    return sendJsonClose(req, json.c_str(), static_cast<ssize_t>(json.size()));
 }
 
 static esp_err_t handleWifiProvision(httpd_req_t* req) {
@@ -237,14 +241,14 @@ static esp_err_t handleWifiProvision(httpd_req_t* req) {
     cJSON* doc = cJSON_Parse(body.c_str());
     if (!doc) {
         httpd_resp_set_status(req, "400 Bad Request");
-        return httpd_resp_sendstr(req, "{\"ok\":false,\"message\":\"Invalid JSON\"}");
+        return sendJsonClose(req, "{\"ok\":false,\"message\":\"Invalid JSON\"}");
     }
     const cJSON* jSsid = cJSON_GetObjectItem(doc, "ssid");
     const cJSON* jPass = cJSON_GetObjectItem(doc, "password");
     if (!cJSON_IsString(jSsid) || std::strlen(jSsid->valuestring) == 0) {
         cJSON_Delete(doc);
         httpd_resp_set_status(req, "400 Bad Request");
-        return httpd_resp_sendstr(req, "{\"ok\":false,\"message\":\"SSID required\"}");
+        return sendJsonClose(req, "{\"ok\":false,\"message\":\"SSID required\"}");
     }
     std::string ssid = jSsid->valuestring;
     std::string pass = cJSON_IsString(jPass) ? jPass->valuestring : "";
@@ -252,16 +256,14 @@ static esp_err_t handleWifiProvision(httpd_req_t* req) {
 
     nasha::wifi::provisionAndConnect(ssid, pass);
     std::string status = nasha::wifi::getStatusJson();
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, status.c_str(), static_cast<ssize_t>(status.size()));
+    return sendJsonClose(req, status.c_str(), static_cast<ssize_t>(status.size()));
 }
 
 static esp_err_t handleWifiReset(httpd_req_t* req) {
     nasha::wifi::clearCredentials();
     nasha::wifi::startSoftAp();
     nasha::display::showWifiSetup("Nasha_Setup_AP", "192.168.4.1");
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true,\"mode\":\"ap\"}");
+    return sendJsonClose(req, "{\"ok\":true,\"mode\":\"ap\"}");
 }
 
 static esp_err_t handleStudioStatus(httpd_req_t* req) {
@@ -286,8 +288,7 @@ static esp_err_t handleStudioStatus(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "packetsDropped", static_cast<double>(u.packetsDropped));
     cJSON_AddNumberToObject(root, "underruns", static_cast<double>(u.underruns));
     char* printed = cJSON_PrintUnformatted(root);
-    httpd_resp_set_type(req, "application/json");
-    esp_err_t err = httpd_resp_sendstr(req, printed ? printed : "{}");
+    esp_err_t err = sendJsonClose(req, printed ? printed : "{}");
     if (printed) cJSON_free(printed);
     cJSON_Delete(root);
     return err;
@@ -309,14 +310,12 @@ static esp_err_t handleAudioStreamStart(httpd_req_t* req) {
     nasha::audio_out::startMusicStream(/*isLanUdp=*/true);
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"udpPort\":8888,\"sampleRate\":%d}", sampleRate);
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, resp);
+    return sendJsonClose(req, resp);
 }
 
 static esp_err_t handleAudioStreamStop(httpd_req_t* req) {
     nasha::udp_audio::clearBuffer();
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"stopped\":true}");
+    return sendJsonClose(req, "{\"stopped\":true}");
 }
 
 static esp_err_t handleAudioStreamStatus(httpd_req_t* req) {
@@ -331,8 +330,7 @@ static esp_err_t handleAudioStreamStatus(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "packetsDropped", static_cast<double>(u.packetsDropped));
     cJSON_AddNumberToObject(root, "sampleRate", static_cast<double>(u.sampleRateHz));
     char* printed = cJSON_PrintUnformatted(root);
-    httpd_resp_set_type(req, "application/json");
-    esp_err_t err = httpd_resp_sendstr(req, printed ? printed : "{}");
+    esp_err_t err = sendJsonClose(req, printed ? printed : "{}");
     if (printed) cJSON_free(printed);
     cJSON_Delete(root);
     return err;
@@ -358,8 +356,7 @@ static esp_err_t handleAudioControl(httpd_req_t* req) {
         }
         cJSON_Delete(doc);
     }
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true}");
+    return sendJsonClose(req, "{\"ok\":true}");
 }
 
 static esp_err_t handleAnimUpload(httpd_req_t* req) {
@@ -419,6 +416,10 @@ esp_err_t startServer() {
     if (s_server) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.max_uri_handlers = 16;
+    cfg.max_open_sockets = 5;      // Leave plenty of lwIP sockets free for WSS relay + UDP 8888
+    cfg.lru_purge_enable = true;   // Auto-evict oldest idle socket to prevent errno 23 (ENFILE)
+    cfg.recv_wait_timeout = 3;
+    cfg.send_wait_timeout = 3;
     cfg.stack_size = 6144;
     if (httpd_start(&s_server, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start HTTP provisioning/studio server");

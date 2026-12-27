@@ -406,6 +406,7 @@ class WifiAudioStreamer(
 
             val req = Request.Builder()
                 .url("http://$cleaned:$effectivePort/audio/stream/start")
+                .header("Connection", "close")
                 .post(payload.toRequestBody("application/json".toMediaType()))
                 .build()
 
@@ -433,6 +434,7 @@ class WifiAudioStreamer(
         return try {
             val req = Request.Builder()
                 .url("http://$cleaned:$effectivePort/audio/stream/status")
+                .header("Connection", "close")
                 .get()
                 .build()
             httpClient.newCall(req).execute().use { resp ->
@@ -469,6 +471,7 @@ class WifiAudioStreamer(
             try {
                 val req = Request.Builder()
                     .url("http://$cleaned:$effectivePort/audio/stream/stop")
+                    .header("Connection", "close")
                     .post(ByteArray(0).toRequestBody(null))
                     .build()
                 httpClient.newCall(req).execute().use { it.isSuccessful }
