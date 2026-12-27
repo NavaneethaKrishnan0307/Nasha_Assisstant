@@ -307,32 +307,9 @@ class UniversalAudioCaptureService : Service() {
             AudioStreamProtocol.DEFAULT_CHUNK_MS
         }
 
-        // In CLOUDFLARE_RELAY mode, if Nasha v1 Relay is online with the ESP32-S3,
-        // stream 24 kHz music SOLELY over nasha-relay (cuts cellular upload by 67%:
-        // 1,152 kbps -> 384 kbps, zero drops, instant live UI tracking!).
-        // Only run CloudflareAudioRelayClient if a non-Nasha receiver (e.g. Mobile 2) is ACTUALLY online.
-        val hasOnlineExternalRelayTarget = UniversalAudioCaptureManager.state.value.selectedDevices.any { dev ->
-            dev.receiverOnline && !dev.deviceId.startsWith("nasha-esp32-", ignoreCase = true)
-        }
-        val nashaRelayPeerOnline = com.lovebot.connect.service.NashaRelayService.uiState.value.peerOnline
-        val useOnlyNashaRelay = transportMode == AudioTransportMode.CLOUDFLARE_RELAY &&
-            nashaRelayPeerOnline && !hasOnlineExternalRelayTarget
-
         if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
-            if (useOnlyNashaRelay) {
-                UniversalAudioCaptureManager.updateState { current ->
-                    current.copy(
-                        wifiStatus = WifiConnectionStatus.CONNECTED,
-                        streamingStatus = StreamingStatus.STREAMING,
-                        relayConnected = true,
-                        receiverConnected = true,
-                        errorMessage = null,
-                        statusMessage = "Streaming via Nasha Relay (cross-network 24 kHz · 100 ms)"
-                    )
-                }
-            } else {
-                val client = CloudflareAudioRelayClient(baseUrl = relayUrl).also { relayClient = it }
-                client.startStreaming(
+            val client = CloudflareAudioRelayClient(baseUrl = relayUrl).also { relayClient = it }
+            client.startStreaming(
                 scope = serviceScope,
                 profileId = profileId,
                 deviceSecret = deviceSecret,
@@ -385,7 +362,6 @@ class UniversalAudioCaptureService : Service() {
                     }
                 }
             )
-            }
         } else {
             wifiStreamer.start(
                 scope = serviceScope,
@@ -557,152 +533,27 @@ class UniversalAudioCaptureService : Service() {
                             streamingStatus = status,
                             unsupportedWarning = warningText,
                             statusMessage = warningText ?: if (cur.wifiStatus == WifiConnectionStatus.CONNECTED) {
-                                if (useOnlyNashaRelay) {
-                                    "Streaming $sourceLabel → LoveBot (Nasha Relay · 24 kHz)"
-                                } else {
-                                    val modeTag = if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) "Cloudflare WSS" else "Local Wi-Fi"
-                                    "Streaming $sourceLabel → LoveBot ($modeTag · ${targetSampleRateHz / 1000} kHz)"
-                                }
+                                val modeTag = if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) "Cloudflare WSS" else "Local Wi-Fi"
+                                "Streaming $sourceLabel → LoveBot ($modeTag · ${targetSampleRateHz / 1000} kHz)"
                             } else {
                                 cur.statusMessage
                             }
                         )
                     }
 
-                    if (!useOnlyNashaRelay) {
-                        audioQueue.offer(
-                            AudioStreamProtocol.PcmChunk(
-                                pcmBytes = packetPcm,
-                                sampleRateHz = targetSampleRateHz,
-                                channels = AudioStreamProtocol.DEFAULT_RELAY_CHANNELS,
-                                timestampMs = System.currentTimeMillis(),
-                                isSilent = stats.isSilent
-                            )
+                    audioQueue.offer(
+                        AudioStreamProtocol.PcmChunk(
+                            pcmBytes = packetPcm,
+                            sampleRateHz = targetSampleRateHz,
+                            channels = AudioStreamProtocol.DEFAULT_RELAY_CHANNELS,
+                            timestampMs = System.currentTimeMillis(),
+                            isSilent = stats.isSilent
                         )
-                    }
+                    )
 
-                    // Same Wi-Fi (LOCAL_WIFI) sends DIRECT low-latency UDP (LBAU port 8888) — identical to phone receiver!
-                    // In CLOUDFLARE_RELAY mode, mirror Mobile-2 receiver behavior:
-                    //   - 100 ms @ 24 kHz mono PCM packets (10 pkt/s)
-                    //   - Instant pause/stop flush after ~300 ms silence (STREAM_STOP + media_control "pause")
-                    //   - Instant warm resume on sound return (STREAM_SYNC + media_control "play")
-                    //   - Live track/artist display sync to ESP32 TFT
-                    val relayState = com.lovebot.connect.service.NashaRelayService.uiState.value
-                    val relayReadyForMusic = transportMode == AudioTransportMode.CLOUDFLARE_RELAY &&
-                        relayState.peerOnline &&
-                        relayState.phase != com.lovebot.connect.service.NashaRelayUiState.Phase.SPEAKING
-                    if (relayReadyForMusic) {
-                        val spPrefs = getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
-                        val curTrack = spPrefs.getString("spotify_current_track", "")
-                            ?.takeIf { it.isNotBlank() && it != "No track playing" }.orEmpty()
-                        val curArtist = spPrefs.getString("spotify_current_artist", "")
-                            ?.takeIf { it.isNotBlank() && it != "Open Spotify to play music" }.orEmpty()
-
-                        if (stats.isSilent || !playbackRunning) {
-                            nashaSilentStreak++
-                            if (nashaMusicActive && nashaSilentStreak >= 3) {
-                                // ~300 ms silence / stopped -> flush ESP32 speaker IMMEDIATELY!
-                                nashaMusicActive = false
-                                nashaMusicSynced = false
-                                nashaMusicBuf.reset()
-                                com.lovebot.connect.service.NashaRelayService.sendMusicFrame(
-                                    com.lovebot.connect.network.NashaRelayProtocol.encodeBinaryFrame(
-                                        streamType = com.lovebot.connect.network.NashaRelayProtocol.STREAM_STOP,
-                                        sequenceNumber = nashaMusicSeq++,
-                                        sampleRateHz = com.lovebot.connect.network.NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
-                                        sessionId = nashaMusicSessionId,
-                                        payload = ByteArray(0),
-                                        flags = 0
-                                    )
-                                )
-                                com.lovebot.connect.service.NashaRelayService.sendMediaControl(
-                                    action = "pause",
-                                    track = curTrack,
-                                    artist = curArtist
-                                )
-                                if (useOnlyNashaRelay) {
-                                    UniversalAudioCaptureManager.updateState { cur ->
-                                        cur.copy(
-                                            loveBotPlaying = false,
-                                            statusMessage = "Paused — waiting for playback to resume..."
-                                        )
-                                    }
-                                }
-                            }
-                        } else {
-                            nashaSilentStreak = 0
-                            val pcm24k = AudioStreamProtocol.resamplePcm16ToMono(
-                                inputBytes = packetPcm,
-                                inputByteCount = packetPcm.size,
-                                inputSampleRateHz = targetSampleRateHz,
-                                inputChannels = 1,
-                                targetSampleRateHz = com.lovebot.connect.network.NashaRelayProtocol.TTS_SAMPLE_RATE_HZ
-                            )
-                            val alignedLen = pcm24k.size and 1.inv()
-                            if (alignedLen > 0) {
-                                if (!nashaMusicSynced || !nashaMusicActive) {
-                                    nashaMusicSynced = true
-                                    nashaMusicActive = true
-                                    nashaLastTrack = curTrack
-                                    com.lovebot.connect.service.NashaRelayService.sendMusicFrame(
-                                        com.lovebot.connect.network.NashaRelayProtocol.encodeBinaryFrame(
-                                            streamType = com.lovebot.connect.network.NashaRelayProtocol.STREAM_SYNC,
-                                            sequenceNumber = 0L,
-                                            sampleRateHz = com.lovebot.connect.network.NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
-                                            sessionId = nashaMusicSessionId,
-                                            payload = ByteArray(0),
-                                            flags = 0
-                                        )
-                                    )
-                                    com.lovebot.connect.service.NashaRelayService.sendMediaControl(
-                                        action = "play",
-                                        track = curTrack,
-                                        artist = curArtist
-                                    )
-                                } else if (curTrack.isNotBlank() && curTrack != nashaLastTrack) {
-                                    nashaLastTrack = curTrack
-                                    com.lovebot.connect.service.NashaRelayService.sendMediaControl(
-                                        action = "play",
-                                        track = curTrack,
-                                        artist = curArtist
-                                    )
-                                }
-                                nashaMusicBuf.write(pcm24k, 0, alignedLen)
-                                while (nashaMusicBuf.size() >= nashaMusicPacketBytes) {
-                                    val bufBytes = nashaMusicBuf.toByteArray()
-                                    val slice = bufBytes.copyOfRange(0, nashaMusicPacketBytes)
-                                    nashaMusicBuf.reset()
-                                    if (bufBytes.size > nashaMusicPacketBytes) {
-                                        nashaMusicBuf.write(bufBytes, nashaMusicPacketBytes, bufBytes.size - nashaMusicPacketBytes)
-                                    }
-                                    val frame = com.lovebot.connect.network.NashaRelayProtocol.encodeBinaryFrame(
-                                        streamType = com.lovebot.connect.network.NashaRelayProtocol.STREAM_MUSIC_DOWNLINK_24K,
-                                        sequenceNumber = nashaMusicSeq++,
-                                        sampleRateHz = com.lovebot.connect.network.NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
-                                        sessionId = nashaMusicSessionId,
-                                        payload = slice,
-                                        flags = com.lovebot.connect.network.NashaRelayProtocol.FLAG_NON_SILENT
-                                    )
-                                    val sent = com.lovebot.connect.service.NashaRelayService.sendMusicFrame(frame)
-                                    if (useOnlyNashaRelay && sent) {
-                                        UniversalAudioCaptureManager.updateState { cur ->
-                                            cur.copy(
-                                                packetsSent = cur.packetsSent + 1,
-                                                loveBotReceiving = true,
-                                                loveBotPlaying = true,
-                                                receiverConnected = true
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if (nashaMusicSynced && relayState.phase == com.lovebot.connect.service.NashaRelayUiState.Phase.SPEAKING) {
-                        nashaMusicBuf.reset()
-                        nashaMusicSynced = false
-                        nashaMusicActive = false
-                        nashaSilentStreak = 0
-                    }
+                    // Both Same Wi-Fi (LBAU:8888) and Cloudflare Relay (nasha-ai LBRA WSS)
+                    // now connect directly to the ESP32-S3 with exact Mobile-2 receiver parity.
+                    // Keep nasha-relay 100% dedicated to voice, reminders, chat history & Kokoro TTS!
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {

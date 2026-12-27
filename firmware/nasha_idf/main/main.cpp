@@ -11,6 +11,7 @@
 #include "sync_store.h"
 #include "http_server.h"
 #include "udp_audio_receiver.h"
+#include "lbra_audio_receiver.h"
 #include "display_ili9341.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -103,7 +104,8 @@ static void handleSerialLine(const std::string& rawLine) {
         ESP_LOGI(TAG, "=== Nasha Serial Test Commands ===");
         ESP_LOGI(TAG, "  <any sentence>  -> Send text turn to Android app (AI + tools + Spotify + Kokoro TTS)");
         ESP_LOGI(TAG, "  status          -> Wi-Fi, Relay, Peer, Heap, PSRAM, Volume, Reminders, Chats");
-        ESP_LOGI(TAG, "  pair            -> Issue a fresh 6-char pairing code on TFT");
+        ESP_LOGI(TAG, "  pair            -> Issue a fresh 6-char pairing code on TFT (Nasha Relay)");
+        ESP_LOGI(TAG, "  audiopair       -> Issue a fresh 6-char code for Cloudflare Audio Relay (LBRA)");
         ESP_LOGI(TAG, "  sync            -> Request reminders + chat history sync from phone");
         ESP_LOGI(TAG, "  chime           -> Play speaker test chime on MAX98357A");
         ESP_LOGI(TAG, "  vol+ / vol-     -> Adjust volume +/-10%% (or + / -)");
@@ -134,6 +136,21 @@ static void handleSerialLine(const std::string& rawLine) {
                  static_cast<unsigned long>(u.packetsDropped),
                  static_cast<unsigned long>(u.underruns),
                  static_cast<unsigned long>(u.bufferFillPct));
+        auto l = nasha::lbra_audio::getStats();
+        ESP_LOGI(TAG, "LBRA:Cloud id=%s code=%s paired=%d ws=%d rx_active=%d playing=%d rate=%lu rx=%lu drop=%lu underrun=%lu fill=%lu%%",
+                 l.deviceId, l.pairingCode, l.paired ? 1 : 0, l.wsConnected ? 1 : 0,
+                 l.receiving ? 1 : 0, l.playing ? 1 : 0,
+                 static_cast<unsigned long>(l.sampleRateHz),
+                 static_cast<unsigned long>(l.packetsRx),
+                 static_cast<unsigned long>(l.packetsDropped),
+                 static_cast<unsigned long>(l.underruns),
+                 static_cast<unsigned long>(l.bufferFillPct));
+        return;
+    }
+
+    if (lower == "audiopair") {
+        nasha::lbra_audio::requestPairingCode(true);
+        ESP_LOGI(TAG, "Requested fresh 6-char code from nasha-ai Cloudflare Audio Relay");
         return;
     }
 
@@ -370,6 +387,7 @@ extern "C" void app_main(void) {
     }
     nasha::sync::startSntp();
     nasha::udp_audio::start(8888);
+    nasha::lbra_audio::start();
     nasha::display::setStatusInfo(true, false, false, nasha::wifi::getIpAddress().c_str());
 
     std::string deviceId = deriveDefaultDeviceId();

@@ -10,6 +10,7 @@ idf_component_register(
         "sync_store.cpp"
         "http_server.cpp"
         "udp_audio_receiver.cpp"
+        "lbra_audio_receiver.cpp"
         "display_ili9341.cpp"
     INCLUDE_DIRS "."
     REQUIRES
