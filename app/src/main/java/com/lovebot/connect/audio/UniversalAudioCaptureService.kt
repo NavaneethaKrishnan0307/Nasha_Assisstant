@@ -449,6 +449,33 @@ class UniversalAudioCaptureService : Service() {
                     }
                     if (bytesRead == 0) continue
 
+                    val txCallMode = try {
+                        audioManager?.mode ?: AudioManager.MODE_NORMAL
+                    } catch (_: Exception) {
+                        AudioManager.MODE_NORMAL
+                    }
+                    if (ReceiverCallStateTracker.isCallAudioMode(txCallMode)) {
+                        accumulator.reset()
+                        silentChunksDuringPlayback = 0
+                        audioQueue.offer(
+                            AudioStreamProtocol.PcmChunk(
+                                pcmBytes = ByteArray(targetPacketBytes),
+                                sampleRateHz = targetSampleRateHz,
+                                channels = AudioStreamProtocol.DEFAULT_RELAY_CHANNELS,
+                                timestampMs = System.currentTimeMillis(),
+                                isSilent = true
+                            )
+                        )
+                        UniversalAudioCaptureManager.updateState { cur ->
+                            cur.copy(
+                                audioLevelNorm = 0f,
+                                unsupportedWarning = null,
+                                statusMessage = "Paused — call active on transmitter (call audio is never sent to receivers)."
+                            )
+                        }
+                        continue
+                    }
+
                     val monoPcm = AudioStreamProtocol.resamplePcm16ToMono(
                         inputBytes = readBuf,
                         inputByteCount = bytesRead,
