@@ -4,6 +4,7 @@
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -15,9 +16,10 @@ namespace nasha::audio_out {
 static const char* TAG = "nasha_spk";
 static constexpr size_t kRingCapacityBytes     = 1024 * 1024; // ~21.8 s @ 24 kHz mono s16le in 8 MB PSRAM
 static constexpr size_t kPrebufferBytes        = 24000;       // 0.5 s initial cushion for fast TTS voice start
-static constexpr size_t kMusicLanPrebufBytes   = 14400;       // 0.3 s low-latency cushion for local Wi-Fi UDP
-static constexpr size_t kMusicWssPrebufBytes   = 48000;       // 1.0 s safety cushion for Cloudflare WSS (matches phone receiver 10x100ms)
-static constexpr size_t kMusicWarmResumeBytes  = 9600;        // 0.2 s instant warm resume after pause/stop (matches phone receiver 2x100ms)
+static constexpr size_t kMusicLanPrebufBytes   = 28800;       // 0.6 s cushion (>2x the 12 KB I2S DMA -> zero false underruns)
+static constexpr size_t kMusicWssPrebufBytes   = 72000;       // 1.5 s jitter cushion for cross-network Cloudflare WSS
+static constexpr size_t kMusicWarmResumeBytes  = 19200;       // 0.4 s warm resume (>12 KB DMA -> never drains dry in 10 ms)
+static constexpr int64_t kUnderrunGraceMs      = 180;         // DMA still holds 256 ms; ignore brief ring-empty dips
 static constexpr uint32_t kSilentWssFlushCount = 3;           // ~300 ms silence @ 100 ms packets -> immediate stop/flush
 static constexpr uint32_t kSilentUdpFlushCount = 15;          // ~300 ms silence @ 20 ms packets -> exact SILENT_CHUNKS_TO_REPORT
 static constexpr size_t kFadeInSamples         = 64;          // ~2.6 ms pop-free start ramp
@@ -38,6 +40,7 @@ static volatile bool s_currentStreamIsMusic = false;
 static volatile bool s_musicIsLanUdp = false;
 static volatile bool s_musicPaused = false;
 static volatile uint32_t s_consecutiveSilentChunks = 0;
+static volatile int64_t s_emptySinceMs = 0;
 static volatile float s_audioLevel = 0.0f;
 static volatile uint32_t s_packetsRx = 0;
 static volatile uint32_t s_packetsDropped = 0;
@@ -61,6 +64,7 @@ static void ringClear() {
     s_count = 0;
     s_prebuffering = true;
     s_prebufferTarget = kPrebufferBytes;
+    s_emptySinceMs = 0;
     xSemaphoreGive(s_ringMtx);
 }
 
@@ -108,18 +112,11 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
             s_tail = (s_tail + avail) % kRingCapacityBytes;
             s_count -= avail;
             popped = avail;
-            if (s_count == 0 && s_streaming) {
+            if (avail > 0) {
+                s_emptySinceMs = 0;
+            }
+            if (s_count == 0 && s_streaming && !s_currentStreamIsMusic) {
                 s_underrunCount = s_underrunCount + 1;
-                if (s_currentStreamIsMusic) {
-                    size_t target = s_musicIsLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes;
-                    ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering %.1f s (%s) for smooth playback",
-                             static_cast<unsigned long>(s_underrunCount),
-                             static_cast<double>(target) / 48000.0,
-                             s_musicIsLanUdp ? "LAN UDP" : "WSS");
-                    // Network stall (not a source stop): restore full safety prebuffer!
-                    s_prebufferTarget = target;
-                    s_prebuffering = true;
-                }
             }
         }
     }
@@ -181,6 +178,24 @@ static void playbackTask(void*) {
             size_t written = 0;
             i2s_channel_write(s_txChan, scaled, samples * sizeof(int16_t), &written, pdMS_TO_TICKS(200));
         } else {
+            // While DMA holds 256 ms of audio, only treat ring-empty as a true underrun
+            // if the ring buffer stays dry longer than kUnderrunGraceMs (180 ms).
+            if (s_streaming && s_currentStreamIsMusic && !s_musicPaused && !s_prebuffering && s_count == 0) {
+                int64_t nowMs = esp_timer_get_time() / 1000LL;
+                if (s_emptySinceMs == 0) {
+                    s_emptySinceMs = nowMs;
+                } else if (nowMs - s_emptySinceMs >= kUnderrunGraceMs) {
+                    s_emptySinceMs = 0;
+                    s_underrunCount = s_underrunCount + 1;
+                    size_t target = s_musicIsLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes;
+                    ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering %.1f s (%s) for smooth playback",
+                             static_cast<unsigned long>(s_underrunCount),
+                             static_cast<double>(target) / 48000.0,
+                             s_musicIsLanUdp ? "LAN UDP" : "WSS");
+                    s_prebufferTarget = target;
+                    s_prebuffering = true;
+                }
+            }
             if (!s_streaming && s_count == 0 && s_playing) {
                 ESP_LOGI(TAG, "Playback done (%lu bytes, peak=%ld)",
                          static_cast<unsigned long>(s_utteranceBytesPlayed),
@@ -409,6 +424,7 @@ void pauseMusicStream() {
         s_count = 0;
         s_prebuffering = true;
         s_prebufferTarget = kMusicWarmResumeBytes;
+        s_emptySinceMs = 0;
         xSemaphoreGive(s_ringMtx);
     }
 }

@@ -466,7 +466,8 @@ object UniversalAudioCaptureManager {
 
         val current = _state.value
         val deviceId = current.selectedDevice?.deviceId ?: current.selectedDeviceId
-        if (current.transportMode == AudioTransportMode.CLOUDFLARE_RELAY && deviceId.isBlank()) {
+        val nashaRelayOnline = com.lovebot.connect.service.NashaRelayService.uiState.value.peerOnline
+        if (current.transportMode == AudioTransportMode.CLOUDFLARE_RELAY && deviceId.isBlank() && !nashaRelayOnline) {
             _state.update {
                 it.copy(
                     streamingStatus = StreamingStatus.ERROR,

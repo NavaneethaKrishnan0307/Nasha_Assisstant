@@ -307,9 +307,31 @@ class UniversalAudioCaptureService : Service() {
             AudioStreamProtocol.DEFAULT_CHUNK_MS
         }
 
+        // In CLOUDFLARE_RELAY mode, if Nasha v1 Relay is already paired & online with the ESP32-S3,
+        // stream 24 kHz music SOLELY over nasha-relay (no duplicate 48 kHz cellular upload!).
+        // Keep CloudflareAudioRelayClient only when targeting non-Nasha devices (e.g. Mobile 2 receiver).
+        val hasExternalRelayTarget = deviceIds.any { id ->
+            id.isNotBlank() && !id.startsWith("nasha-esp32-", ignoreCase = true)
+        }
+        val nashaRelayPeerOnline = com.lovebot.connect.service.NashaRelayService.uiState.value.peerOnline
+        val useOnlyNashaRelay = transportMode == AudioTransportMode.CLOUDFLARE_RELAY &&
+            nashaRelayPeerOnline && !hasExternalRelayTarget
+
         if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
-            val client = CloudflareAudioRelayClient(baseUrl = relayUrl).also { relayClient = it }
-            client.startStreaming(
+            if (useOnlyNashaRelay) {
+                UniversalAudioCaptureManager.updateState { current ->
+                    current.copy(
+                        wifiStatus = WifiConnectionStatus.CONNECTED,
+                        streamingStatus = StreamingStatus.STREAMING,
+                        relayConnected = true,
+                        receiverConnected = true,
+                        errorMessage = null,
+                        statusMessage = "Streaming via Nasha Relay (cross-network 24 kHz · 100 ms)"
+                    )
+                }
+            } else {
+                val client = CloudflareAudioRelayClient(baseUrl = relayUrl).also { relayClient = it }
+                client.startStreaming(
                 scope = serviceScope,
                 profileId = profileId,
                 deviceSecret = deviceSecret,
@@ -362,6 +384,7 @@ class UniversalAudioCaptureService : Service() {
                     }
                 }
             )
+            }
         } else {
             wifiStreamer.start(
                 scope = serviceScope,
@@ -541,15 +564,17 @@ class UniversalAudioCaptureService : Service() {
                         )
                     }
 
-                    audioQueue.offer(
-                        AudioStreamProtocol.PcmChunk(
-                            pcmBytes = packetPcm,
-                            sampleRateHz = targetSampleRateHz,
-                            channels = AudioStreamProtocol.DEFAULT_RELAY_CHANNELS,
-                            timestampMs = System.currentTimeMillis(),
-                            isSilent = stats.isSilent
+                    if (!useOnlyNashaRelay) {
+                        audioQueue.offer(
+                            AudioStreamProtocol.PcmChunk(
+                                pcmBytes = packetPcm,
+                                sampleRateHz = targetSampleRateHz,
+                                channels = AudioStreamProtocol.DEFAULT_RELAY_CHANNELS,
+                                timestampMs = System.currentTimeMillis(),
+                                isSilent = stats.isSilent
+                            )
                         )
-                    )
+                    }
 
                     // Same Wi-Fi (LOCAL_WIFI) sends DIRECT low-latency UDP (LBAU port 8888) — identical to phone receiver!
                     // In CLOUDFLARE_RELAY mode, mirror Mobile-2 receiver behavior:
@@ -590,6 +615,14 @@ class UniversalAudioCaptureService : Service() {
                                     track = curTrack,
                                     artist = curArtist
                                 )
+                                if (useOnlyNashaRelay) {
+                                    UniversalAudioCaptureManager.updateState { cur ->
+                                        cur.copy(
+                                            loveBotPlaying = false,
+                                            statusMessage = "Paused — waiting for playback to resume..."
+                                        )
+                                    }
+                                }
                             }
                         } else {
                             nashaSilentStreak = 0
@@ -645,7 +678,17 @@ class UniversalAudioCaptureService : Service() {
                                         payload = slice,
                                         flags = com.lovebot.connect.network.NashaRelayProtocol.FLAG_NON_SILENT
                                     )
-                                    com.lovebot.connect.service.NashaRelayService.sendMusicFrame(frame)
+                                    val sent = com.lovebot.connect.service.NashaRelayService.sendMusicFrame(frame)
+                                    if (useOnlyNashaRelay && sent) {
+                                        UniversalAudioCaptureManager.updateState { cur ->
+                                            cur.copy(
+                                                packetsSent = cur.packetsSent + 1,
+                                                loveBotReceiving = true,
+                                                loveBotPlaying = true,
+                                                receiverConnected = true
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
