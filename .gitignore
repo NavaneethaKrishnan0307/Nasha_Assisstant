@@ -18,3 +18,9 @@ agents.md
 hs_err*.log
 .kotlin/
 .idea/
+**/__pycache__/
+nasha-relay/node_modules/
+firmware/nasha_idf/build/
+firmware/nasha_idf/managed_components/
+firmware/nasha_idf/sdkconfig
+firmware/nasha_idf/sdkconfig.old

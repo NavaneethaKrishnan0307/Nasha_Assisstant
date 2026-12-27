@@ -9,6 +9,7 @@
 #include "wifi_manager.h"
 #include "sync_store.h"
 #include "http_server.h"
+#include "display_ili9341.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_system.h"
@@ -80,17 +81,21 @@ static void touchInputTask(void*) {
 }
 
 static std::string s_activeDeviceId;
+static volatile bool s_peerOnline = false;
 
 static void heartbeatTask(void*) {
     while (true) {
         if (nasha::relay::isConnected()) {
             nasha::relay::sendControlJson(nasha::protocol::buildControlJson("ping"));
-            nasha::relay::sendControlJson(
-                nasha::sync::buildDeviceStatusJson(
-                    s_activeDeviceId,
-                    nasha::audio_out::isPlaying() ? "speaking" : "idle"
-                )
-            );
+            // Only send telemetry when Android app is online (prevents PEER_OFFLINE spam)
+            if (s_peerOnline) {
+                nasha::relay::sendControlJson(
+                    nasha::sync::buildDeviceStatusJson(
+                        s_activeDeviceId,
+                        nasha::audio_out::isPlaying() ? "speaking" : "idle"
+                    )
+                );
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(15000));
     }
@@ -101,7 +106,8 @@ static void reminderTickTask(void*) {
         std::string id, title, timeStr;
         if (nasha::sync::checkDueReminders(id, title, timeStr)) {
             ESP_LOGI(TAG, ">>> REMINDER DUE: %s (%s) <<<", title.c_str(), timeStr.c_str());
-            if (nasha::relay::isConnected()) {
+            nasha::display::showReminder(title.c_str(), timeStr.c_str());
+            if (nasha::relay::isConnected() && s_peerOnline) {
                 cJSON* root = cJSON_CreateObject();
                 cJSON_AddStringToObject(root, "type", "reminder_fired");
                 cJSON_AddStringToObject(root, "id", id.c_str());
@@ -133,6 +139,8 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(nasha::audio_out::init());
     ESP_ERROR_CHECK(nasha::wake::init());
     nasha::sync::init();
+    nasha::display::init();
+    nasha::display::setBotName(nasha::sync::getIdentity().botName.c_str());
 
     const std::string ssid      = CONFIG_NASHA_WIFI_SSID;
     const std::string password  = CONFIG_NASHA_WIFI_PASSWORD;
@@ -142,17 +150,20 @@ extern "C" void app_main(void) {
     if (nasha::wifi::start(ssid, password) != ESP_OK) {
         ESP_LOGW(TAG, "Starting SoftAP provisioning fallback...");
         nasha::wifi::startSoftAp();
+        nasha::display::showWifiSetup("Nasha_Setup_AP", "192.168.4.1");
     }
     // Always start local HTTP provisioning & Animation Studio server (192.168.4.1 or LAN IP)
     nasha::http::startServer();
 
     if (!nasha::wifi::waitForConnection(25000)) {
+        nasha::display::showWifiSetup("Nasha_Setup_AP", "192.168.4.1");
         ESP_LOGW(TAG, "Waiting for Wi-Fi connection (join Nasha_Setup_AP -> 192.168.4.1 to provision)...");
         while (!nasha::wifi::isConnected()) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
     }
     nasha::sync::startSntp();
+    nasha::display::setStatusInfo(true, false, false, nasha::wifi::getIpAddress().c_str());
 
     std::string deviceId = deriveDefaultDeviceId();
     s_activeDeviceId = deviceId;
@@ -162,6 +173,7 @@ extern "C" void app_main(void) {
     auto pairRes = nasha::relay::startPairing(relayHost, deviceId, devName);
     if (pairRes.ok) {
         ESP_LOGI(TAG, ">>> ENTER THIS 6-CHAR CODE IN APP (Nasha v1 Remote Relay): %s <<<", pairRes.pairingCode.c_str());
+        nasha::display::showPairingCode(pairRes.pairingCode.c_str(), nasha::wifi::getIpAddress().c_str());
     }
     if (!nasha::relay::loadCredentialsFromNvs(deviceId, deviceToken)) {
         ESP_LOGE(TAG, "Could not load device credentials from NVS");
@@ -170,6 +182,8 @@ extern "C" void app_main(void) {
 
     nasha::relay::Callbacks cbs;
     cbs.onConnectionChanged = [](bool connected) {
+        if (!connected) s_peerOnline = false;
+        nasha::display::setStatusInfo(nasha::wifi::isConnected(), connected, s_peerOnline, nasha::wifi::getIpAddress().c_str());
         ESP_LOGI(TAG, "Relay state -> %s", connected ? "CONNECTED" : "DISCONNECTED");
     };
     cbs.onControlMessage = [](const char* json, size_t len) {
@@ -179,22 +193,59 @@ extern "C" void app_main(void) {
         const cJSON* jType = cJSON_GetObjectItem(doc, "type");
         if (cJSON_IsString(jType)) {
             const char* t = jType->valuestring;
-            if (std::strcmp(t, "tts_start") == 0) {
+            if (std::strcmp(t, "ready") == 0) {
+                bool po = cJSON_IsTrue(cJSON_GetObjectItem(doc, "peerOnline"));
+                s_peerOnline = po;
+                nasha::display::setStatusInfo(nasha::wifi::isConnected(), true, po, nasha::wifi::getIpAddress().c_str());
+                if (po) {
+                    nasha::display::showMode(nasha::display::Mode::IDLE);
+                }
+            } else if (std::strcmp(t, "disconnect") == 0) {
+                const cJSON* jRole = cJSON_GetObjectItem(doc, "role");
+                if (cJSON_IsString(jRole) && std::strcmp(jRole->valuestring, "app") == 0) {
+                    s_peerOnline = false;
+                    nasha::display::setStatusInfo(nasha::wifi::isConnected(), true, false, nasha::wifi::getIpAddress().c_str());
+                }
+            } else if (std::strcmp(t, "thinking") == 0) {
+                nasha::display::showMode(nasha::display::Mode::THINKING);
+            } else if (std::strcmp(t, "tts_start") == 0) {
                 nasha::audio_out::startUtterance();
+                nasha::display::showMode(nasha::display::Mode::SPEAKING);
             } else if (std::strcmp(t, "tts_end") == 0) {
                 nasha::audio_out::endUtterance();
+                nasha::display::showMode(nasha::display::Mode::IDLE);
             } else if (std::strcmp(t, "cancel") == 0) {
                 const cJSON* jSid = cJSON_GetObjectItem(doc, "sessionId");
                 const char* activeSid = nasha::wake::getActiveSessionId();
                 // Ignore stale cancels from an older session so a new "Nasha" wake isn't killed!
                 if (!cJSON_IsString(jSid) || activeSid[0] == '\0' || std::strcmp(jSid->valuestring, activeSid) == 0) {
                     nasha::wake::cancelActiveSession("cloud_cancel");
+                    nasha::display::showMode(nasha::display::Mode::IDLE);
                 } else {
                     ESP_LOGI(TAG, "Ignoring stale cancel for session=%s (active=%s)", jSid->valuestring, activeSid);
                 }
             } else {
                 std::string followUp;
                 if (nasha::sync::handleControlMessage(t, doc, followUp)) {
+                    if (std::strcmp(t, "identity_sync") == 0) {
+                        nasha::display::setBotName(nasha::sync::getIdentity().botName.c_str());
+                    } else if (std::strcmp(t, "notification_alert") == 0) {
+                        const cJSON* jt = cJSON_GetObjectItem(doc, "title");
+                        const cJSON* jb = cJSON_GetObjectItem(doc, "body");
+                        nasha::display::showNotification(
+                            cJSON_IsString(jt) ? jt->valuestring : "ALERT",
+                            cJSON_IsString(jb) ? jb->valuestring : ""
+                        );
+                    } else if (std::strcmp(t, "media_control") == 0) {
+                        const cJSON* jTrack = cJSON_GetObjectItem(doc, "track");
+                        const cJSON* jArtist = cJSON_GetObjectItem(doc, "artist");
+                        if (cJSON_IsString(jTrack) && jTrack->valuestring[0] != '\0') {
+                            nasha::display::showNowPlaying(
+                                jTrack->valuestring,
+                                cJSON_IsString(jArtist) ? jArtist->valuestring : ""
+                            );
+                        }
+                    }
                     if (followUp == "send_status") {
                         nasha::relay::sendControlJson(
                             nasha::sync::buildDeviceStatusJson(s_activeDeviceId, nasha::audio_out::isPlaying() ? "speaking" : "idle")
