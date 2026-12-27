@@ -130,7 +130,7 @@ static void udpReceiverTask(void* param) {
 
     int reuse = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    int rcvBuf = 32768;
+    int rcvBuf = 49152;
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
     struct timeval tv = {};
@@ -196,6 +196,12 @@ static void udpReceiverTask(void* param) {
         if (version != kProtocolVersion || codec != kCodecPcmS16Le ||
             static_cast<int>(kHeaderSize + pLen) > n ||
             computeLbauCrc(s_rxBuf, pLen) != expCrc) {
+            if (s_packetsDropped == 0) {
+                ESP_LOGW(TAG, "Dropped LBAU pkt: n=%d ver=%u codec=%u pLen=%u rate=%lu ch=%u crcExp=0x%08lX crcGot=0x%08lX",
+                         n, version, codec, pLen, static_cast<unsigned long>(rate), ch,
+                         static_cast<unsigned long>(expCrc),
+                         static_cast<unsigned long>(computeLbauCrc(s_rxBuf, pLen)));
+            }
             s_packetsDropped = s_packetsDropped + 1;
             continue;
         }
@@ -259,7 +265,7 @@ esp_err_t start(uint16_t port) {
         "nasha_udp",
         6144,
         reinterpret_cast<void*>(static_cast<uintptr_t>(port)),
-        4,
+        5,
         &s_task,
         1
     );
