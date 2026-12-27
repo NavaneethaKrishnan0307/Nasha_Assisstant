@@ -37,6 +37,7 @@ static volatile float s_volume = 1.00f; // 100% volume with soft-knee limiter ab
 static volatile bool s_muted = false;
 static volatile bool s_ducked = false;
 static volatile bool s_currentStreamIsMusic = false;
+static volatile bool s_ttsActive = false;
 static volatile bool s_musicIsLanUdp = false;
 static volatile bool s_musicPaused = false;
 static volatile uint32_t s_consecutiveSilentChunks = 0;
@@ -282,22 +283,17 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
     if (!nasha::protocol::decodeBinaryHeader(data, len, hdr)) return;
 
     if (hdr.streamType == nasha::protocol::kStreamSync) {
-        if (s_streaming && !s_currentStreamIsMusic) {
-            startUtterance();
-        } else {
-            // Music or fresh utterance sync: reset buffer & enable fast start
-            ringClear();
-            s_hasLastSeq = false;
-            s_consecutiveSilentChunks = 0;
-            s_musicPaused = false;
-            s_streaming = true;
-            if (s_currentStreamIsMusic) {
-                s_musicIsLanUdp = false;
-                s_prebufferTarget = kMusicWssPrebufBytes;
-            }
-        }
+        // Yield if a real Kokoro TTS voice utterance is actively playing
+        if (s_ttsActive) return;
+        // Clear buffer and wait for the next frame (type=2 TTS or type=5 Music) to select mode.
+        // Never leave s_streaming=true with s_currentStreamIsMusic=false, or type=5 gets dropped!
+        ringClear();
+        s_hasLastSeq = false;
+        s_consecutiveSilentChunks = 0;
+        s_musicPaused = false;
+        s_streaming = false;
     } else if (hdr.streamType == nasha::protocol::kStreamStop) {
-        if (s_currentStreamIsMusic) {
+        if (s_currentStreamIsMusic && !s_ttsActive) {
             pauseMusicStream();
         } else {
             cancelAndClear();
@@ -318,8 +314,8 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
         }
         s_packetsRx = s_packetsRx + 1;
         if (isMusic) {
-            // Yield cleanly while Kokoro TTS is speaking
-            if (s_streaming && !s_currentStreamIsMusic) return;
+            // Yield cleanly ONLY while real Kokoro TTS voice is actively speaking
+            if (s_ttsActive) return;
             pushMusicPcm24k(
                 data + nasha::protocol::kBinaryHeaderSize,
                 hdr.payloadBytes,
@@ -327,15 +323,18 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
                 /*isLanUdp=*/false
             );
         } else {
+            s_ttsActive = true;
             s_currentStreamIsMusic = false;
             s_musicPaused = false;
             s_consecutiveSilentChunks = 0;
+            s_streaming = true;
             ringPush(data + nasha::protocol::kBinaryHeaderSize, hdr.payloadBytes);
             if ((hdr.flags & nasha::protocol::kFlagEndOfUtterance) != 0) {
                 ESP_LOGI(TAG, "TTS utterance complete (rx=%lu dropped=%lu)",
                          static_cast<unsigned long>(s_packetsRx),
                          static_cast<unsigned long>(s_packetsDropped));
                 s_streaming = false;
+                s_ttsActive = false;
             }
         }
     }
@@ -345,15 +344,18 @@ void startUtterance() {
     ringClear();
     s_hasLastSeq = false;
     s_currentStreamIsMusic = false;
+    s_ttsActive = true;
     s_streaming = true;
 }
 
 void endUtterance() {
     s_streaming = false;
+    s_ttsActive = false;
 }
 
 void cancelAndClear() {
     s_streaming = false;
+    s_ttsActive = false;
     s_playing = false;
     s_audioLevel = 0.0f;
     ringClear();
@@ -361,7 +363,7 @@ void cancelAndClear() {
 
 void startMusicStream(bool isLanUdp) {
     // Do not interrupt an active Kokoro TTS voice reply!
-    if (s_streaming && !s_currentStreamIsMusic) return;
+    if (s_ttsActive) return;
     ringClear();
     s_currentStreamIsMusic = true;
     s_musicIsLanUdp = isLanUdp;
@@ -373,8 +375,8 @@ void startMusicStream(bool isLanUdp) {
 
 void pushMusicPcm24k(const uint8_t* pcm24k, size_t len, bool isNonSilent, bool isLanUdp) {
     if (!pcm24k || len < 2) return;
-    // Yield cleanly while Kokoro TTS is speaking
-    if (s_streaming && !s_currentStreamIsMusic) return;
+    // Yield cleanly ONLY while real Kokoro TTS voice is actively speaking
+    if (s_ttsActive) return;
 
     if (!isNonSilent) {
         // Exact Mobile-2 receiver behavior: never push silent music chunks into the ring buffer.
