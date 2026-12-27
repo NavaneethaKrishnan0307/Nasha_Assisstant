@@ -19,12 +19,14 @@ void cancelAndClear();
 
 // Direct local Wi-Fi UDP music stream API (LBAU receiver -> 24 kHz mono s16le ring buffer).
 // Automatically yields to Kokoro TTS voice replies so Nasha's voice is never interrupted.
-void startMusicStream();
-void pushMusicPcm24k(const uint8_t* pcm24k, size_t len);
+void startMusicStream(bool isLanUdp = true);
+void pushMusicPcm24k(const uint8_t* pcm24k, size_t len, bool isNonSilent = true, bool isLanUdp = true);
+void pauseMusicStream();
 void endMusicStream();
 
 bool isPlaying();
 bool isStreaming();
+bool isMusicPaused();
 float getAudioLevel();
 uint32_t getBufferFillPct();
 void setVolume(float vol); // 0.0 .. 1.0

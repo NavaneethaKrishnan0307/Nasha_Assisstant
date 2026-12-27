@@ -361,6 +361,8 @@ bool handleControlMessage(const char* type, const cJSON* doc, std::string& outRe
         if (cJSON_IsString(ja)) {
             if (std::strcmp(ja->valuestring, "duck") == 0) nasha::audio_out::setDucking(true);
             else if (std::strcmp(ja->valuestring, "resume") == 0) nasha::audio_out::setDucking(false);
+            else if (std::strcmp(ja->valuestring, "pause") == 0) nasha::audio_out::pauseMusicStream();
+            else if (std::strcmp(ja->valuestring, "play") == 0) nasha::audio_out::setDucking(false);
             else if (std::strcmp(ja->valuestring, "stop") == 0) nasha::audio_out::cancelAndClear();
         }
         return true;

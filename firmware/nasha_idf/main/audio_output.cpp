@@ -13,10 +13,14 @@
 namespace nasha::audio_out {
 
 static const char* TAG = "nasha_spk";
-static constexpr size_t kRingCapacityBytes   = 1024 * 1024; // ~21.8 s @ 24 kHz mono s16le in 8 MB PSRAM
-static constexpr size_t kPrebufferBytes      = 24000;       // 0.5 s initial cushion for fast TTS voice start
-static constexpr size_t kMusicPrebufferBytes = 19200;       // 0.4 s low-latency cushion for local Wi-Fi UDP music (matches phone receiver)
-static constexpr size_t kFadeInSamples       = 64;          // ~2.6 ms pop-free start ramp
+static constexpr size_t kRingCapacityBytes     = 1024 * 1024; // ~21.8 s @ 24 kHz mono s16le in 8 MB PSRAM
+static constexpr size_t kPrebufferBytes        = 24000;       // 0.5 s initial cushion for fast TTS voice start
+static constexpr size_t kMusicLanPrebufBytes   = 14400;       // 0.3 s low-latency cushion for local Wi-Fi UDP
+static constexpr size_t kMusicWssPrebufBytes   = 48000;       // 1.0 s safety cushion for Cloudflare WSS (matches phone receiver 10x100ms)
+static constexpr size_t kMusicWarmResumeBytes  = 9600;        // 0.2 s instant warm resume after pause/stop (matches phone receiver 2x100ms)
+static constexpr uint32_t kSilentWssFlushCount = 3;           // ~300 ms silence @ 100 ms packets -> immediate stop/flush
+static constexpr uint32_t kSilentUdpFlushCount = 15;          // ~300 ms silence @ 20 ms packets -> exact SILENT_CHUNKS_TO_REPORT
+static constexpr size_t kFadeInSamples         = 64;          // ~2.6 ms pop-free start ramp
 
 static i2s_chan_handle_t s_txChan = nullptr;
 static uint8_t* s_ringBuf = nullptr;
@@ -31,6 +35,9 @@ static volatile float s_volume = 1.00f; // 100% volume with soft-knee limiter ab
 static volatile bool s_muted = false;
 static volatile bool s_ducked = false;
 static volatile bool s_currentStreamIsMusic = false;
+static volatile bool s_musicIsLanUdp = false;
+static volatile bool s_musicPaused = false;
+static volatile uint32_t s_consecutiveSilentChunks = 0;
 static volatile float s_audioLevel = 0.0f;
 static volatile uint32_t s_packetsRx = 0;
 static volatile uint32_t s_packetsDropped = 0;
@@ -104,9 +111,13 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
             if (s_count == 0 && s_streaming) {
                 s_underrunCount = s_underrunCount + 1;
                 if (s_currentStreamIsMusic) {
-                    ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering 2.0 s for smooth playback",
-                             static_cast<unsigned long>(s_underrunCount));
-                    s_prebufferTarget = kMusicPrebufferBytes;
+                    size_t target = s_musicIsLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes;
+                    ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering %.1f s (%s) for smooth playback",
+                             static_cast<unsigned long>(s_underrunCount),
+                             static_cast<double>(target) / 48000.0,
+                             s_musicIsLanUdp ? "LAN UDP" : "WSS");
+                    // Network stall (not a source stop): restore full safety prebuffer!
+                    s_prebufferTarget = target;
                     s_prebuffering = true;
                 }
             }
@@ -256,9 +267,26 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
     if (!nasha::protocol::decodeBinaryHeader(data, len, hdr)) return;
 
     if (hdr.streamType == nasha::protocol::kStreamSync) {
-        startUtterance();
+        if (s_streaming && !s_currentStreamIsMusic) {
+            startUtterance();
+        } else {
+            // Music or fresh utterance sync: reset buffer & enable fast start
+            ringClear();
+            s_hasLastSeq = false;
+            s_consecutiveSilentChunks = 0;
+            s_musicPaused = false;
+            s_streaming = true;
+            if (s_currentStreamIsMusic) {
+                s_musicIsLanUdp = false;
+                s_prebufferTarget = kMusicWssPrebufBytes;
+            }
+        }
     } else if (hdr.streamType == nasha::protocol::kStreamStop) {
-        cancelAndClear();
+        if (s_currentStreamIsMusic) {
+            pauseMusicStream();
+        } else {
+            cancelAndClear();
+        }
     } else if ((hdr.streamType == nasha::protocol::kStreamTtsDownlink24k ||
                 hdr.streamType == nasha::protocol::kStreamMusicDownlink24k) &&
                hdr.payloadBytes > 0) {
@@ -267,22 +295,33 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
         }
         s_lastSeq = hdr.sequenceNumber;
         s_hasLastSeq = true;
+        bool isMusic = (hdr.streamType == nasha::protocol::kStreamMusicDownlink24k);
+        bool isNonSilent = (hdr.flags & nasha::protocol::kFlagNonSilent) != 0;
         if (s_packetsRx == 0) {
             ESP_LOGI(TAG, "First 24kHz audio frame received (type=%u, %u bytes) -> buffering",
                      hdr.streamType, hdr.payloadBytes);
         }
-        bool isMusic = (hdr.streamType == nasha::protocol::kStreamMusicDownlink24k);
-        s_currentStreamIsMusic = isMusic;
-        if (isMusic && s_prebuffering) {
-            s_prebufferTarget = kMusicPrebufferBytes;
-        }
         s_packetsRx = s_packetsRx + 1;
-        ringPush(data + nasha::protocol::kBinaryHeaderSize, hdr.payloadBytes);
-        if ((hdr.flags & nasha::protocol::kFlagEndOfUtterance) != 0) {
-            ESP_LOGI(TAG, "TTS utterance complete (rx=%lu dropped=%lu)",
-                     static_cast<unsigned long>(s_packetsRx),
-                     static_cast<unsigned long>(s_packetsDropped));
-            s_streaming = false;
+        if (isMusic) {
+            // Yield cleanly while Kokoro TTS is speaking
+            if (s_streaming && !s_currentStreamIsMusic) return;
+            pushMusicPcm24k(
+                data + nasha::protocol::kBinaryHeaderSize,
+                hdr.payloadBytes,
+                isNonSilent,
+                /*isLanUdp=*/false
+            );
+        } else {
+            s_currentStreamIsMusic = false;
+            s_musicPaused = false;
+            s_consecutiveSilentChunks = 0;
+            ringPush(data + nasha::protocol::kBinaryHeaderSize, hdr.payloadBytes);
+            if ((hdr.flags & nasha::protocol::kFlagEndOfUtterance) != 0) {
+                ESP_LOGI(TAG, "TTS utterance complete (rx=%lu dropped=%lu)",
+                         static_cast<unsigned long>(s_packetsRx),
+                         static_cast<unsigned long>(s_packetsDropped));
+                s_streaming = false;
+            }
         }
     }
 }
@@ -305,35 +344,86 @@ void cancelAndClear() {
     ringClear();
 }
 
-void startMusicStream() {
+void startMusicStream(bool isLanUdp) {
     // Do not interrupt an active Kokoro TTS voice reply!
     if (s_streaming && !s_currentStreamIsMusic) return;
     ringClear();
     s_currentStreamIsMusic = true;
-    s_prebufferTarget = kMusicPrebufferBytes;
+    s_musicIsLanUdp = isLanUdp;
+    s_musicPaused = false;
+    s_consecutiveSilentChunks = 0;
+    s_prebufferTarget = isLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes;
     s_streaming = true;
 }
 
-void pushMusicPcm24k(const uint8_t* pcm24k, size_t len) {
+void pushMusicPcm24k(const uint8_t* pcm24k, size_t len, bool isNonSilent, bool isLanUdp) {
     if (!pcm24k || len < 2) return;
     // Yield cleanly while Kokoro TTS is speaking
     if (s_streaming && !s_currentStreamIsMusic) return;
-    if (!s_currentStreamIsMusic || !s_streaming) {
+
+    if (!isNonSilent) {
+        // Exact Mobile-2 receiver behavior: never push silent music chunks into the ring buffer.
+        // After ~300 ms of silence, flush immediately so pausing/stopping stops sound right away.
+        uint32_t threshold = isLanUdp ? kSilentUdpFlushCount : kSilentWssFlushCount;
+        uint32_t streak = s_consecutiveSilentChunks + 1;
+        s_consecutiveSilentChunks = streak;
+        if (streak >= threshold && !s_musicPaused) {
+            pauseMusicStream();
+        }
+        return;
+    }
+
+    s_consecutiveSilentChunks = 0;
+    if (!s_currentStreamIsMusic || !s_streaming || s_musicPaused) {
+        bool warmResume = s_musicPaused;
         s_currentStreamIsMusic = true;
-        s_prebufferTarget = kMusicPrebufferBytes;
+        s_musicIsLanUdp = isLanUdp;
+        s_musicPaused = false;
+        s_prebufferTarget = warmResume
+            ? kMusicWarmResumeBytes
+            : (isLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes);
+        s_prebuffering = true;
         s_streaming = true;
+        if (warmResume) {
+            ESP_LOGI(TAG, "Music resumed (%s, warm prebuffer=%.2f s)",
+                     isLanUdp ? "LAN UDP" : "WSS",
+                     static_cast<double>(s_prebufferTarget) / 48000.0);
+        }
     }
     ringPush(pcm24k, len);
+}
+
+void pauseMusicStream() {
+    if (!s_currentStreamIsMusic) return;
+    if (!s_musicPaused) {
+        ESP_LOGI(TAG, "Music paused/silent -> flushed buffer immediately (warm resume ready)");
+    }
+    s_musicPaused = true;
+    s_playing = false;
+    s_audioLevel = 0.0f;
+    s_consecutiveSilentChunks = 0;
+    if (s_ringMtx) {
+        xSemaphoreTake(s_ringMtx, portMAX_DELAY);
+        s_head = 0;
+        s_tail = 0;
+        s_count = 0;
+        s_prebuffering = true;
+        s_prebufferTarget = kMusicWarmResumeBytes;
+        xSemaphoreGive(s_ringMtx);
+    }
 }
 
 void endMusicStream() {
     if (s_currentStreamIsMusic) {
         s_streaming = false;
+        s_musicPaused = false;
+        s_consecutiveSilentChunks = 0;
     }
 }
 
 bool isPlaying() { return s_playing; }
 bool isStreaming() { return s_streaming; }
+bool isMusicPaused() { return s_musicPaused; }
 float getAudioLevel() { return s_audioLevel; }
 uint32_t getBufferFillPct() {
     size_t c = s_count;

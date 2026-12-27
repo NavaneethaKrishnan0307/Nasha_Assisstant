@@ -444,13 +444,22 @@ extern "C" void app_main(void) {
                             cJSON_IsString(jb) ? jb->valuestring : ""
                         );
                     } else if (std::strcmp(t, "media_control") == 0) {
+                        const cJSON* ja = cJSON_GetObjectItem(doc, "action");
+                        const char* act = cJSON_IsString(ja) ? ja->valuestring : "";
                         const cJSON* jTrack = cJSON_GetObjectItem(doc, "track");
                         const cJSON* jArtist = cJSON_GetObjectItem(doc, "artist");
-                        if (cJSON_IsString(jTrack) && jTrack->valuestring[0] != '\0') {
-                            nasha::display::showNowPlaying(
-                                jTrack->valuestring,
-                                cJSON_IsString(jArtist) ? jArtist->valuestring : ""
-                            );
+                        const char* trackStr = cJSON_IsString(jTrack) ? jTrack->valuestring : "";
+                        const char* artistStr = cJSON_IsString(jArtist) ? jArtist->valuestring : "";
+                        if (std::strcmp(act, "stop") == 0) {
+                            nasha::display::showMode(nasha::display::Mode::IDLE);
+                        } else if (std::strcmp(act, "pause") == 0) {
+                            if (trackStr[0] != '\0') {
+                                nasha::display::showNowPlaying(trackStr, "PAUSED");
+                            } else {
+                                nasha::display::showMode(nasha::display::Mode::IDLE);
+                            }
+                        } else if (std::strcmp(act, "duck") != 0 && trackStr[0] != '\0') {
+                            nasha::display::showNowPlaying(trackStr, artistStr);
                         }
                     }
                     if (followUp == "send_status") {

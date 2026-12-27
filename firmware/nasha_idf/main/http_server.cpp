@@ -293,6 +293,51 @@ static esp_err_t handleStudioStatus(httpd_req_t* req) {
     return err;
 }
 
+static esp_err_t handleAudioStreamStart(httpd_req_t* req) {
+    std::string body = readBody(req, 1024);
+    int sampleRate = 48000;
+    if (!body.empty()) {
+        cJSON* doc = cJSON_Parse(body.c_str());
+        if (doc) {
+            if (const cJSON* jsr = cJSON_GetObjectItem(doc, "sampleRate"); cJSON_IsNumber(jsr)) {
+                sampleRate = jsr->valueint;
+            }
+            cJSON_Delete(doc);
+        }
+    }
+    nasha::udp_audio::clearBuffer();
+    nasha::audio_out::startMusicStream(/*isLanUdp=*/true);
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"udpPort\":8888,\"sampleRate\":%d}", sampleRate);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, resp);
+}
+
+static esp_err_t handleAudioStreamStop(httpd_req_t* req) {
+    nasha::udp_audio::clearBuffer();
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"stopped\":true}");
+}
+
+static esp_err_t handleAudioStreamStatus(httpd_req_t* req) {
+    auto u = nasha::udp_audio::getStats();
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "connected", true);
+    cJSON_AddBoolToObject(root, "receiving", u.receiving);
+    cJSON_AddBoolToObject(root, "playing", u.playing);
+    cJSON_AddNumberToObject(root, "bufferFillPct", static_cast<double>(u.bufferFillPct));
+    cJSON_AddNumberToObject(root, "underruns", static_cast<double>(u.underruns));
+    cJSON_AddNumberToObject(root, "packetsRx", static_cast<double>(u.packetsRx));
+    cJSON_AddNumberToObject(root, "packetsDropped", static_cast<double>(u.packetsDropped));
+    cJSON_AddNumberToObject(root, "sampleRate", static_cast<double>(u.sampleRateHz));
+    char* printed = cJSON_PrintUnformatted(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, printed ? printed : "{}");
+    if (printed) cJSON_free(printed);
+    cJSON_Delete(root);
+    return err;
+}
+
 static esp_err_t handleAudioControl(httpd_req_t* req) {
     std::string body = readBody(req, 1024);
     cJSON* doc = cJSON_Parse(body.c_str());
@@ -373,7 +418,7 @@ static esp_err_t handleDisplayPost(httpd_req_t* req) {
 esp_err_t startServer() {
     if (s_server) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 12;
+    cfg.max_uri_handlers = 16;
     cfg.stack_size = 6144;
     if (httpd_start(&s_server, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start HTTP provisioning/studio server");
@@ -381,15 +426,18 @@ esp_err_t startServer() {
     }
 
     const httpd_uri_t routes[] = {
-        {"/wifi/status",    HTTP_GET,  handleWifiStatus,    nullptr},
-        {"/wifi/scan",      HTTP_GET,  handleWifiScan,      nullptr},
-        {"/wifi/provision", HTTP_POST, handleWifiProvision, nullptr},
-        {"/wifi/reset",     HTTP_POST, handleWifiReset,     nullptr},
-        {"/status",         HTTP_GET,  handleStudioStatus,  nullptr},
-        {"/control",        HTTP_POST, handleAudioControl,  nullptr},
-        {"/upload",         HTTP_POST, handleAnimUpload,    nullptr},
-        {"/upload/abort",   HTTP_POST, handleAnimAbort,     nullptr},
-        {"/display",        HTTP_POST, handleDisplayPost,   nullptr},
+        {"/wifi/status",        HTTP_GET,  handleWifiStatus,        nullptr},
+        {"/wifi/scan",          HTTP_GET,  handleWifiScan,          nullptr},
+        {"/wifi/provision",     HTTP_POST, handleWifiProvision,     nullptr},
+        {"/wifi/reset",         HTTP_POST, handleWifiReset,         nullptr},
+        {"/status",             HTTP_GET,  handleStudioStatus,      nullptr},
+        {"/control",            HTTP_POST, handleAudioControl,      nullptr},
+        {"/audio/stream/start", HTTP_POST, handleAudioStreamStart,  nullptr},
+        {"/audio/stream/stop",  HTTP_POST, handleAudioStreamStop,   nullptr},
+        {"/audio/stream/status",HTTP_GET,  handleAudioStreamStatus, nullptr},
+        {"/upload",             HTTP_POST, handleAnimUpload,        nullptr},
+        {"/upload/abort",       HTTP_POST, handleAnimAbort,         nullptr},
+        {"/display",            HTTP_POST, handleDisplayPost,       nullptr},
     };
     for (const auto& r : routes) {
         httpd_register_uri_handler(s_server, &r);
@@ -397,7 +445,7 @@ esp_err_t startServer() {
     if (!s_animTask) {
         xTaskCreatePinnedToCore(animPlayTask, "nasha_anim", 4096, nullptr, 1, &s_animTask, 0);
     }
-    ESP_LOGI(TAG, "HTTP server ready: /wifi/*, /status, /upload (PSRAM anim player), /display");
+    ESP_LOGI(TAG, "HTTP server ready: /wifi/*, /audio/stream/*, /status, /upload (PSRAM anim player), /display");
     return ESP_OK;
 }
 

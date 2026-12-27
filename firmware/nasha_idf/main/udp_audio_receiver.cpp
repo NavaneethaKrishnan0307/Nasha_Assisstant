@@ -205,7 +205,7 @@ static void udpReceiverTask(void* param) {
 
         if (isSync) {
             hasLastSeq = false;
-            nasha::audio_out::startMusicStream();
+            nasha::audio_out::startMusicStream(/*isLanUdp=*/true);
         }
         if (hasLastSeq && seq < lastSeq && (lastSeq - seq) < 1000U) {
             // Late/out-of-order UDP packet -> drop silently (exact phone receiver behavior, zero stall!)
@@ -222,7 +222,7 @@ static void udpReceiverTask(void* param) {
         s_lastPacketMs = nowMs;
         if (!s_receiving) {
             s_receiving = true;
-            nasha::audio_out::startMusicStream();
+            nasha::audio_out::startMusicStream(/*isLanUdp=*/true);
             ESP_LOGI(TAG, "Local Wi-Fi UDP stream ACTIVE (%lu Hz, %u ch, LBAU)",
                      static_cast<unsigned long>(rate), ch);
         }
@@ -236,7 +236,9 @@ static void udpReceiverTask(void* param) {
             if (outSamples > 0) {
                 nasha::audio_out::pushMusicPcm24k(
                     reinterpret_cast<const uint8_t*>(s_outBuf),
-                    outSamples * sizeof(int16_t)
+                    outSamples * sizeof(int16_t),
+                    isNonSilent,
+                    /*isLanUdp=*/true
                 );
             }
         }
@@ -280,7 +282,7 @@ Stats getStats() {
     Stats st;
     st.running = s_running;
     st.receiving = s_receiving;
-    st.playing = s_receiving && nasha::audio_out::isPlaying();
+    st.playing = s_receiving && nasha::audio_out::isPlaying() && !nasha::audio_out::isMusicPaused();
     st.sampleRateHz = s_sampleRateHz;
     st.packetsRx = s_packetsRx;
     st.packetsDropped = s_packetsDropped;
