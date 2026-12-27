@@ -115,6 +115,7 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
             .build()
 
         audioTrack.play()
+        AudioOutputRouter.attachTrack(audioTrack)
         track = audioTrack
         configuredRate = safeRate
         configuredChannels = safeCh
@@ -152,6 +153,7 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
         track = null
         configuredRate = 0
         configuredChannels = 0
+        AudioOutputRouter.detachTrack(t)
         try {
             t.pause()
             t.flush()

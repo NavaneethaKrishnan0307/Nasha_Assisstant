@@ -9,6 +9,7 @@ import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +39,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.lovebot.connect.audio.AudioOutputDevice
+import com.lovebot.connect.audio.AudioOutputRoute
+import com.lovebot.connect.audio.AudioOutputRouter
+import com.lovebot.connect.audio.AudioOutputState
 import com.lovebot.connect.audio.AudioTransportMode
 import com.lovebot.connect.audio.CloudflarePhoneReceiverManager
 import com.lovebot.connect.audio.Esp32AudioReceiverFirmware
@@ -67,6 +72,7 @@ fun SpotifyScreen(
     val state by UniversalAudioCaptureManager.state.collectAsState()
     val receiverState by CloudflarePhoneReceiverManager.state.collectAsState()
     val localRxState by LocalWifiPhoneReceiverManager.state.collectAsState()
+    val audioOutputState by AudioOutputRouter.state.collectAsState()
     val anyReceiverListening = receiverState.isListening || localRxState.isListening
 
     var isReceiverTestMode by remember { mutableStateOf(false) }
@@ -81,6 +87,7 @@ fun SpotifyScreen(
 
     LaunchedEffect(isReceiverTestMode, receiverTransportMode) {
         if (isReceiverTestMode) {
+            AudioOutputRouter.initialize(context)
             if (receiverTransportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
                 CloudflarePhoneReceiverManager.syncIdentity(context)
                 if (receiverState.pairingCode == "------" && !receiverState.isBusy) {
@@ -1101,6 +1108,28 @@ fun SpotifyScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
+        AudioOutputRouteCard(
+            outputState = audioOutputState,
+            cardBg = cardBg,
+            innerCardBg = innerCardBg,
+            borderColor = borderColor,
+            textColor = textColor,
+            subtitleColor = subtitleColor,
+            primaryPurple = primaryPurple,
+            onSelectRoute = { route -> AudioOutputRouter.setOutputRoute(context, route) },
+            onSelectBluetoothDevice = { dev -> AudioOutputRouter.selectBluetoothDevice(context, dev) },
+            onRefresh = { AudioOutputRouter.refreshDevices(context) },
+            onOpenBluetoothSettings = {
+                try {
+                    context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                } catch (_: Exception) {
+                    Toast.makeText(context, "Unable to open Bluetooth settings.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
         if (receiverTransportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
         // ------------------------------------------------------------------
         // MOBILE 2 RECEIVER TEST MODE · CARD 1: PAIRING CODE
@@ -1970,5 +1999,216 @@ private fun StatusRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+@Composable
+private fun AudioOutputRouteCard(
+    outputState: AudioOutputState,
+    cardBg: Color,
+    innerCardBg: Color,
+    borderColor: Color,
+    textColor: Color,
+    subtitleColor: Color,
+    primaryPurple: Color,
+    onSelectRoute: (AudioOutputRoute) -> Unit,
+    onSelectBluetoothDevice: (AudioOutputDevice) -> Unit,
+    onRefresh: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit
+) {
+    val activeColor = if (outputState.isUsingBluetooth) StreamGreen else primaryPurple
+    val headerIcon = when {
+        outputState.isUsingBluetooth -> Icons.Filled.Headphones
+        outputState.selectedRoute == AudioOutputRoute.BLUETOOTH -> Icons.Filled.Bluetooth
+        else -> Icons.Filled.Speaker
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = cardBg),
+        border = BorderStroke(1.dp, borderColor)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .background(activeColor.copy(alpha = 0.16f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = headerIcon,
+                        contentDescription = null,
+                        tint = activeColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Audio Output (Bluetooth / Speaker)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = textColor
+                    )
+                    Text(
+                        text = outputState.activeLabel,
+                        fontSize = 11.sp,
+                        color = subtitleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                StatusPill(
+                    label = if (outputState.isUsingBluetooth) "Bluetooth" else "Speaker",
+                    color = activeColor
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AudioOutputRoute.entries.forEach { route ->
+                    FilterChip(
+                        selected = outputState.selectedRoute == route,
+                        onClick = { onSelectRoute(route) },
+                        label = {
+                            Text(
+                                text = route.label,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = when (route) {
+                                    AudioOutputRoute.AUTO -> Icons.Filled.AutoAwesome
+                                    AudioOutputRoute.BLUETOOTH -> Icons.Filled.Bluetooth
+                                    AudioOutputRoute.PHONE_SPEAKER -> Icons.Filled.Speaker
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            if (outputState.bluetoothDevices.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = innerCardBg,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "CONNECTED BLUETOOTH DEVICES",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = primaryPurple,
+                            letterSpacing = 0.8.sp
+                        )
+                        outputState.bluetoothDevices.forEach { device ->
+                            val isSelected = outputState.activeDevice?.stableKey == device.stableKey
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) StreamGreen.copy(alpha = 0.14f) else cardBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) StreamGreen.copy(alpha = 0.6f) else borderColor
+                                ),
+                                onClick = { onSelectBluetoothDevice(device) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.BluetoothConnected,
+                                        contentDescription = null,
+                                        tint = if (isSelected) StreamGreen else primaryPurple,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = device.displayName,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = textColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = device.typeLabel,
+                                            fontSize = 10.sp,
+                                            color = subtitleColor
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Text(
+                                            text = "Active",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = StreamGreen
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Pair earbuds, headphones, or a Bluetooth speaker to hear audio wirelessly.",
+                        fontSize = 10.sp,
+                        color = subtitleColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onOpenBluetoothSettings,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("BT Settings", fontSize = 11.sp, color = primaryPurple)
+                    }
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "Refresh Bluetooth outputs",
+                            tint = primaryPurple,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
     }
 }

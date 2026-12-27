@@ -52,6 +52,7 @@ class PhoneReceiverService : Service() {
                     return START_NOT_STICKY
                 }
                 acquireWakeLock()
+                AudioOutputRouter.initialize(this)
                 val mode = AudioTransportMode.entries.firstOrNull {
                     it.name == intent.getStringExtra(EXTRA_MODE)
                 } ?: AudioTransportMode.LOCAL_WIFI_UDP
@@ -172,6 +173,7 @@ class PhoneReceiverService : Service() {
                 putExtra(EXTRA_MODE, mode.name)
             }
             try {
+                AudioOutputRouter.initialize(context)
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
                 // Fall back to in-process listening (still works in foreground).
