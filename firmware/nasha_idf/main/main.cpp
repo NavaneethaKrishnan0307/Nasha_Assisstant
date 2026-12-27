@@ -375,16 +375,21 @@ extern "C" void app_main(void) {
     std::string deviceId = deriveDefaultDeviceId();
     s_activeDeviceId = deviceId;
     std::string deviceToken;
-    // Always issue a fresh 6-char pairing code on boot (valid 5 min) so you can pair anytime
-    // without needing to touch GPIO 3. Saves the device token securely to NVS.
-    auto pairRes = nasha::relay::startPairing(relayHost, deviceId, devName);
-    if (pairRes.ok) {
-        ESP_LOGI(TAG, ">>> ENTER THIS 6-CHAR CODE IN APP (Nasha v1 Remote Relay): %s <<<", pairRes.pairingCode.c_str());
-        nasha::display::showPairingCode(pairRes.pairingCode.c_str(), nasha::wifi::getIpAddress().c_str());
-    }
+    // Fast reconnect: reuse saved NVS credentials immediately (~3 s boot).
+    // Only request a new pairing code on boot if no credentials exist yet
+    // (press GPIO 3 or type 'pair' in serial monitor anytime to re-pair).
     if (!nasha::relay::loadCredentialsFromNvs(deviceId, deviceToken)) {
-        ESP_LOGE(TAG, "Could not load device credentials from NVS");
-        return;
+        auto pairRes = nasha::relay::startPairing(relayHost, deviceId, devName);
+        if (pairRes.ok) {
+            ESP_LOGI(TAG, ">>> ENTER THIS 6-CHAR CODE IN APP (Nasha v1 Remote Relay): %s <<<", pairRes.pairingCode.c_str());
+            nasha::display::showPairingCode(pairRes.pairingCode.c_str(), nasha::wifi::getIpAddress().c_str());
+        }
+        if (!nasha::relay::loadCredentialsFromNvs(deviceId, deviceToken)) {
+            ESP_LOGE(TAG, "Could not load device credentials from NVS");
+            return;
+        }
+    } else {
+        ESP_LOGI(TAG, "Loaded saved relay credentials from NVS (fast WSS reconnect; type 'pair' to re-pair)");
     }
 
     nasha::relay::Callbacks cbs;
@@ -463,9 +468,11 @@ extern "C" void app_main(void) {
                         }
                     }
                     if (followUp == "send_status") {
-                        nasha::relay::sendControlJson(
-                            nasha::sync::buildDeviceStatusJson(s_activeDeviceId, nasha::audio_out::isPlaying() ? "speaking" : "idle")
-                        );
+                        if (!nasha::audio_out::isStreaming() && !nasha::audio_out::isPlaying()) {
+                            nasha::relay::sendControlJson(
+                                nasha::sync::buildDeviceStatusJson(s_activeDeviceId, "idle")
+                            );
+                        }
                     } else if (followUp == "wifi_status") {
                         std::string raw = nasha::wifi::getStatusJson();
                         cJSON* ws = cJSON_Parse(raw.c_str());

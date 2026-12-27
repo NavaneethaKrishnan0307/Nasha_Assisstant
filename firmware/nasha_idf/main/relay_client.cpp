@@ -1,4 +1,5 @@
 #include "relay_client.h"
+#include "audio_output.h"
 #include "nasha_config.h"
 #include "protocol.h"
 #include "cJSON.h"
@@ -36,10 +37,26 @@ static void wsTxTask(void*) {
     char* msg = nullptr;
     while (true) {
         if (xQueueReceive(s_txQueue, &msg, pdMS_TO_TICKS(100)) == pdTRUE && msg) {
+            bool isTelemetry = (std::strstr(msg, "\"type\":\"device_status\"") != nullptr);
+            if (isTelemetry && (nasha::audio_out::isStreaming() || nasha::audio_out::isPlaying())) {
+                // Never contend for ws-client lock with active 24 kHz audio streaming!
+                std::free(msg);
+                msg = nullptr;
+                continue;
+            }
             if (s_connected && s_ws && esp_websocket_client_is_connected(s_ws)) {
                 size_t len = std::strlen(msg);
-                int sent = esp_websocket_client_send_text(s_ws, msg, static_cast<int>(len), pdMS_TO_TICKS(1500));
-                if (sent < 0) {
+                int sent = -1;
+                for (int attempt = 0; attempt < 3 && sent < 0; ++attempt) {
+                    if (!s_connected || !s_ws || !esp_websocket_client_is_connected(s_ws)) break;
+                    sent = esp_websocket_client_send_text(
+                        s_ws, msg, static_cast<int>(len), pdMS_TO_TICKS(400)
+                    );
+                    if (sent < 0 && attempt < 2) {
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                    }
+                }
+                if (sent < 0 && !isTelemetry) {
                     ESP_LOGW(TAG, "Async control send timed out/failed (%u B)", static_cast<unsigned>(len));
                 }
             }
