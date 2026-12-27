@@ -2,6 +2,7 @@
 #include "audio_output.h"
 #include "display_ili9341.h"
 #include "sync_store.h"
+#include "udp_audio_receiver.h"
 #include "wifi_manager.h"
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -264,6 +265,7 @@ static esp_err_t handleWifiReset(httpd_req_t* req) {
 }
 
 static esp_err_t handleStudioStatus(httpd_req_t* req) {
+    auto u = nasha::udp_audio::getStats();
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "device", "Nasha ESP32-S3");
     cJSON_AddStringToObject(root, "display", "ILI9341");
@@ -273,12 +275,46 @@ static esp_err_t handleStudioStatus(httpd_req_t* req) {
     cJSON_AddBoolToObject(root, "animReady", s_animReady);
     cJSON_AddNumberToObject(root, "frameCount", s_animCfg.frameCount);
     cJSON_AddStringToObject(root, "status", s_animPlaying ? "playing" : "ready");
+    cJSON_AddStringToObject(root, "ip", nasha::wifi::getIpAddress().c_str());
+    // Exact LocalWifiAudioStreamer / phone-receiver telemetry fields
+    cJSON_AddNumberToObject(root, "udpPort", 8888);
+    cJSON_AddBoolToObject(root, "receiving", u.receiving);
+    cJSON_AddBoolToObject(root, "playing", u.playing);
+    cJSON_AddNumberToObject(root, "sampleRate", static_cast<double>(u.sampleRateHz));
+    cJSON_AddNumberToObject(root, "bufferFillPct", static_cast<double>(u.bufferFillPct));
+    cJSON_AddNumberToObject(root, "packetsRx", static_cast<double>(u.packetsRx));
+    cJSON_AddNumberToObject(root, "packetsDropped", static_cast<double>(u.packetsDropped));
+    cJSON_AddNumberToObject(root, "underruns", static_cast<double>(u.underruns));
     char* printed = cJSON_PrintUnformatted(root);
     httpd_resp_set_type(req, "application/json");
     esp_err_t err = httpd_resp_sendstr(req, printed ? printed : "{}");
     if (printed) cJSON_free(printed);
     cJSON_Delete(root);
     return err;
+}
+
+static esp_err_t handleAudioControl(httpd_req_t* req) {
+    std::string body = readBody(req, 1024);
+    cJSON* doc = cJSON_Parse(body.c_str());
+    if (doc) {
+        if (const cJSON* jv = cJSON_GetObjectItem(doc, "volume"); cJSON_IsNumber(jv)) {
+            int pct = jv->valueint;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            nasha::audio_out::setVolume(static_cast<float>(pct) / 100.0f);
+        }
+        if (const cJSON* jm = cJSON_GetObjectItem(doc, "muted"); cJSON_IsBool(jm)) {
+            nasha::audio_out::setMuted(cJSON_IsTrue(jm));
+        }
+        if (const cJSON* ja = cJSON_GetObjectItem(doc, "action"); cJSON_IsString(ja)) {
+            if (std::strcmp(ja->valuestring, "stop") == 0 || std::strcmp(ja->valuestring, "clear") == 0) {
+                nasha::udp_audio::clearBuffer();
+            }
+        }
+        cJSON_Delete(doc);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
 static esp_err_t handleAnimUpload(httpd_req_t* req) {
@@ -350,6 +386,7 @@ esp_err_t startServer() {
         {"/wifi/provision", HTTP_POST, handleWifiProvision, nullptr},
         {"/wifi/reset",     HTTP_POST, handleWifiReset,     nullptr},
         {"/status",         HTTP_GET,  handleStudioStatus,  nullptr},
+        {"/control",        HTTP_POST, handleAudioControl,  nullptr},
         {"/upload",         HTTP_POST, handleAnimUpload,    nullptr},
         {"/upload/abort",   HTTP_POST, handleAnimAbort,     nullptr},
         {"/display",        HTTP_POST, handleDisplayPost,   nullptr},

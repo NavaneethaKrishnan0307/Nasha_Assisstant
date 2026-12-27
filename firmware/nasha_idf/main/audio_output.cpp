@@ -15,7 +15,7 @@ namespace nasha::audio_out {
 static const char* TAG = "nasha_spk";
 static constexpr size_t kRingCapacityBytes   = 1024 * 1024; // ~21.8 s @ 24 kHz mono s16le in 8 MB PSRAM
 static constexpr size_t kPrebufferBytes      = 24000;       // 0.5 s initial cushion for fast TTS voice start
-static constexpr size_t kMusicPrebufferBytes = 96000;       // 2.0 s jitter cushion for continuous gapless music
+static constexpr size_t kMusicPrebufferBytes = 19200;       // 0.4 s low-latency cushion for local Wi-Fi UDP music (matches phone receiver)
 static constexpr size_t kFadeInSamples       = 64;          // ~2.6 ms pop-free start ramp
 
 static i2s_chan_handle_t s_txChan = nullptr;
@@ -305,9 +305,41 @@ void cancelAndClear() {
     ringClear();
 }
 
+void startMusicStream() {
+    // Do not interrupt an active Kokoro TTS voice reply!
+    if (s_streaming && !s_currentStreamIsMusic) return;
+    ringClear();
+    s_currentStreamIsMusic = true;
+    s_prebufferTarget = kMusicPrebufferBytes;
+    s_streaming = true;
+}
+
+void pushMusicPcm24k(const uint8_t* pcm24k, size_t len) {
+    if (!pcm24k || len < 2) return;
+    // Yield cleanly while Kokoro TTS is speaking
+    if (s_streaming && !s_currentStreamIsMusic) return;
+    if (!s_currentStreamIsMusic || !s_streaming) {
+        s_currentStreamIsMusic = true;
+        s_prebufferTarget = kMusicPrebufferBytes;
+        s_streaming = true;
+    }
+    ringPush(pcm24k, len);
+}
+
+void endMusicStream() {
+    if (s_currentStreamIsMusic) {
+        s_streaming = false;
+    }
+}
+
 bool isPlaying() { return s_playing; }
 bool isStreaming() { return s_streaming; }
 float getAudioLevel() { return s_audioLevel; }
+uint32_t getBufferFillPct() {
+    size_t c = s_count;
+    size_t pct = (c * 100U) / kRingCapacityBytes;
+    return static_cast<uint32_t>((pct > 100U) ? 100U : pct);
+}
 void setVolume(float vol) { s_volume = (vol < 0.0f) ? 0.0f : ((vol > 1.0f) ? 1.0f : vol); }
 float getVolume() { return s_volume; }
 void setMuted(bool muted) { s_muted = muted; }

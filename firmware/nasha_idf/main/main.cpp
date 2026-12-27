@@ -10,6 +10,7 @@
 #include "wifi_manager.h"
 #include "sync_store.h"
 #include "http_server.h"
+#include "udp_audio_receiver.h"
 #include "display_ili9341.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -114,6 +115,7 @@ static void handleSerialLine(const std::string& rawLine) {
     }
 
     if (lower == "status") {
+        auto u = nasha::udp_audio::getStats();
         ESP_LOGI(TAG, "Wi-Fi=%s IP=%s | Relay=%s Peer=%s | Vol=%.0f%% Mute=%d | Rem=%d Chats=%d | Heap=%u B PSRAM=%u B",
                  nasha::wifi::isConnected() ? "OK" : "DOWN",
                  nasha::wifi::getIpAddress().c_str(),
@@ -125,6 +127,13 @@ static void handleSerialLine(const std::string& rawLine) {
                  nasha::sync::getChatCount(),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+        ESP_LOGI(TAG, "UDP:8888 running=%d rx_active=%d playing=%d rate=%lu rx=%lu drop=%lu underrun=%lu fill=%lu%%",
+                 u.running ? 1 : 0, u.receiving ? 1 : 0, u.playing ? 1 : 0,
+                 static_cast<unsigned long>(u.sampleRateHz),
+                 static_cast<unsigned long>(u.packetsRx),
+                 static_cast<unsigned long>(u.packetsDropped),
+                 static_cast<unsigned long>(u.underruns),
+                 static_cast<unsigned long>(u.bufferFillPct));
         return;
     }
 
@@ -360,6 +369,7 @@ extern "C" void app_main(void) {
         }
     }
     nasha::sync::startSntp();
+    nasha::udp_audio::start(8888);
     nasha::display::setStatusInfo(true, false, false, nasha::wifi::getIpAddress().c_str());
 
     std::string deviceId = deriveDefaultDeviceId();

@@ -548,10 +548,11 @@ class UniversalAudioCaptureService : Service() {
                         )
                     )
 
-                    // Forward captured playback audio straight into Nasha v1 Relay -> ESP32-S3 speaker.
-                    // Keep sending quiet beats during active playback so timing stays unbroken (skip only during TTS).
+                    // Same Wi-Fi (LOCAL_WIFI) sends DIRECT low-latency UDP (LBAU port 8888) — identical to phone receiver!
+                    // Only fall back to Nasha v1 Relay WSS music streaming when NOT in Local Wi-Fi mode (e.g. mobile data).
                     val relayState = com.lovebot.connect.service.NashaRelayService.uiState.value
-                    val canSendToNashaV1 = relayState.peerOnline &&
+                    val canSendToNashaV1 = transportMode == AudioTransportMode.CLOUDFLARE_RELAY &&
+                        relayState.peerOnline &&
                         relayState.phase != com.lovebot.connect.service.NashaRelayUiState.Phase.SPEAKING &&
                         (playbackRunning || !stats.isSilent)
                     if (canSendToNashaV1) {
