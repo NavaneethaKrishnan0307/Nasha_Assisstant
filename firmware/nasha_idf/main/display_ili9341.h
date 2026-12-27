@@ -32,6 +32,7 @@ void showWifiSetup(const char* apSsid, const char* apIp);
 void blitRgb565(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint16_t* pixels);
 
 // Full-screen Animation Studio rendering (aspect-fit centered on pure black 320x240)
+void setAnimationActive(bool active);
 void clearFullScreen();
 void renderAnimationFrame(
     const uint8_t* framePtr,

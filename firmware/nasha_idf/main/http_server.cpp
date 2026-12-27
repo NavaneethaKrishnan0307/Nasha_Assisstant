@@ -61,6 +61,7 @@ static void animResetRx() {
     s_rxExpectedChunk = 0;
     s_animReady = false;
     s_animPlaying = false;
+    nasha::display::setAnimationActive(false);
     if (s_animBuf) {
         free(s_animBuf);
         s_animBuf = nullptr;
@@ -171,6 +172,7 @@ static void animPlayTask(void*) {
     uint16_t curFrame = 0;
     while (true) {
         if (s_animPlaying && s_animReady && s_animBuf && !nasha::audio_out::isPlaying()) {
+            nasha::display::setAnimationActive(true);
             if (!s_animCleared) {
                 nasha::display::clearFullScreen();
                 s_animCleared = true;
@@ -195,6 +197,7 @@ static void animPlayTask(void*) {
             if (delayMs < 20U) delayMs = 20U;
             vTaskDelay(pdMS_TO_TICKS(delayMs));
         } else {
+            nasha::display::setAnimationActive(false);
             vTaskDelay(pdMS_TO_TICKS(50));
         }
     }

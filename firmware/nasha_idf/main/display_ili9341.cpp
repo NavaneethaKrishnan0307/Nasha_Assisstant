@@ -1,4 +1,5 @@
 #include "display_ili9341.h"
+#include "audio_output.h"
 #include "nasha_config.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -7,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include <cmath>
 #include <cstring>
 
 namespace nasha::display {
@@ -17,10 +19,11 @@ static const char* TAG = "nasha_tft";
 static constexpr uint16_t kWidth  = 320;
 static constexpr uint16_t kHeight = 240;
 
-// Physical panel GRAM is 240 wide x 320 tall (MADCTL=0x00, RGB, un-mirrored).
+// Physical panel GRAM is 240 wide x 320 tall (MADCTL=0x08, BGR, un-mirrored).
 // Software rotation maps logical (lx, ly) onto physical (px, py) with ZERO snow & ZERO clipping.
 static constexpr uint16_t kPhysW = 240;
 static constexpr uint16_t kPhysH = 320;
+static constexpr uint16_t kFlushRows = 8; // 3840-byte internal DMA chunk (4x-8x lower SPI overhead)
 
 static inline uint16_t be565(uint16_t c) { return static_cast<uint16_t>((c >> 8) | (c << 8)); }
 
@@ -36,7 +39,13 @@ static constexpr uint16_t kSubtle = 0x7BEF;
 
 static spi_device_handle_t s_spi = nullptr;
 static SemaphoreHandle_t s_mtx = nullptr;
-static uint16_t* s_fb = nullptr; // Logical 320x240 big-endian RGB565 framebuffer in PSRAM (150 KB)
+static uint16_t* s_fb = nullptr;     // Logical 320x240 big-endian RGB565 framebuffer in PSRAM (150 KB)
+static uint16_t* s_dmaBuf = nullptr; // Small internal DMA chunk buffer (3.8 KB)
+static TaskHandle_t s_animUiTask = nullptr;
+static volatile Mode s_mode = Mode::BOOT;
+static volatile bool s_animActive = false;
+static volatile bool s_captionDirty = false;
+static char s_caption[48] = "STANDBY";
 static bool s_ready = false;
 static char s_botName[32] = "NASHA";
 static char s_ip[20] = "0.0.0.0";
@@ -91,23 +100,28 @@ static void setPhysWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
     sendCmd(0x2C);
 }
 
-// Flushes the full 320x240 logical landscape canvas rotated 90° CW onto physical 240x320 GRAM
-// Matches expected layout: 4-pin SD header (J4) on LEFT, 14-pin header (J2) on RIGHT, upright.
+// Flushes the full 320x240 logical landscape canvas rotated onto physical 240x320 GRAM.
+// Matches current breadboard mount: 14-pin header (J2) LEFT, 4-pin SD header (J4) RIGHT, upright.
+// (To flip 180 deg for J4 LEFT / J2 RIGHT, use lx = py and ly = (kHeight - 1) - px.)
 static void flushFullLocked() {
-    if (!s_ready || !s_fb) return;
+    if (!s_ready || !s_fb || !s_dmaBuf) return;
     setPhysWindow(0, 0, kPhysW - 1, kPhysH - 1);
     gpio_set_level(NASHA_TFT_DC_PIN, 1);
 
-    uint16_t rowOut[kPhysW];
-    for (uint16_t py = 0; py < kPhysH; ++py) {
-        const uint16_t lx = (kWidth - 1) - py; // py=319 (J4/SD) -> LEFT, py=0 (J2/14-pin) -> RIGHT
-        for (uint16_t px = 0; px < kPhysW; ++px) {
-            const uint16_t ly = px; // px=0 -> TOP, px=239 -> BOTTOM
-            rowOut[px] = s_fb[ly * kWidth + lx];
+    for (uint16_t pyBase = 0; pyBase < kPhysH; pyBase += kFlushRows) {
+        uint16_t rows = kPhysH - pyBase;
+        if (rows > kFlushRows) rows = kFlushRows;
+        for (uint16_t r = 0; r < rows; ++r) {
+            const uint16_t py = pyBase + r;
+            const uint16_t lx = (kWidth - 1) - py;
+            uint16_t* dst = s_dmaBuf + r * kPhysW;
+            for (uint16_t px = 0; px < kPhysW; ++px) {
+                dst[px] = s_fb[px * kWidth + lx];
+            }
         }
         spi_transaction_t t = {};
-        t.length = kPhysW * 16;
-        t.tx_buffer = rowOut;
+        t.length = static_cast<size_t>(rows) * kPhysW * 16;
+        t.tx_buffer = s_dmaBuf;
         spi_device_polling_transmit(s_spi, &t);
     }
 }
@@ -191,20 +205,114 @@ static void drawCaptionLocked(uint16_t accent, const char* text = nullptr) {
     }
 }
 
-static void drawRobotEyesLocked(uint16_t col, int eyeH = 66, int eyeW = 54, int radius = 16) {
+static void drawRobotEyesLocked(uint16_t col, int eyeH = 66, int eyeW = 54, int radius = 16, int driftX = 0) {
     constexpr int LX = 104;
     constexpr int RX = 216;
     constexpr int EYE_Y = 96;
-    fbFillRoundRect(LX - eyeW / 2, EYE_Y - eyeH / 2, eyeW, eyeH, radius, col);
-    fbFillRoundRect(RX - eyeW / 2, EYE_Y - eyeH / 2, eyeW, eyeH, radius, col);
+    fbFillRoundRect(LX + driftX - eyeW / 2, EYE_Y - eyeH / 2, eyeW, eyeH, radius, col);
+    fbFillRoundRect(RX + driftX - eyeW / 2, EYE_Y - eyeH / 2, eyeW, eyeH, radius, col);
+}
+
+static void renderModeFrameLocked(Mode mode, unsigned long tick, int drift, int blink) {
+    std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
+    switch (mode) {
+        case Mode::LISTENING: {
+            drawRobotEyesLocked(kListen, 74, 60, 18);
+            fbFillRoundRect(150, 156, 20, 14, 7, kListen);
+            float lvl = std::fmin(nasha::audio_out::getAudioLevel() * 1.4f, 1.0f);
+            for (int i = 0; i < 4; ++i) {
+                int h = 8 + static_cast<int>((0.35f + lvl * 0.65f) * 28.0f * (0.5f + 0.5f * std::sin(tick * 0.45f + i * 0.9f)));
+                fbFillRoundRect(22 + i * 10, 96 - h / 2, 6, h, 3, kListen);
+                fbFillRoundRect(kWidth - 28 - i * 10, 96 - h / 2, 6, h, 3, kListen);
+            }
+            drawCaptionLocked(kListen, s_caption[0] ? s_caption : "LISTENING...");
+            break;
+        }
+        case Mode::THINKING: {
+            drawRobotEyesLocked(kAmber, 54, 48, 14);
+            fbFillRoundRect(138, 160, 44, 5, 2, kAmber);
+            int active = static_cast<int>((tick / 4) % 3);
+            for (int i = 0; i < 3; ++i) {
+                int dx = 126 + i * 28;
+                int dy = (i == active) ? 174 : 180;
+                fbFillRoundRect(dx, dy, 12, 12, 6, (i == active) ? kWhite : kAmber);
+            }
+            drawCaptionLocked(kAmber, s_caption[0] ? s_caption : "UNDERSTANDING...");
+            break;
+        }
+        case Mode::SPEAKING: {
+            drawRobotEyesLocked(kCyan, 62, 54, 16);
+            float lvl = std::fmax(0.25f, std::fmin(nasha::audio_out::getAudioLevel() * 1.8f, 1.0f));
+            for (int i = 0; i < 7; ++i) {
+                float w = 0.5f + 0.5f * std::sin(tick * 0.65f + i * 0.9f);
+                int h = 6 + static_cast<int>(lvl * w * 32.0f);
+                fbFillRoundRect(114 + i * 14, 167 - h / 2, 10, h, 4, kCyan);
+            }
+            drawCaptionLocked(kCyan, s_caption[0] ? s_caption : "SPEAKING");
+            break;
+        }
+        default: {
+            int h = (blink == 0) ? 66 : ((blink == 1) ? 22 : 6);
+            int r = (h > 20) ? 16 : 3;
+            drawRobotEyesLocked(kCyan, h, 54, r, drift);
+            fbFillRect(142, 162, 36, 1, kCyan);
+            drawCaptionLocked(kCyan, s_caption[0] ? s_caption : "STANDBY");
+            break;
+        }
+    }
+}
+
+static void displayAnimTask(void*) {
+    unsigned long tick = 0;
+    int lastDrift = 999;
+    int lastBlink = -1;
+    Mode lastMode = Mode::BOOT;
+
+    while (true) {
+        if (s_ready && !s_animActive) {
+            Mode m = s_mode;
+            bool isAnimated = (m == Mode::IDLE || m == Mode::LISTENING || m == Mode::THINKING || m == Mode::SPEAKING);
+            if (isAnimated) {
+                bool needDraw = (m != lastMode) || s_captionDirty;
+                int drift = 0;
+                int blink = 0;
+                if (m == Mode::IDLE) {
+                    int phase = static_cast<int>(tick % 60);
+                    drift = (phase > 18 && phase < 32) ? 6 : ((phase > 36 && phase < 48) ? -6 : 0);
+                    blink = (phase == 54 || phase == 57) ? 1 : ((phase == 55 || phase == 56) ? 2 : 0);
+                    if (drift != lastDrift || blink != lastBlink) needDraw = true;
+                } else {
+                    needDraw = true; // LISTENING/THINKING/SPEAKING animate smoothly every tick
+                }
+
+                if (needDraw && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    // Re-check inside lock so we never overwrite a freshly started Animation Studio frame
+                    if (!s_animActive && s_mode == m) {
+                        s_captionDirty = false;
+                        lastMode = m;
+                        lastDrift = drift;
+                        lastBlink = blink;
+                        renderModeFrameLocked(m, tick, drift, blink);
+                        flushFullLocked();
+                    }
+                    xSemaphoreGive(s_mtx);
+                }
+            } else {
+                lastMode = m;
+            }
+        }
+        tick++;
+        vTaskDelay(pdMS_TO_TICKS(80));
+    }
 }
 
 esp_err_t init() {
     if (s_ready) return ESP_OK;
     s_mtx = xSemaphoreCreateMutex();
     s_fb = static_cast<uint16_t*>(heap_caps_calloc(kWidth * kHeight, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!s_fb) {
-        ESP_LOGE(TAG, "Failed to allocate 150 KB PSRAM framebuffer");
+    s_dmaBuf = static_cast<uint16_t*>(heap_caps_malloc(kPhysW * kFlushRows * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!s_fb || !s_dmaBuf) {
+        ESP_LOGE(TAG, "Failed to allocate framebuffer/DMA buffer (psram=%p dma=%p)", s_fb, s_dmaBuf);
         return ESP_ERR_NO_MEM;
     }
 
@@ -228,7 +336,7 @@ esp_err_t init() {
     bus.sclk_io_num = NASHA_TFT_SCK_PIN;
     bus.quadwp_io_num = -1;
     bus.quadhd_io_num = -1;
-    bus.max_transfer_sz = kPhysW * 4 * 2;
+    bus.max_transfer_sz = kPhysW * kFlushRows * 2;
     esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "SPI init failed (%s)", esp_err_to_name(err));
@@ -261,7 +369,7 @@ esp_err_t init() {
     { const uint8_t d[] = {0x3E, 0x28}; sendCmd(0xC5); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x86}; sendCmd(0xC7); sendData(d, sizeof(d)); }
 
-    uint8_t madctl = NASHA_TFT_MADCTL; // 0x00: physical 240x320 RGB un-mirrored
+    uint8_t madctl = NASHA_TFT_MADCTL; // 0x08: physical 240x320 BGR un-mirrored
     sendCmd(0x36); sendData(&madctl, 1);
 
     { const uint8_t d[] = {0x55}; sendCmd(0x3A); sendData(d, sizeof(d)); }
@@ -275,11 +383,18 @@ esp_err_t init() {
 
     s_ready = true;
     showMode(Mode::IDLE);
+    if (!s_animUiTask) {
+        xTaskCreatePinnedToCore(displayAnimTask, "nasha_ui", 4096, nullptr, 1, &s_animUiTask, 0);
+    }
     ESP_LOGI(TAG, "ILI9341 ready: full-screen 320x240 landscape (rotated onto physical 240x320 GRAM, MADCTL=0x%02X)", NASHA_TFT_MADCTL);
     return ESP_OK;
 }
 
 bool isReady() { return s_ready; }
+
+void setAnimationActive(bool active) {
+    s_animActive = active;
+}
 
 void clearFullScreen() {
     if (!s_ready || !s_mtx || !s_fb) return;
@@ -304,7 +419,7 @@ void setStatusInfo(bool wifiConnected, bool relayConnected, bool appOnline, cons
         std::strncpy(s_ip, ipStr, sizeof(s_ip) - 1);
         s_ip[sizeof(s_ip) - 1] = '\0';
     }
-    if (s_ready && s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(150)) == pdTRUE) {
+    if (s_ready && s_mtx && !s_animActive && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(150)) == pdTRUE) {
         drawCaptionLocked(s_appOk ? kCyan : kSubtle);
         flushFullLocked();
         xSemaphoreGive(s_mtx);
@@ -313,48 +428,32 @@ void setStatusInfo(bool wifiConnected, bool relayConnected, bool appOnline, cons
 
 void showMode(Mode mode, const char* line1, const char*) {
     if (!s_ready || !s_mtx || !s_fb) return;
-    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
-
-    std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
-    switch (mode) {
-        case Mode::LISTENING:
-            drawRobotEyesLocked(kListen, 74, 60, 18);
-            fbFillRoundRect(150, 156, 20, 14, 7, kListen);
-            for (int i = 0; i < 4; ++i) {
-                int h = 14 + (i % 2) * 14;
-                fbFillRoundRect(22 + i * 10, 96 - h / 2, 6, h, 3, kListen);
-                fbFillRoundRect(kWidth - 28 - i * 10, 96 - h / 2, 6, h, 3, kListen);
-            }
-            drawCaptionLocked(kListen, "LISTENING...");
-            break;
-        case Mode::THINKING:
-            drawRobotEyesLocked(kAmber, 54, 48, 14);
-            fbFillRoundRect(138, 160, 44, 5, 2, kAmber);
-            fbFillRoundRect(126, 174, 12, 12, 6, kWhite);
-            fbFillRoundRect(154, 180, 12, 12, 6, kAmber);
-            fbFillRoundRect(182, 180, 12, 12, 6, kAmber);
-            drawCaptionLocked(kAmber, "UNDERSTANDING...");
-            break;
-        case Mode::SPEAKING:
-            drawRobotEyesLocked(kCyan, 62, 54, 16);
-            for (int i = 0; i < 7; ++i) {
-                int h = 10 + ((i % 2 == 0) ? 20 : 10);
-                fbFillRoundRect(114 + i * 14, 167 - h / 2, 10, h, 4, kCyan);
-            }
-            drawCaptionLocked(kCyan, line1 ? line1 : "SPEAKING");
-            break;
-        default:
-            drawRobotEyesLocked(kCyan, 66, 54, 16);
-            fbFillRect(142, 162, 36, 1, kCyan);
-            drawCaptionLocked(kCyan, line1 ? line1 : "STANDBY");
-            break;
+    s_mode = mode;
+    if (line1 && line1[0]) {
+        std::strncpy(s_caption, line1, sizeof(s_caption) - 1);
+        s_caption[sizeof(s_caption) - 1] = '\0';
+    } else if (mode == Mode::LISTENING) {
+        std::strncpy(s_caption, "LISTENING...", sizeof(s_caption) - 1);
+    } else if (mode == Mode::THINKING) {
+        std::strncpy(s_caption, "UNDERSTANDING...", sizeof(s_caption) - 1);
+    } else if (mode == Mode::SPEAKING) {
+        std::strncpy(s_caption, "SPEAKING", sizeof(s_caption) - 1);
+    } else {
+        std::strncpy(s_caption, "STANDBY", sizeof(s_caption) - 1);
     }
+    s_captionDirty = true;
+
+    if (s_animActive) return;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
+    renderModeFrameLocked(mode, 0, 0, 0);
+    s_captionDirty = false;
     flushFullLocked();
     xSemaphoreGive(s_mtx);
 }
 
 void showPairingCode(const char* code, const char* ipStr) {
     if (!s_ready || !s_mtx || !s_fb || !code) return;
+    s_mode = Mode::PAIRING;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
     fbDrawTextCentered(44, s_botName, kCyan, 2);
@@ -367,6 +466,7 @@ void showPairingCode(const char* code, const char* ipStr) {
 
 void showReminder(const char* title, const char* timeStr) {
     if (!s_ready || !s_mtx || !s_fb) return;
+    s_mode = Mode::REMINDER;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
     fbDrawTextCentered(48, "REMINDER", kAmber, 2);
@@ -379,6 +479,7 @@ void showReminder(const char* title, const char* timeStr) {
 
 void showNotification(const char* title, const char* body) {
     if (!s_ready || !s_mtx || !s_fb) return;
+    s_mode = Mode::NOTIFICATION;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
     fbDrawTextCentered(64, title ? title : "ALERT", kCyan, 2);
@@ -390,6 +491,7 @@ void showNotification(const char* title, const char* body) {
 
 void showNowPlaying(const char* track, const char* artist) {
     if (!s_ready || !s_mtx || !s_fb) return;
+    s_mode = Mode::MUSIC;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
     fbDrawTextCentered(50, "NOW PLAYING", kListen, 2);
@@ -402,6 +504,7 @@ void showNowPlaying(const char* track, const char* artist) {
 
 void showWifiSetup(const char* apSsid, const char* apIp) {
     if (!s_ready || !s_mtx || !s_fb) return;
+    s_mode = Mode::WIFI_SETUP;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
     fbDrawTextCentered(48, "WIFI SETUP", kAmber, 2);
