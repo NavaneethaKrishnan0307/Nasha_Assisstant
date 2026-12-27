@@ -5,6 +5,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <cmath>
 #include <cstring>
@@ -13,7 +14,8 @@ namespace nasha::audio_out {
 
 static const char* TAG = "nasha_spk";
 static constexpr size_t kRingCapacityBytes = 512 * 1024; // ~10.9 s @ 24 kHz mono s16le
-static constexpr size_t kPrebufferBytes    = 19200;      // 0.4 s jitter cushion
+static constexpr size_t kPrebufferBytes    = 38400;      // 0.8 s jitter cushion (fills in <60 ms)
+static constexpr size_t kFadeInSamples     = 64;         // ~2.6 ms pop-free start ramp
 
 static i2s_chan_handle_t s_txChan = nullptr;
 static uint8_t* s_ringBuf = nullptr;
@@ -23,7 +25,7 @@ static volatile size_t s_count = 0;
 static volatile bool s_prebuffering = true;
 static volatile bool s_streaming = false;
 static volatile bool s_playing = false;
-static volatile float s_volume = 1.0f;
+static volatile float s_volume = 0.72f; // Clean headroom on 5V MAX98357A (adjust with vol+/vol-)
 static volatile bool s_muted = false;
 static volatile bool s_ducked = false;
 static volatile bool s_currentStreamIsMusic = false;
@@ -32,59 +34,88 @@ static volatile uint32_t s_packetsRx = 0;
 static volatile uint32_t s_packetsDropped = 0;
 static uint32_t s_utteranceBytesPlayed = 0;
 static int32_t s_utterancePeak = 0;
+static size_t s_fadeInLeft = kFadeInSamples;
 static uint32_t s_lastSeq = 0;
 static bool s_hasLastSeq = false;
 static ReferenceCallback s_refCb = nullptr;
-static portMUX_TYPE s_ringMux = portMUX_INITIALIZER_UNLOCKED;
+// Use a FreeRTOS mutex instead of a critical-section spinlock so copying 9.6 KB into PSRAM
+// NEVER disables interrupts or starves the I2S DMA ISR (eliminates static cracks & pops!).
+static SemaphoreHandle_t s_ringMtx = nullptr;
 static TaskHandle_t s_playTask = nullptr;
 
 static void ringClear() {
-    portENTER_CRITICAL(&s_ringMux);
+    if (!s_ringMtx) return;
+    xSemaphoreTake(s_ringMtx, portMAX_DELAY);
     s_head = 0;
     s_tail = 0;
     s_count = 0;
     s_prebuffering = true;
-    portEXIT_CRITICAL(&s_ringMux);
+    xSemaphoreGive(s_ringMtx);
 }
 
 static size_t ringPush(const uint8_t* data, size_t len) {
-    if (!s_ringBuf || len == 0) return 0;
+    if (!s_ringBuf || !s_ringMtx || len < 2) return 0;
     len &= ~1U;
-    portENTER_CRITICAL(&s_ringMux);
+    xSemaphoreTake(s_ringMtx, portMAX_DELAY);
     size_t space = kRingCapacityBytes - s_count;
     if (len > space) len = space;
-    for (size_t i = 0; i < len; ++i) {
-        s_ringBuf[s_head] = data[i];
-        s_head = (s_head + 1) % kRingCapacityBytes;
+    len &= ~1U;
+    if (len > 0) {
+        size_t first = kRingCapacityBytes - s_head;
+        if (first > len) first = len;
+        std::memcpy(s_ringBuf + s_head, data, first);
+        size_t second = len - first;
+        if (second > 0) {
+            std::memcpy(s_ringBuf, data + first, second);
+        }
+        s_head = (s_head + len) % kRingCapacityBytes;
+        s_count += len;
+        if (s_prebuffering && s_count >= kPrebufferBytes) {
+            s_prebuffering = false;
+        }
     }
-    s_count += len;
-    if (s_prebuffering && s_count >= kPrebufferBytes) {
-        s_prebuffering = false;
-    }
-    portEXIT_CRITICAL(&s_ringMux);
+    xSemaphoreGive(s_ringMtx);
     return len;
 }
 
 static size_t ringPop(uint8_t* out, size_t maxLen) {
-    if (!s_ringBuf || maxLen < 2) return 0;
+    if (!s_ringBuf || !s_ringMtx || maxLen < 2) return 0;
     size_t popped = 0;
-    portENTER_CRITICAL(&s_ringMux);
+    xSemaphoreTake(s_ringMtx, portMAX_DELAY);
     if (!s_prebuffering || (!s_streaming && s_count > 0)) {
         size_t avail = s_count;
         if (avail > maxLen) avail = maxLen;
         avail &= ~1U;
-        for (size_t i = 0; i < avail; ++i) {
-            out[i] = s_ringBuf[s_tail];
-            s_tail = (s_tail + 1) % kRingCapacityBytes;
-        }
-        s_count -= avail;
-        popped = avail;
-        if (s_count == 0 && s_streaming) {
-            s_prebuffering = true;
+        if (avail > 0) {
+            size_t first = kRingCapacityBytes - s_tail;
+            if (first > avail) first = avail;
+            std::memcpy(out, s_ringBuf + s_tail, first);
+            size_t second = avail - first;
+            if (second > 0) {
+                std::memcpy(out + first, s_ringBuf, second);
+            }
+            s_tail = (s_tail + avail) % kRingCapacityBytes;
+            s_count -= avail;
+            popped = avail;
+            if (s_count == 0 && s_streaming) {
+                s_prebuffering = true;
+            }
         }
     }
-    portEXIT_CRITICAL(&s_ringMux);
+    xSemaphoreGive(s_ringMtx);
     return popped;
+}
+
+// Gentle soft-knee limiter above 24000 so loud peaks stay clean & warm instead of crackling
+static inline int16_t softLimit(float x) {
+    constexpr float kKnee = 24000.0f;
+    constexpr float kMax  = 31500.0f;
+    float ax = std::fabs(x);
+    if (ax <= kKnee) return static_cast<int16_t>(x);
+    float excess = (ax - kKnee) / (kMax - kKnee);
+    float compressed = kKnee + (kMax - kKnee) * (excess / (1.0f + excess));
+    if (compressed > kMax) compressed = kMax;
+    return static_cast<int16_t>((x < 0.0f) ? -compressed : compressed);
 }
 
 static void playbackTask(void*) {
@@ -100,17 +131,21 @@ static void playbackTask(void*) {
             if (!s_playing) {
                 s_utteranceBytesPlayed = 0;
                 s_utterancePeak = 0;
+                s_fadeInLeft = kFadeInSamples;
                 ESP_LOGI(TAG, "Playback start (vol=%.0f%% mute=%d duck=%d music=%d ring=%u B)",
                          vol * 100.0f, s_muted ? 1 : 0, s_ducked ? 1 : 0,
                          s_currentStreamIsMusic ? 1 : 0, static_cast<unsigned>(s_count));
             }
             double sumSq = 0.0;
             for (size_t i = 0; i < samples; ++i) {
-                int32_t v = static_cast<int32_t>(static_cast<float>(src[i]) * vol);
-                if (v > 32767) v = 32767;
-                else if (v < -32768) v = -32768;
-                scaled[i] = static_cast<int16_t>(v);
-                int32_t av = (v < 0) ? -v : v;
+                float gain = vol;
+                if (s_fadeInLeft > 0) {
+                    gain *= static_cast<float>(kFadeInSamples - s_fadeInLeft) / static_cast<float>(kFadeInSamples);
+                    s_fadeInLeft--;
+                }
+                int16_t v = softLimit(static_cast<float>(src[i]) * gain);
+                scaled[i] = v;
+                int32_t av = (v < 0) ? -static_cast<int32_t>(v) : static_cast<int32_t>(v);
                 if (av > s_utterancePeak) s_utterancePeak = av;
                 sumSq += static_cast<double>(v) * static_cast<double>(v);
             }
@@ -140,6 +175,11 @@ static void playbackTask(void*) {
 esp_err_t init() {
     if (s_txChan) return ESP_OK;
 
+    if (!s_ringMtx) {
+        s_ringMtx = xSemaphoreCreateMutex();
+        if (!s_ringMtx) return ESP_ERR_NO_MEM;
+    }
+
     s_ringBuf = static_cast<uint8_t*>(heap_caps_malloc(kRingCapacityBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!s_ringBuf) {
         ESP_LOGE(TAG, "Failed to allocate %u-byte PSRAM ring buffer", static_cast<unsigned>(kRingCapacityBytes));
@@ -147,8 +187,9 @@ esp_err_t init() {
     }
 
     i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-    chanCfg.dma_desc_num = 8;
-    chanCfg.dma_frame_num = 256;
+    chanCfg.dma_desc_num = 12;
+    chanCfg.dma_frame_num = 512; // 256 ms hardware DMA cushion @ 24 kHz
+    chanCfg.auto_clear = true;   // Emit clean silence instead of repeating stale samples on pause
     ESP_ERROR_CHECK(i2s_new_channel(&chanCfg, &s_txChan, nullptr));
 
     i2s_std_config_t stdCfg = {
@@ -172,8 +213,8 @@ esp_err_t init() {
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_txChan, &stdCfg));
     ESP_ERROR_CHECK(i2s_channel_enable(s_txChan));
 
-    xTaskCreatePinnedToCore(playbackTask, "nasha_play", 6144, nullptr, 3, &s_playTask, 1);
-    ESP_LOGI(TAG, "MAX98357A ready: %lu Hz mono 16-bit (LRC=%d BCLK=%d DIN=%d, ring=%u KB PSRAM)",
+    xTaskCreatePinnedToCore(playbackTask, "nasha_play", 6144, nullptr, 5, &s_playTask, 1);
+    ESP_LOGI(TAG, "MAX98357A ready: %lu Hz mono 16-bit (LRC=%d BCLK=%d DIN=%d, ring=%u KB PSRAM, DMA=12x512 auto_clear)",
              static_cast<unsigned long>(NASHA_TTS_SAMPLE_RATE_HZ),
              NASHA_AMP_LRC_PIN, NASHA_AMP_BCLK_PIN, NASHA_AMP_DIN_PIN,
              static_cast<unsigned>(kRingCapacityBytes / 1024));
@@ -193,6 +234,10 @@ void deinit() {
     if (s_ringBuf) {
         free(s_ringBuf);
         s_ringBuf = nullptr;
+    }
+    if (s_ringMtx) {
+        vSemaphoreDelete(s_ringMtx);
+        s_ringMtx = nullptr;
     }
 }
 
