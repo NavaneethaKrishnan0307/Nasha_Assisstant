@@ -14,94 +14,45 @@ static const char* TAG = "nasha_tft";
 static constexpr uint16_t kWidth  = 320;
 static constexpr uint16_t kHeight = 240;
 
-// RGB565 colors (byte-swapped big-endian helper for SPI)
-static inline uint16_t rgb(uint16_t c) { return static_cast<uint16_t>((c >> 8) | (c << 8)); }
-static constexpr uint16_t kBg       = 0x0842; // deep night purple-black
-static constexpr uint16_t kHeader   = 0x20E6; // rich purple bar
-static constexpr uint16_t kAccent   = 0xB4BF; // lavender
-static constexpr uint16_t kCyan     = 0x07FF;
-static constexpr uint16_t kGreen    = 0x17EC;
-static constexpr uint16_t kAmber    = 0xFD20;
-static constexpr uint16_t kPink     = 0xF8B2;
-static constexpr uint16_t kWhite    = 0xFFFF;
-static constexpr uint16_t kMuted    = 0x9CD3;
-static constexpr uint16_t kCard     = 0x18E5;
+// Byte-swapped big-endian RGB565 helper for ILI9341 SPI
+static inline uint16_t be565(uint16_t c) { return static_cast<uint16_t>((c >> 8) | (c << 8)); }
+
+// Pure-black minimal palette matching Nasha_Remote_Robot
+static constexpr uint16_t kBg     = 0x0000;
+static constexpr uint16_t kCyan   = 0x07FF;
+static constexpr uint16_t kListen = 0x07E8;
+static constexpr uint16_t kAmber  = 0xFD20;
+static constexpr uint16_t kGreen  = 0x17EC;
+static constexpr uint16_t kWhite  = 0xFFFF;
+static constexpr uint16_t kMuted  = 0x4208;
+static constexpr uint16_t kSubtle = 0x7BEF;
 
 static spi_device_handle_t s_spi = nullptr;
 static SemaphoreHandle_t s_mtx = nullptr;
 static bool s_ready = false;
-static char s_botName[32] = "Nasha";
+static char s_botName[32] = "NASHA";
 static char s_ip[20] = "0.0.0.0";
 static bool s_wifiOk = false;
 static bool s_relayOk = false;
 static bool s_appOk = false;
 
-// Minimal compact 5x7 ASCII font (chars 32..95, uppercase/digits/symbols)
 static const uint8_t kFont5x7[64][5] = {
-    {0x00,0x00,0x00,0x00,0x00}, // ' '
-    {0x00,0x00,0x5F,0x00,0x00}, // '!'
-    {0x00,0x07,0x00,0x07,0x00}, // '"'
-    {0x14,0x7F,0x14,0x7F,0x14}, // '#'
-    {0x24,0x2A,0x7F,0x2A,0x12}, // '$'
-    {0x23,0x13,0x08,0x64,0x62}, // '%'
-    {0x36,0x49,0x55,0x22,0x50}, // '&'
-    {0x00,0x05,0x03,0x00,0x00}, // '\''
-    {0x00,0x1C,0x22,0x41,0x00}, // '('
-    {0x00,0x41,0x22,0x1C,0x00}, // ')'
-    {0x14,0x08,0x3E,0x08,0x14}, // '*'
-    {0x08,0x08,0x3E,0x08,0x08}, // '+'
-    {0x00,0x50,0x30,0x00,0x00}, // ','
-    {0x08,0x08,0x08,0x08,0x08}, // '-'
-    {0x00,0x60,0x60,0x00,0x00}, // '.'
-    {0x20,0x10,0x08,0x04,0x02}, // '/'
-    {0x3E,0x51,0x49,0x45,0x3E}, // '0'
-    {0x00,0x42,0x7F,0x40,0x00}, // '1'
-    {0x42,0x61,0x51,0x49,0x46}, // '2'
-    {0x21,0x41,0x45,0x4B,0x31}, // '3'
-    {0x18,0x14,0x12,0x7F,0x10}, // '4'
-    {0x27,0x45,0x45,0x45,0x39}, // '5'
-    {0x3C,0x4A,0x49,0x49,0x30}, // '6'
-    {0x01,0x71,0x09,0x05,0x03}, // '7'
-    {0x36,0x49,0x49,0x49,0x36}, // '8'
-    {0x06,0x49,0x49,0x29,0x1E}, // '9'
-    {0x00,0x36,0x36,0x00,0x00}, // ':'
-    {0x00,0x56,0x36,0x00,0x00}, // ';'
-    {0x08,0x14,0x22,0x41,0x00}, // '<'
-    {0x14,0x14,0x14,0x14,0x14}, // '='
-    {0x00,0x41,0x22,0x14,0x08}, // '>'
-    {0x02,0x01,0x51,0x09,0x06}, // '?'
-    {0x32,0x49,0x79,0x41,0x3E}, // '@'
-    {0x7E,0x11,0x11,0x11,0x7E}, // 'A'
-    {0x7F,0x49,0x49,0x49,0x36}, // 'B'
-    {0x3E,0x41,0x41,0x41,0x22}, // 'C'
-    {0x7F,0x41,0x41,0x22,0x1C}, // 'D'
-    {0x7F,0x49,0x49,0x49,0x41}, // 'E'
-    {0x7F,0x09,0x09,0x09,0x01}, // 'F'
-    {0x3E,0x41,0x49,0x49,0x7A}, // 'G'
-    {0x7F,0x08,0x08,0x08,0x7F}, // 'H'
-    {0x00,0x41,0x7F,0x41,0x00}, // 'I'
-    {0x20,0x40,0x41,0x3F,0x01}, // 'J'
-    {0x7F,0x08,0x14,0x22,0x41}, // 'K'
-    {0x7F,0x40,0x40,0x40,0x40}, // 'L'
-    {0x7F,0x02,0x0C,0x02,0x7F}, // 'M'
-    {0x7F,0x04,0x08,0x10,0x7F}, // 'N'
-    {0x3E,0x41,0x41,0x41,0x3E}, // 'O'
-    {0x7F,0x09,0x09,0x09,0x06}, // 'P'
-    {0x3E,0x41,0x51,0x21,0x5E}, // 'Q'
-    {0x7F,0x09,0x19,0x29,0x46}, // 'R'
-    {0x46,0x49,0x49,0x49,0x31}, // 'S'
-    {0x01,0x01,0x7F,0x01,0x01}, // 'T'
-    {0x3F,0x40,0x40,0x40,0x3F}, // 'U'
-    {0x1F,0x20,0x40,0x20,0x1F}, // 'V'
-    {0x3F,0x40,0x38,0x40,0x3F}, // 'W'
-    {0x63,0x14,0x08,0x14,0x63}, // 'X'
-    {0x07,0x08,0x70,0x08,0x07}, // 'Y'
-    {0x61,0x51,0x49,0x45,0x43}, // 'Z'
-    {0x00,0x7F,0x41,0x41,0x00}, // '['
-    {0x02,0x04,0x08,0x10,0x20}, // '\\'
-    {0x00,0x41,0x41,0x7F,0x00}, // ']'
-    {0x04,0x02,0x01,0x02,0x04}, // '^'
-    {0x40,0x40,0x40,0x40,0x40}  // '_'
+    {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00}, {0x14,0x7F,0x14,0x7F,0x14},
+    {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62}, {0x36,0x49,0x55,0x22,0x50}, {0x00,0x05,0x03,0x00,0x00},
+    {0x00,0x1C,0x22,0x41,0x00}, {0x00,0x41,0x22,0x1C,0x00}, {0x14,0x08,0x3E,0x08,0x14}, {0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x50,0x30,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00}, {0x20,0x10,0x08,0x04,0x02},
+    {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39}, {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00}, {0x00,0x56,0x36,0x00,0x00},
+    {0x08,0x14,0x22,0x41,0x00}, {0x14,0x14,0x14,0x14,0x14}, {0x00,0x41,0x22,0x14,0x08}, {0x02,0x01,0x51,0x09,0x06},
+    {0x32,0x49,0x79,0x41,0x3E}, {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01}, {0x3E,0x41,0x49,0x49,0x7A},
+    {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00}, {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41},
+    {0x7F,0x40,0x40,0x40,0x40}, {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46}, {0x46,0x49,0x49,0x49,0x31},
+    {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F}, {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F},
+    {0x63,0x14,0x08,0x14,0x63}, {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}, {0x00,0x7F,0x41,0x41,0x00},
+    {0x02,0x04,0x08,0x10,0x20}, {0x00,0x41,0x41,0x7F,0x00}, {0x04,0x02,0x01,0x02,0x04}, {0x40,0x40,0x40,0x40,0x40}
 };
 
 static void sendCmd(uint8_t cmd) {
@@ -132,13 +83,13 @@ static void setWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
     sendCmd(0x2C);
 }
 
-static void fillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color) {
+static void fillRectLocked(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color) {
     if (!s_ready || w == 0 || h == 0 || x >= kWidth || y >= kHeight) return;
     if (x + w > kWidth) w = kWidth - x;
     if (y + h > kHeight) h = kHeight - y;
 
     uint16_t line[kWidth];
-    uint16_t be = rgb(color);
+    uint16_t be = be565(color);
     for (uint16_t i = 0; i < w; ++i) line[i] = be;
 
     setWindow(x, y, x + w - 1, y + h - 1);
@@ -151,62 +102,82 @@ static void fillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t co
     }
 }
 
-static void drawChar(uint16_t x, uint16_t y, char c, uint16_t fg, uint16_t bg, uint8_t scale) {
+static void fillRoundRectLocked(int x, int y, int w, int h, int r, uint16_t color) {
+    if (r < 1) { fillRectLocked(x, y, w, h, color); return; }
+    fillRectLocked(x + r, y, w - 2 * r, h, color);
+    fillRectLocked(x, y + r, r, h - 2 * r, color);
+    fillRectLocked(x + w - r, y + r, r, h - 2 * r, color);
+    // Corner fills
+    for (int dy = 0; dy < r; ++dy) {
+        int span = 0;
+        for (int dx = 0; dx < r; ++dx) {
+            int ox = r - 1 - dx;
+            int oy = r - 1 - dy;
+            if (ox * ox + oy * oy <= r * r) { span = r - dx; break; }
+        }
+        if (span > 0) {
+            fillRectLocked(x + r - span, y + dy, span, 1, color);
+            fillRectLocked(x + w - r, y + dy, span, 1, color);
+            fillRectLocked(x + r - span, y + h - 1 - dy, span, 1, color);
+            fillRectLocked(x + w - r, y + h - 1 - dy, span, 1, color);
+        }
+    }
+}
+
+static void drawCharLocked(uint16_t x, uint16_t y, char c, uint16_t fg, uint8_t scale) {
     if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     if (c < 32 || c > 95) c = '?';
     const uint8_t* col = kFont5x7[c - 32];
     for (uint8_t cx = 0; cx < 5; ++cx) {
         uint8_t bits = col[cx];
         for (uint8_t cy = 0; cy < 7; ++cy) {
-            uint16_t color = (bits & (1 << cy)) ? fg : bg;
-            if (color != bg) {
-                fillRect(x + cx * scale, y + cy * scale, scale, scale, color);
+            if (bits & (1 << cy)) {
+                fillRectLocked(x + cx * scale, y + cy * scale, scale, scale, fg);
             }
         }
     }
 }
 
-static void drawText(uint16_t x, uint16_t y, const char* text, uint16_t fg, uint16_t bg, uint8_t scale, uint16_t maxChars = 42) {
+static void drawTextCenteredLocked(uint16_t y, const char* text, uint16_t fg, uint8_t scale) {
     if (!s_ready || !text) return;
-    uint16_t cx = x;
-    for (uint16_t i = 0; text[i] != '\0' && i < maxChars; ++i) {
-        if (cx + 6 * scale > kWidth) break;
-        drawChar(cx, y, text[i], fg, bg, scale);
-        cx += 6 * scale;
+    size_t len = std::strlen(text);
+    if (len > 42) len = 42;
+    size_t px = len * 6 * scale;
+    uint16_t x = (px < kWidth) ? static_cast<uint16_t>((kWidth - px) / 2) : 6;
+    for (size_t i = 0; i < len && x + 6 * scale <= kWidth; ++i) {
+        drawCharLocked(x, y, text[i], fg, scale);
+        x += 6 * scale;
     }
 }
 
-static void drawTextCentered(uint16_t y, const char* text, uint16_t fg, uint16_t bg, uint8_t scale) {
-    if (!text) return;
-    size_t len = std::strlen(text);
-    size_t px = len * 6 * scale;
-    uint16_t x = (px < kWidth) ? static_cast<uint16_t>((kWidth - px) / 2) : 6;
-    drawText(x, y, text, fg, bg, scale);
+// Subtle 1-line bottom caption bar matching Nasha_Remote_Robot
+static void drawCaptionLocked(uint16_t accent, const char* text = nullptr) {
+    fillRectLocked(0, 210, kWidth, 30, kBg);
+    fillRectLocked(18, 209, kWidth - 36, 1, kMuted);
+    if (text && text[0]) {
+        drawTextCenteredLocked(218, text, accent, 1);
+    } else {
+        const char* status = s_appOk ? "READY  |  APP CONNECTED"
+                            : (s_relayOk ? "RELAY ON  |  SAY NASHA"
+                            : (s_wifiOk ? s_ip : "WIFI SETUP"));
+        drawTextCenteredLocked(218, status, accent, 1);
+    }
 }
 
-static void drawHeaderLocked() {
-    fillRect(0, 0, kWidth, 32, kHeader);
-    drawText(12, 9, s_botName, kWhite, kHeader, 2, 16);
-    const char* badge = s_appOk ? "APP ON" : (s_relayOk ? "RELAY" : (s_wifiOk ? "WIFI" : "OFF"));
-    uint16_t bCol = s_appOk ? kGreen : (s_relayOk ? kCyan : (s_wifiOk ? kAmber : kPink));
-    drawText(242, 12, badge, bCol, kHeader, 1, 10);
-}
-
-static void drawEyesLocked(uint16_t eyeColor, bool wide = false) {
-    uint16_t h = wide ? 56 : 44;
-    uint16_t y = wide ? 78 : 84;
-    fillRect(68, y, 52, h, eyeColor);
-    fillRect(200, y, 52, h, eyeColor);
-    // Eye sparkle
-    fillRect(78, y + 8, 12, 12, kWhite);
-    fillRect(210, y + 8, 12, 12, kWhite);
+// Full-screen glowing rounded eyes matching Nasha_Remote_Robot
+static void drawRobotEyesLocked(uint16_t col, int eyeH = 66, int eyeW = 60, int radius = 18) {
+    constexpr int LX = 96;
+    constexpr int RX = 224;
+    constexpr int CY = 92;
+    fillRoundRectLocked(LX - eyeW / 2, CY - eyeH / 2, eyeW, eyeH, radius, col);
+    fillRoundRectLocked(RX - eyeW / 2, CY - eyeH / 2, eyeW, eyeH, radius, col);
 }
 
 esp_err_t init() {
     if (s_ready) return ESP_OK;
     s_mtx = xSemaphoreCreateMutex();
 
-    // Keep shared SPI chip selects HIGH so SD / Touch never contend with TFT
+    // Deselect shared SPI devices (Touch & SD) so they never fight TFT
     const gpio_num_t desel[] = {NASHA_TOUCH_SPI_CS, NASHA_SD_SPI_CS};
     for (gpio_num_t p : desel) {
         gpio_config_t io = {};
@@ -235,17 +206,13 @@ esp_err_t init() {
     }
 
     spi_device_interface_config_t dev = {};
-    dev.clock_speed_hz = 20 * 1000 * 1000;
+    dev.clock_speed_hz = 26 * 1000 * 1000;
     dev.mode = 0;
     dev.spics_io_num = NASHA_TFT_CS_PIN;
     dev.queue_size = 4;
     err = spi_bus_add_device(SPI2_HOST, &dev, &s_spi);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "SPI add device failed (%s)", esp_err_to_name(err));
-        return err;
-    }
+    if (err != ESP_OK) return err;
 
-    // Hardware reset
     gpio_set_level(NASHA_TFT_RST_PIN, 0);
     vTaskDelay(pdMS_TO_TICKS(50));
     gpio_set_level(NASHA_TFT_RST_PIN, 1);
@@ -254,7 +221,7 @@ esp_err_t init() {
     sendCmd(0x01); // SWRESET
     vTaskDelay(pdMS_TO_TICKS(150));
 
-    // Standard ILI9341 panel init sequence (matches Adafruit_ILI9341::begin())
+    // Standard ILI9341 init sequence matching Adafruit_ILI9341::begin()
     { const uint8_t d[] = {0x03, 0x80, 0x02}; sendCmd(0xEF); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x00, 0xC1, 0x30}; sendCmd(0xCF); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x64, 0x03, 0x12, 0x81}; sendCmd(0xED); sendData(d, sizeof(d)); }
@@ -262,19 +229,19 @@ esp_err_t init() {
     { const uint8_t d[] = {0x39, 0x2C, 0x00, 0x34, 0x02}; sendCmd(0xCB); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x20}; sendCmd(0xF7); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x00, 0x00}; sendCmd(0xEA); sendData(d, sizeof(d)); }
-    { const uint8_t d[] = {0x23}; sendCmd(0xC0); sendData(d, sizeof(d)); }       // Power control 1
-    { const uint8_t d[] = {0x10}; sendCmd(0xC1); sendData(d, sizeof(d)); }       // Power control 2
-    { const uint8_t d[] = {0x3E, 0x28}; sendCmd(0xC5); sendData(d, sizeof(d)); } // VCOM control 1
-    { const uint8_t d[] = {0x86}; sendCmd(0xC7); sendData(d, sizeof(d)); }       // VCOM control 2
+    { const uint8_t d[] = {0x23}; sendCmd(0xC0); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x10}; sendCmd(0xC1); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x3E, 0x28}; sendCmd(0xC5); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x86}; sendCmd(0xC7); sendData(d, sizeof(d)); }
 
     uint8_t madctl = NASHA_TFT_MADCTL; // 0x20 = MV=1, RGB, full 320x240 landscape
     sendCmd(0x36); sendData(&madctl, 1);
 
-    { const uint8_t d[] = {0x55}; sendCmd(0x3A); sendData(d, sizeof(d)); }       // RGB565
-    { const uint8_t d[] = {0x00, 0x18}; sendCmd(0xB1); sendData(d, sizeof(d)); } // Frame rate
-    { const uint8_t d[] = {0x08, 0x82, 0x27}; sendCmd(0xB6); sendData(d, sizeof(d)); } // Display function control
-    { const uint8_t d[] = {0x00}; sendCmd(0xF2); sendData(d, sizeof(d)); }       // 3Gamma disable
-    { const uint8_t d[] = {0x01}; sendCmd(0x26); sendData(d, sizeof(d)); }       // Gamma curve 1
+    { const uint8_t d[] = {0x55}; sendCmd(0x3A); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x00, 0x18}; sendCmd(0xB1); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x08, 0x82, 0x27}; sendCmd(0xB6); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x00}; sendCmd(0xF2); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x01}; sendCmd(0x26); sendData(d, sizeof(d)); }
 
     sendCmd(0x11); // SLPOUT
     vTaskDelay(pdMS_TO_TICKS(150));
@@ -282,24 +249,26 @@ esp_err_t init() {
     vTaskDelay(pdMS_TO_TICKS(20));
 
     s_ready = true;
-    // Clear the ENTIRE 320x240 GRAM immediately so zero snow/static remains
-    fillRect(0, 0, kWidth, kHeight, kBg);
-    showMode(Mode::BOOT, "STARTING...", "NASHA OS");
-    ESP_LOGI(TAG, "ILI9341 ready (320x240, CS=%d DC=%d RST=%d MADCTL=0x%02X)",
-             NASHA_TFT_CS_PIN, NASHA_TFT_DC_PIN, NASHA_TFT_RST_PIN, NASHA_TFT_MADCTL);
+    clearFullScreen();
+    showMode(Mode::IDLE);
+    ESP_LOGI(TAG, "ILI9341 full-screen ready (320x240, pure black UI, MADCTL=0x%02X)", NASHA_TFT_MADCTL);
     return ESP_OK;
 }
 
 bool isReady() { return s_ready; }
 
-void setBotName(const char* name) {
-    if (!name || !name[0]) return;
-    if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-        std::strncpy(s_botName, name, sizeof(s_botName) - 1);
-        s_botName[sizeof(s_botName) - 1] = '\0';
-        drawHeaderLocked();
+void clearFullScreen() {
+    if (!s_ready || !s_mtx) return;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+        fillRectLocked(0, 0, kWidth, kHeight, kBg);
         xSemaphoreGive(s_mtx);
     }
+}
+
+void setBotName(const char* name) {
+    if (!name || !name[0]) return;
+    std::strncpy(s_botName, name, sizeof(s_botName) - 1);
+    s_botName[sizeof(s_botName) - 1] = '\0';
 }
 
 void setStatusInfo(bool wifiConnected, bool relayConnected, bool appOnline, const char* ipStr) {
@@ -311,102 +280,98 @@ void setStatusInfo(bool wifiConnected, bool relayConnected, bool appOnline, cons
         s_ip[sizeof(s_ip) - 1] = '\0';
     }
     if (s_ready && s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-        drawHeaderLocked();
+        drawCaptionLocked(s_appOk ? kCyan : kSubtle);
         xSemaphoreGive(s_mtx);
     }
 }
 
-void showMode(Mode mode, const char* line1, const char* line2) {
+void showMode(Mode mode, const char* line1, const char*) {
     if (!s_ready || !s_mtx) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return;
 
-    fillRect(0, 30, kWidth, kHeight - 30, kBg);
-    drawHeaderLocked();
-
+    fillRectLocked(0, 0, kWidth, kHeight, kBg);
     switch (mode) {
-        case Mode::IDLE:
-            drawEyesLocked(kAccent, false);
-            drawTextCentered(168, line1 ? line1 : "SAY 'NASHA'", kMuted, kBg, 2);
-            drawTextCentered(205, s_ip, kMuted, kBg, 1);
-            break;
         case Mode::LISTENING:
-            drawEyesLocked(kGreen, true);
-            drawTextCentered(168, "LISTENING...", kGreen, kBg, 2);
+            drawRobotEyesLocked(kListen, 74, 62, 18);
+            fillRoundRectLocked(150, 152, 20, 14, 7, kListen);
+            drawCaptionLocked(kListen, "LISTENING...");
             break;
         case Mode::THINKING:
-            drawEyesLocked(kAmber, false);
-            drawTextCentered(168, "THINKING...", kAmber, kBg, 2);
+            drawRobotEyesLocked(kAmber, 54, 48, 14);
+            fillRoundRectLocked(138, 158, 44, 5, 2, kAmber);
+            fillRoundRectLocked(126, 178, 12, 12, 6, kWhite);
+            fillRoundRectLocked(154, 180, 12, 12, 6, kAmber);
+            fillRoundRectLocked(182, 180, 12, 12, 6, kAmber);
+            drawCaptionLocked(kAmber, "THINKING...");
             break;
         case Mode::SPEAKING:
-            drawEyesLocked(kCyan, true);
-            drawTextCentered(168, "SPEAKING", kCyan, kBg, 2);
-            if (line1) drawTextCentered(200, line1, kWhite, kBg, 1);
+            drawRobotEyesLocked(kCyan, 62, 60, 18);
+            for (int i = 0; i < 7; ++i) {
+                int h = 10 + ((i % 2 == 0) ? 20 : 10);
+                fillRoundRectLocked(112 + i * 14, 162 - h / 2, 9, h, 4, kCyan);
+            }
+            drawCaptionLocked(kCyan, line1 ? line1 : "SPEAKING");
             break;
-        default:
-            drawEyesLocked(kAccent, false);
-            if (line1) drawTextCentered(165, line1, kWhite, kBg, 2);
-            if (line2) drawTextCentered(198, line2, kMuted, kBg, 1);
+        default: // IDLE / BOOT
+            drawRobotEyesLocked(kCyan, 66, 60, 18);
+            fillRectLocked(142, 160, 36, 4, kCyan);
+            drawCaptionLocked(kCyan, line1);
             break;
     }
-
     xSemaphoreGive(s_mtx);
 }
 
 void showPairingCode(const char* code, const char* ipStr) {
     if (!s_ready || !s_mtx || !code) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return;
-    fillRect(0, 0, kWidth, kHeight, kBg);
-    drawHeaderLocked();
-    fillRect(26, 56, kWidth - 52, 126, kCard);
-    drawTextCentered(72, "PAIRING CODE", kAccent, kCard, 2);
-    drawTextCentered(114, code, kGreen, kCard, 4);
-    drawTextCentered(196, ipStr ? ipStr : s_ip, kMuted, kBg, 1);
-    drawTextCentered(214, "ENTER IN NASHA APP", kMuted, kBg, 1);
+    fillRectLocked(0, 0, kWidth, kHeight, kBg);
+    drawTextCenteredLocked(48, s_botName, kCyan, 2);
+    drawTextCenteredLocked(82, "PAIRING CODE", kSubtle, 2);
+    drawTextCenteredLocked(120, code, kGreen, 4);
+    drawCaptionLocked(kSubtle, ipStr ? ipStr : s_ip);
     xSemaphoreGive(s_mtx);
 }
 
 void showReminder(const char* title, const char* timeStr) {
     if (!s_ready || !s_mtx) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return;
-    fillRect(0, 30, kWidth, kHeight - 30, kBg);
-    drawHeaderLocked();
-    fillRect(20, 56, kWidth - 40, 148, kCard);
-    drawTextCentered(72, "REMINDER!", kAmber, kCard, 2);
-    if (title) drawTextCentered(118, title, kWhite, kCard, 2);
-    if (timeStr) drawTextCentered(162, timeStr, kCyan, kCard, 2);
+    fillRectLocked(0, 0, kWidth, kHeight, kBg);
+    drawTextCenteredLocked(52, "REMINDER", kAmber, 2);
+    if (title) drawTextCenteredLocked(102, title, kWhite, 2);
+    if (timeStr) drawTextCenteredLocked(150, timeStr, kCyan, 2);
+    drawCaptionLocked(kAmber, "TAP TO DISMISS");
     xSemaphoreGive(s_mtx);
 }
 
 void showNotification(const char* title, const char* body) {
     if (!s_ready || !s_mtx) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return;
-    fillRect(16, 152, kWidth - 32, 74, kCard);
-    drawText(28, 162, title ? title : "ALERT", kAccent, kCard, 2, 18);
-    if (body) drawText(28, 192, body, kWhite, kCard, 1, 40);
+    fillRectLocked(0, 0, kWidth, kHeight, kBg);
+    drawTextCenteredLocked(68, title ? title : "ALERT", kCyan, 2);
+    if (body) drawTextCenteredLocked(118, body, kWhite, 1);
+    drawCaptionLocked(kCyan, "NOTIFICATION");
     xSemaphoreGive(s_mtx);
 }
 
 void showNowPlaying(const char* track, const char* artist) {
     if (!s_ready || !s_mtx) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return;
-    fillRect(0, 30, kWidth, kHeight - 30, kBg);
-    drawHeaderLocked();
-    fillRect(20, 62, kWidth - 40, 128, kCard);
-    drawTextCentered(78, "NOW PLAYING", kGreen, kCard, 2);
-    if (track) drawTextCentered(118, track, kWhite, kCard, 2);
-    if (artist && artist[0]) drawTextCentered(156, artist, kMuted, kCard, 1);
+    fillRectLocked(0, 0, kWidth, kHeight, kBg);
+    drawTextCenteredLocked(54, "NOW PLAYING", kListen, 2);
+    if (track) drawTextCenteredLocked(104, track, kWhite, 2);
+    if (artist && artist[0]) drawTextCenteredLocked(146, artist, kSubtle, 1);
+    drawCaptionLocked(kListen, "SPOTIFY");
     xSemaphoreGive(s_mtx);
 }
 
 void showWifiSetup(const char* apSsid, const char* apIp) {
     if (!s_ready || !s_mtx) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return;
-    fillRect(0, 30, kWidth, kHeight - 30, kBg);
-    drawHeaderLocked();
-    drawTextCentered(74, "WIFI SETUP MODE", kAmber, kBg, 2);
-    drawTextCentered(116, apSsid ? apSsid : "NASHA_SETUP_AP", kWhite, kBg, 2);
-    drawTextCentered(156, apIp ? apIp : "192.168.4.1", kCyan, kBg, 2);
-    drawTextCentered(198, "OPEN APP -> WIFI SETUP", kMuted, kBg, 1);
+    fillRectLocked(0, 0, kWidth, kHeight, kBg);
+    drawTextCenteredLocked(52, "WIFI SETUP", kAmber, 2);
+    drawTextCenteredLocked(102, apSsid ? apSsid : "NASHA_SETUP_AP", kWhite, 2);
+    drawTextCenteredLocked(146, apIp ? apIp : "192.168.4.1", kCyan, 2);
+    drawCaptionLocked(kAmber, "OPEN APP -> WIFI SETUP");
     xSemaphoreGive(s_mtx);
 }
 
@@ -426,6 +391,72 @@ void blitRgb565(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint16_t* 
         ptr += chunk * 2;
         remaining -= chunk;
     }
+    xSemaphoreGive(s_mtx);
+}
+
+void renderAnimationFrame(
+    const uint8_t* framePtr,
+    uint16_t aw,
+    uint16_t ah,
+    uint8_t pixelFormat,
+    uint16_t monoFgRgb565,
+    uint16_t monoBgRgb565
+) {
+    if (!s_ready || !framePtr || aw == 0 || ah == 0 || !s_mtx) return;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(150)) != pdTRUE) return;
+
+    float sx = static_cast<float>(kWidth) / static_cast<float>(aw);
+    float sy = static_cast<float>(kHeight) / static_cast<float>(ah);
+    float scale = (sx < sy) ? sx : sy;
+    int drawW = static_cast<int>(aw * scale + 0.5f);
+    int drawH = static_cast<int>(ah * scale + 0.5f);
+    if (drawW > kWidth) drawW = kWidth;
+    if (drawH > kHeight) drawH = kHeight;
+    if (drawW < 1) drawW = 1;
+    if (drawH < 1) drawH = 1;
+    uint16_t dstX = static_cast<uint16_t>((kWidth - drawW) / 2);
+    uint16_t dstY = static_cast<uint16_t>((kHeight - drawH) / 2);
+
+    uint16_t rowBe[kWidth];
+    uint16_t fgBe = be565(monoFgRgb565);
+    uint16_t bgBe = be565(monoBgRgb565);
+
+    setWindow(dstX, dstY, dstX + drawW - 1, dstY + drawH - 1);
+    gpio_set_level(NASHA_TFT_DC_PIN, 1);
+
+    if (pixelFormat == 0) {
+        int stride = (aw + 7) / 8;
+        for (int dy = 0; dy < drawH; ++dy) {
+            int syIdx = (dy * ah) / drawH;
+            const uint8_t* src = framePtr + syIdx * stride;
+            for (int dx = 0; dx < drawW; ++dx) {
+                int sxIdx = (dx * aw) / drawW;
+                bool on = (src[sxIdx >> 3] & (0x80 >> (sxIdx & 7))) != 0;
+                rowBe[dx] = on ? fgBe : bgBe;
+            }
+            spi_transaction_t t = {};
+            t.length = drawW * 16;
+            t.tx_buffer = rowBe;
+            spi_device_polling_transmit(s_spi, &t);
+        }
+    } else {
+        // Input from Rgb565Engine is already Big-Endian RGB565 bytes — send straight out!
+        for (int dy = 0; dy < drawH; ++dy) {
+            int syIdx = (dy * ah) / drawH;
+            const uint8_t* src = framePtr + (syIdx * aw) * 2;
+            uint8_t* dst = reinterpret_cast<uint8_t*>(rowBe);
+            for (int dx = 0; dx < drawW; ++dx) {
+                int sxIdx = (dx * aw) / drawW;
+                dst[dx * 2] = src[sxIdx * 2];
+                dst[dx * 2 + 1] = src[sxIdx * 2 + 1];
+            }
+            spi_transaction_t t = {};
+            t.length = drawW * 16;
+            t.tx_buffer = rowBe;
+            spi_device_polling_transmit(s_spi, &t);
+        }
+    }
+
     xSemaphoreGive(s_mtx);
 }
 
