@@ -15,14 +15,10 @@ namespace nasha::display {
 
 static const char* TAG = "nasha_tft";
 
-// Logical 320x240 landscape canvas (matches Nasha_Remote_Robot coordinates exactly)
+// Native 320x240 landscape canvas (matches verified Nasha_Voice_Assistant.ino & Stage 2/3/4/5/6).
+// On this MV-inverted panel, MADCTL=0x48 (MV=0, MX=1, BGR=1) gives exact 320x240 landscape GRAM.
 static constexpr uint16_t kWidth  = 320;
 static constexpr uint16_t kHeight = 240;
-
-// Physical panel GRAM is 240 wide x 320 tall (MADCTL=0x00, RGB, un-mirrored).
-// Software rotation maps logical (lx, ly) onto physical (px, py) with ZERO snow & ZERO clipping.
-static constexpr uint16_t kPhysW = 240;
-static constexpr uint16_t kPhysH = 320;
 
 static inline uint16_t be565(uint16_t c) { return static_cast<uint16_t>((c >> 8) | (c << 8)); }
 
@@ -98,22 +94,18 @@ static void setPhysWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
     sendCmd(0x2C);
 }
 
-// Flushes the full 320x240 logical landscape canvas rotated onto physical 240x320 GRAM.
-// Uses the proven 1-row flush (exact 9f0bfd6 path that gave full-screen 320x240 landscape, zero snow).
+// Direct native 320x240 row-major flush (matches Adafruit_ILI9341 setRotation(3) + MADCTL=0x48).
 static void flushFullLocked() {
     if (!s_ready || !s_fb) return;
-    setPhysWindow(0, 0, kPhysW - 1, kPhysH - 1);
+    setPhysWindow(0, 0, kWidth - 1, kHeight - 1);
     gpio_set_level(NASHA_TFT_DC_PIN, 1);
 
-    uint16_t rowOut[kPhysW];
-    for (uint16_t py = 0; py < kPhysH; ++py) {
-        const uint16_t lx = (kWidth - 1) - py;
-        for (uint16_t px = 0; px < kPhysW; ++px) {
-            rowOut[px] = s_fb[px * kWidth + lx];
-        }
+    uint16_t rowBuf[kWidth];
+    for (uint16_t y = 0; y < kHeight; ++y) {
+        std::memcpy(rowBuf, s_fb + y * kWidth, kWidth * sizeof(uint16_t));
         spi_transaction_t t = {};
-        t.length = kPhysW * 16;
-        t.tx_buffer = rowOut;
+        t.length = kWidth * 16;
+        t.tx_buffer = rowBuf;
         spi_device_polling_transmit(s_spi, &t);
     }
 }
@@ -327,7 +319,7 @@ esp_err_t init() {
     bus.sclk_io_num = NASHA_TFT_SCK_PIN;
     bus.quadwp_io_num = -1;
     bus.quadhd_io_num = -1;
-    bus.max_transfer_sz = kPhysW * 4 * 2;
+    bus.max_transfer_sz = kWidth * 4 * 2;
     esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "SPI init failed (%s)", esp_err_to_name(err));
@@ -360,7 +352,7 @@ esp_err_t init() {
     { const uint8_t d[] = {0x3E, 0x28}; sendCmd(0xC5); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x86}; sendCmd(0xC7); sendData(d, sizeof(d)); }
 
-    uint8_t madctl = NASHA_TFT_MADCTL; // 0x00: physical 240x320 RGB un-mirrored
+    uint8_t madctl = NASHA_TFT_MADCTL; // 0x48: verified native 320x240 landscape (MV=0, MX=1, BGR=1)
     sendCmd(0x36); sendData(&madctl, 1);
 
     { const uint8_t d[] = {0x55}; sendCmd(0x3A); sendData(d, sizeof(d)); }
@@ -368,16 +360,21 @@ esp_err_t init() {
     { const uint8_t d[] = {0x08, 0x82, 0x27}; sendCmd(0xB6); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x00}; sendCmd(0xF2); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x01}; sendCmd(0x26); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, 0x4E, 0xF1, 0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00}; sendCmd(0xE0); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, 0x31, 0xC1, 0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F}; sendCmd(0xE1); sendData(d, sizeof(d)); }
 
     sendCmd(0x11); vTaskDelay(pdMS_TO_TICKS(150));
     sendCmd(0x29); vTaskDelay(pdMS_TO_TICKS(20));
+
+    // Re-apply MADCTL=0x48 right after display-on to match Adafruit_ILI9341 setRotation(3) + sendCommand(0x36, 0x48)
+    sendCmd(0x36); sendData(&madctl, 1);
 
     s_ready = true;
     showMode(Mode::IDLE);
     if (!s_animUiTask) {
         xTaskCreatePinnedToCore(displayAnimTask, "nasha_ui", 4096, nullptr, 1, &s_animUiTask, 0);
     }
-    ESP_LOGI(TAG, "ILI9341 ready: full-screen 320x240 landscape (rotated onto physical 240x320 GRAM, MADCTL=0x%02X)", NASHA_TFT_MADCTL);
+    ESP_LOGI(TAG, "ILI9341 ready: native 320x240 landscape direct flush (MADCTL=0x%02X)", NASHA_TFT_MADCTL);
     return ESP_OK;
 }
 
