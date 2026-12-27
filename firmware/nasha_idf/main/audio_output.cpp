@@ -297,6 +297,7 @@ void cancelAndClear() {
 }
 
 bool isPlaying() { return s_playing; }
+bool isStreaming() { return s_streaming; }
 float getAudioLevel() { return s_audioLevel; }
 void setVolume(float vol) { s_volume = (vol < 0.0f) ? 0.0f : ((vol > 1.0f) ? 1.0f : vol); }
 float getVolume() { return s_volume; }

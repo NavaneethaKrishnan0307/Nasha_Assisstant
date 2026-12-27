@@ -18,6 +18,7 @@ void endUtterance();
 void cancelAndClear();
 
 bool isPlaying();
+bool isStreaming();
 float getAudioLevel();
 void setVolume(float vol); // 0.0 .. 1.0
 float getVolume();

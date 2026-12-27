@@ -286,20 +286,13 @@ static void serialConsoleTask(void*) {
 
 static void heartbeatTask(void*) {
     while (true) {
-        if (nasha::relay::isConnected() && !nasha::audio_out::isPlaying()) {
-            nasha::relay::sendControlJson(nasha::protocol::buildControlJson("ping"));
-            // Only send telemetry when Android app is online (prevents PEER_OFFLINE spam)
-            if (s_peerOnline) {
-                vTaskDelay(pdMS_TO_TICKS(150));
-                if (nasha::relay::isConnected() && !nasha::audio_out::isPlaying()) {
-                    nasha::relay::sendControlJson(
-                        nasha::sync::buildDeviceStatusJson(
-                            s_activeDeviceId,
-                            nasha::audio_out::isPlaying() ? "speaking" : "idle"
-                        )
-                    );
-                }
-            }
+        // Built-in WS ping_interval_sec=20 handles keepalive safely inside the WS task.
+        // Only push device_status telemetry when idle so we never contend for ws-client lock during TTS!
+        if (nasha::relay::isConnected() && s_peerOnline &&
+            !nasha::audio_out::isStreaming() && !nasha::audio_out::isPlaying()) {
+            nasha::relay::sendControlJson(
+                nasha::sync::buildDeviceStatusJson(s_activeDeviceId, "idle")
+            );
         }
         vTaskDelay(pdMS_TO_TICKS(15000));
     }
