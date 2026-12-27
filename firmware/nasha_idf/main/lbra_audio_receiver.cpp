@@ -404,9 +404,12 @@ static void onWsEvent(void*, esp_event_base_t, int32_t eventId, void* eventData)
         case WEBSOCKET_EVENT_CONNECTED:
             s_wsOpen = true;
             s_hasLastSeq = false;
+            s_lastPacketMs = 0;
             s_packetsRx = 0;
             s_packetsDropped = 0;
-            ESP_LOGI(TAG, "LBRA WSS connected to nasha-ai (/audio/connect)!");
+            ESP_LOGI(TAG, "LBRA WSS connected to nasha-ai (/audio/connect)! (DMA free=%u B, int=%u B)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
             break;
         case WEBSOCKET_EVENT_DISCONNECTED:
             s_wsOpen = false;
@@ -512,6 +515,7 @@ static void lbraTask(void*) {
         s_wsOpen = false;
         s_wsClosed = false;
         s_receiving = false;
+        s_lastPacketMs = 0;
         s_binReasmLen = 0;
         s_txtReasmLen = 0;
 
