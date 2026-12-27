@@ -19,11 +19,10 @@ static const char* TAG = "nasha_tft";
 static constexpr uint16_t kWidth  = 320;
 static constexpr uint16_t kHeight = 240;
 
-// Physical panel GRAM is 240 wide x 320 tall (MADCTL=0x08, BGR, un-mirrored).
+// Physical panel GRAM is 240 wide x 320 tall (MADCTL=0x00, RGB, un-mirrored).
 // Software rotation maps logical (lx, ly) onto physical (px, py) with ZERO snow & ZERO clipping.
 static constexpr uint16_t kPhysW = 240;
 static constexpr uint16_t kPhysH = 320;
-static constexpr uint16_t kFlushRows = 8; // 3840-byte internal DMA chunk (4x-8x lower SPI overhead)
 
 static inline uint16_t be565(uint16_t c) { return static_cast<uint16_t>((c >> 8) | (c << 8)); }
 
@@ -40,7 +39,6 @@ static constexpr uint16_t kSubtle = 0x7BEF;
 static spi_device_handle_t s_spi = nullptr;
 static SemaphoreHandle_t s_mtx = nullptr;
 static uint16_t* s_fb = nullptr;     // Logical 320x240 big-endian RGB565 framebuffer in PSRAM (150 KB)
-static uint16_t* s_dmaBuf = nullptr; // Small internal DMA chunk buffer (3.8 KB)
 static TaskHandle_t s_animUiTask = nullptr;
 static volatile Mode s_mode = Mode::BOOT;
 static volatile bool s_animActive = false;
@@ -101,27 +99,21 @@ static void setPhysWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
 }
 
 // Flushes the full 320x240 logical landscape canvas rotated onto physical 240x320 GRAM.
-// Matches current breadboard mount: 14-pin header (J2) LEFT, 4-pin SD header (J4) RIGHT, upright.
-// (To flip 180 deg for J4 LEFT / J2 RIGHT, use lx = py and ly = (kHeight - 1) - px.)
+// Uses the proven 1-row flush (exact 9f0bfd6 path that gave full-screen 320x240 landscape, zero snow).
 static void flushFullLocked() {
-    if (!s_ready || !s_fb || !s_dmaBuf) return;
+    if (!s_ready || !s_fb) return;
     setPhysWindow(0, 0, kPhysW - 1, kPhysH - 1);
     gpio_set_level(NASHA_TFT_DC_PIN, 1);
 
-    for (uint16_t pyBase = 0; pyBase < kPhysH; pyBase += kFlushRows) {
-        uint16_t rows = kPhysH - pyBase;
-        if (rows > kFlushRows) rows = kFlushRows;
-        for (uint16_t r = 0; r < rows; ++r) {
-            const uint16_t py = pyBase + r;
-            const uint16_t lx = (kWidth - 1) - py;
-            uint16_t* dst = s_dmaBuf + r * kPhysW;
-            for (uint16_t px = 0; px < kPhysW; ++px) {
-                dst[px] = s_fb[px * kWidth + lx];
-            }
+    uint16_t rowOut[kPhysW];
+    for (uint16_t py = 0; py < kPhysH; ++py) {
+        const uint16_t lx = (kWidth - 1) - py;
+        for (uint16_t px = 0; px < kPhysW; ++px) {
+            rowOut[px] = s_fb[px * kWidth + lx];
         }
         spi_transaction_t t = {};
-        t.length = static_cast<size_t>(rows) * kPhysW * 16;
-        t.tx_buffer = s_dmaBuf;
+        t.length = kPhysW * 16;
+        t.tx_buffer = rowOut;
         spi_device_polling_transmit(s_spi, &t);
     }
 }
@@ -310,9 +302,8 @@ esp_err_t init() {
     if (s_ready) return ESP_OK;
     s_mtx = xSemaphoreCreateMutex();
     s_fb = static_cast<uint16_t*>(heap_caps_calloc(kWidth * kHeight, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    s_dmaBuf = static_cast<uint16_t*>(heap_caps_malloc(kPhysW * kFlushRows * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    if (!s_fb || !s_dmaBuf) {
-        ESP_LOGE(TAG, "Failed to allocate framebuffer/DMA buffer (psram=%p dma=%p)", s_fb, s_dmaBuf);
+    if (!s_fb) {
+        ESP_LOGE(TAG, "Failed to allocate 150 KB PSRAM framebuffer");
         return ESP_ERR_NO_MEM;
     }
 
@@ -336,7 +327,7 @@ esp_err_t init() {
     bus.sclk_io_num = NASHA_TFT_SCK_PIN;
     bus.quadwp_io_num = -1;
     bus.quadhd_io_num = -1;
-    bus.max_transfer_sz = kPhysW * kFlushRows * 2;
+    bus.max_transfer_sz = kPhysW * 4 * 2;
     esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "SPI init failed (%s)", esp_err_to_name(err));
@@ -369,7 +360,7 @@ esp_err_t init() {
     { const uint8_t d[] = {0x3E, 0x28}; sendCmd(0xC5); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x86}; sendCmd(0xC7); sendData(d, sizeof(d)); }
 
-    uint8_t madctl = NASHA_TFT_MADCTL; // 0x08: physical 240x320 BGR un-mirrored
+    uint8_t madctl = NASHA_TFT_MADCTL; // 0x00: physical 240x320 RGB un-mirrored
     sendCmd(0x36); sendData(&madctl, 1);
 
     { const uint8_t d[] = {0x55}; sendCmd(0x3A); sendData(d, sizeof(d)); }
@@ -419,7 +410,10 @@ void setStatusInfo(bool wifiConnected, bool relayConnected, bool appOnline, cons
         std::strncpy(s_ip, ipStr, sizeof(s_ip) - 1);
         s_ip[sizeof(s_ip) - 1] = '\0';
     }
-    if (s_ready && s_mtx && !s_animActive && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(150)) == pdTRUE) {
+    // Only redraw the status caption on live modes; keep PAIRING / REMINDER / NOTIFICATION / MUSIC / WIFI_SETUP clean
+    Mode cur = s_mode;
+    bool allowCaption = (cur == Mode::IDLE || cur == Mode::LISTENING || cur == Mode::THINKING || cur == Mode::SPEAKING);
+    if (s_ready && s_mtx && !s_animActive && allowCaption && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(150)) == pdTRUE) {
         drawCaptionLocked(s_appOk ? kCyan : kSubtle);
         flushFullLocked();
         xSemaphoreGive(s_mtx);
