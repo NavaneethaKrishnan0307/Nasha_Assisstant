@@ -54,7 +54,8 @@ class AudioStreamManager {
     }
 
     /**
-     * Streams a 24 kHz mono s16le PCM buffer in 200 ms (9600-byte) NSHR packets with gentle pacing.
+     * Streams a 24 kHz mono s16le PCM buffer in 80 ms (3840-byte) single-frame NSHR packets.
+     * 3840 + 24 = 3864 bytes fits inside a single WebSocket/TLS frame (ZERO fragmentation!).
      */
     suspend fun streamDownlinkPcm24k(
         sessionId: String,
@@ -62,12 +63,14 @@ class AudioStreamManager {
         isLastChunkOfUtterance: Boolean,
         sendBinary: (ByteArray) -> Boolean
     ) {
-        val packetBytes = 9600 // 200 ms @ 24 kHz mono s16le
+        val packetBytes = 3840 // 80 ms @ 24 kHz mono s16le (even, single WS/TLS frame)
         var offset = 0
-        while (offset < pcm24kLe.size) {
-            val end = minOf(offset + packetBytes, pcm24kLe.size)
+        val totalBytes = pcm24kLe.size and 1.inv()
+        while (offset < totalBytes) {
+            val end = minOf(offset + packetBytes, totalBytes) and 1.inv()
+            if (end <= offset) break
             val slice = pcm24kLe.copyOfRange(offset, end)
-            val isVeryLast = isLastChunkOfUtterance && (end >= pcm24kLe.size)
+            val isVeryLast = isLastChunkOfUtterance && (end >= totalBytes)
             val flags = NashaRelayProtocol.FLAG_NON_SILENT or
                 (if (isVeryLast) NashaRelayProtocol.FLAG_END_OF_UTTERANCE else 0)
             val frame = NashaRelayProtocol.encodeBinaryFrame(
@@ -80,7 +83,7 @@ class AudioStreamManager {
             )
             sendBinary(frame)
             offset = end
-            if (offset < pcm24kLe.size) delay(15L)
+            if (offset < totalBytes) delay(8L)
         }
     }
 

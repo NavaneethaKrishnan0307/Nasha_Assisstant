@@ -484,28 +484,45 @@ class NashaRelayService : Service() {
             lastReply = finalReply
         )
 
-        connectionManager.sendControl("tts_start", sessionId)
-        connectionManager.sendAudioFrame(
-            NashaRelayProtocol.encodeBinaryFrame(
-                streamType = NashaRelayProtocol.STREAM_SYNC,
-                sequenceNumber = 0,
-                sampleRateHz = NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
-                sessionId = sessionId,
-                payload = ByteArray(0),
-                flags = 0
-            )
-        )
+        // Pre-synthesize the full reply into ONE continuous PCM24k buffer (Alexa-grade gapless speech:
+        // zero mid-word breaks, zero waiting between sentences).
+        val mergedPcm = java.io.ByteArrayOutputStream(64 * 1024)
+        var chunkCount = 0
+        kokoroManager.synthesizeStreaming(finalReply) { pcm24k, _, _ ->
+            if (pcm24k.isNotEmpty()) {
+                val alignedLen = pcm24k.size and 1.inv()
+                if (alignedLen > 0) {
+                    if (chunkCount > 0) {
+                        // Subtle 40 ms natural breath between sentences (1920 bytes @ 24 kHz s16le)
+                        mergedPcm.write(ByteArray(1920))
+                    }
+                    mergedPcm.write(pcm24k, 0, alignedLen)
+                    chunkCount++
+                }
+            }
+        }
+        val fullPcm24k = mergedPcm.toByteArray()
 
-        kokoroManager.synthesizeStreaming(finalReply) { pcm24k, _, isLast ->
+        if (fullPcm24k.isNotEmpty()) {
+            connectionManager.sendControl("tts_start", sessionId)
+            connectionManager.sendAudioFrame(
+                NashaRelayProtocol.encodeBinaryFrame(
+                    streamType = NashaRelayProtocol.STREAM_SYNC,
+                    sequenceNumber = 0,
+                    sampleRateHz = NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
+                    sessionId = sessionId,
+                    payload = ByteArray(0),
+                    flags = 0
+                )
+            )
             streamManager.streamDownlinkPcm24k(
                 sessionId = sessionId,
-                pcm24kLe = pcm24k,
-                isLastChunkOfUtterance = isLast,
+                pcm24kLe = fullPcm24k,
+                isLastChunkOfUtterance = true,
                 sendBinary = { frame -> connectionManager.sendAudioFrame(frame) }
             )
+            connectionManager.sendControl("tts_end", sessionId)
         }
-
-        connectionManager.sendControl("tts_end", sessionId)
         resumeMusicIfDucked()
         _uiState.value = _uiState.value.copy(phase = NashaRelayUiState.Phase.CONNECTED)
     }

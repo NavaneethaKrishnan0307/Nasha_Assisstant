@@ -13,10 +13,9 @@
 namespace nasha::audio_out {
 
 static const char* TAG = "nasha_spk";
-static constexpr size_t kRingCapacityBytes   = 512 * 1024; // ~10.9 s @ 24 kHz mono s16le
-static constexpr size_t kPrebufferBytes      = 19200;      // 0.4 s initial cushion (fast, smooth start)
-static constexpr size_t kRebufferBytes       = 9600;       // 0.2 s gentle recovery if a brief dip occurs
-static constexpr size_t kFadeInSamples       = 64;         // ~2.6 ms pop-free start ramp
+static constexpr size_t kRingCapacityBytes   = 1024 * 1024; // ~21.8 s @ 24 kHz mono s16le in 8 MB PSRAM
+static constexpr size_t kPrebufferBytes      = 24000;       // 0.5 s initial cushion (gapless Alexa start)
+static constexpr size_t kFadeInSamples       = 64;          // ~2.6 ms pop-free start ramp
 
 static i2s_chan_handle_t s_txChan = nullptr;
 static uint8_t* s_ringBuf = nullptr;
@@ -100,11 +99,8 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
             s_tail = (s_tail + avail) % kRingCapacityBytes;
             s_count -= avail;
             popped = avail;
-            if (s_count == 0 && s_streaming) {
-                // Only gently rebuffer 0.2 s on a brief dip (never stall 0.8 s mid-sentence!)
-                s_prebufferTarget = kRebufferBytes;
-                s_prebuffering = true;
-            }
+            // Do NOT re-enter prebuffering mid-utterance — resume immediately as soon as the next packet lands!
+            // Hardware I2S DMA auto_clear emits clean silence during any momentary network gap.
         }
     }
     xSemaphoreGive(s_ringMtx);
