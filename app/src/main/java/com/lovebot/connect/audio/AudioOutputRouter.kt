@@ -168,6 +168,9 @@ object AudioOutputRouter {
     @Volatile
     private var commDeviceActive = false
 
+    @Volatile
+    private var pausedForCall = false
+
     private val trackedTracksLock = Any()
     private val trackedTracks = mutableListOf<WeakReference<AudioTrack>>()
 
@@ -263,6 +266,35 @@ object AudioOutputRouter {
         }
     }
 
+    /**
+     * Releases any app-held Bluetooth preferred-device or SCO/communication-device
+     * lock when a cellular or VoIP call starts on this phone, allowing Android to
+     * auto-switch the receiver's earbuds to Hands-Free (SCO) for the call and mic.
+     */
+    fun releaseForCall() {
+        pausedForCall = true
+        val activeTracks = synchronized(trackedTracksLock) {
+            trackedTracks.removeAll { it.get() == null }
+            trackedTracks.mapNotNull { it.get() }
+        }
+        for (track in activeTracks) {
+            try {
+                track.setPreferredDevice(null)
+            } catch (_: Exception) {}
+        }
+        releaseLegacyScoIfNeeded()
+    }
+
+    /**
+     * Restores preferred Bluetooth Stereo Audio (A2DP / LE Audio) routing after a
+     * call ends so the earbuds automatically switch back from SCO to stereo music.
+     */
+    fun resumeAfterCall() {
+        pausedForCall = false
+        releaseLegacyScoIfNeeded()
+        refreshAndApply()
+    }
+
     private fun loadPreferences(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedRouteName = prefs.getString(KEY_ROUTE, AudioOutputRoute.AUTO.name)
@@ -311,6 +343,12 @@ object AudioOutputRouter {
         val activeTracks = synchronized(trackedTracksLock) {
             trackedTracks.removeAll { it.get() == null }
             trackedTracks.mapNotNull { it.get() }
+        }
+
+        if (pausedForCall) {
+            // While a call is active on this phone, never reclaim Bluetooth routing
+            // so Android keeps SCO / Hands-Free exclusively for the call & mic.
+            return
         }
 
         if (activeTracks.isNotEmpty()) {

@@ -174,7 +174,8 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
 class CloudflareAudioReceiverClient(
     private val baseUrl: String = CloudflareAudioRelayClient.DEFAULT_BASE_URL,
     private val httpClient: OkHttpClient = defaultOkHttpClient(),
-    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink() }
+    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink() },
+    private val isPausedForCallProvider: () -> Boolean = { ReceiverCallFocusManager.currentIsPaused() }
 ) {
     private val active = AtomicBoolean(false)
     private val wsOpen = AtomicBoolean(false)
@@ -380,12 +381,45 @@ class CloudflareAudioReceiverClient(
 
             var consecutiveSilentChunks = 0
             var flushedForSilence = false
+            var wasPausedForCall = false
             try {
                 while (isActive && active.get()) {
                     if (!wsOpen.get()) {
                         playing.set(false)
                         delay(40L)
                         continue
+                    }
+
+                    ReceiverCallFocusManager.pollModeIfNeeded()
+                    val pausedForCall = isPausedForCallProvider()
+                    if (pausedForCall) {
+                        if (!wasPausedForCall) {
+                            wasPausedForCall = true
+                            playing.set(false)
+                            consecutiveSilentChunks = 0
+                            flushedForSilence = false
+                            prebuffering.set(true)
+                            jitterQueue.clear()
+                            sink.flushSilence()
+                            latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                            latestMessage = "Paused for call — will resume live song automatically when call ends."
+                            emitState()
+                        } else {
+                            // Discard stale chunks while on a call so resume jumps straight to live audio.
+                            jitterQueue.clear()
+                        }
+                        delay(60L)
+                        continue
+                    } else if (wasPausedForCall) {
+                        wasPausedForCall = false
+                        jitterQueue.clear()
+                        sink.flushSilence()
+                        prebuffering.set(true)
+                        // Warm resume after hang-up so audio returns quickly.
+                        resumePrebufferTarget.set(2)
+                        latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                        latestMessage = "Call ended — resuming live song..."
+                        emitState()
                     }
 
                     if (receiving.get() && lastPacketMs > 0L && (System.currentTimeMillis() - lastPacketMs > 4500L)) {

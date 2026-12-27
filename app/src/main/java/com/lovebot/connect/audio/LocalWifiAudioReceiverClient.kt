@@ -53,7 +53,8 @@ data class LocalWifiReceiverState(
  * so Mobile 1 can stream directly to Mobile 2 on the same Wi-Fi or Hotspot without Cloudflare.
  */
 class LocalWifiAudioReceiverClient(
-    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink() }
+    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink() },
+    private val isPausedForCallProvider: () -> Boolean = { ReceiverCallFocusManager.currentIsPaused() }
 ) {
     private val active = AtomicBoolean(false)
     private val receiving = AtomicBoolean(false)
@@ -308,8 +309,38 @@ class LocalWifiAudioReceiverClient(
             } catch (_: Throwable) {}
 
             var consecutiveSilentChunks = 0
+            var wasPausedForCall = false
             try {
                 while (isActive && active.get()) {
+                    ReceiverCallFocusManager.pollModeIfNeeded()
+                    val pausedForCall = isPausedForCallProvider()
+                    if (pausedForCall) {
+                        if (!wasPausedForCall) {
+                            wasPausedForCall = true
+                            playing.set(false)
+                            consecutiveSilentChunks = 0
+                            prebuffering.set(true)
+                            jitterQueue.clear()
+                            sink.flushSilence()
+                            latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                            latestMessage = "Paused for call — will resume live song automatically when call ends."
+                            emitState()
+                        } else {
+                            // Discard stale packets while on a call so resume jumps straight to live audio.
+                            jitterQueue.clear()
+                        }
+                        delay(60L)
+                        continue
+                    } else if (wasPausedForCall) {
+                        wasPausedForCall = false
+                        jitterQueue.clear()
+                        sink.flushSilence()
+                        prebuffering.set(true)
+                        latestStatus = ReceiverStatus.CONNECTED_BUFFERING
+                        latestMessage = "Call ended — resuming live song..."
+                        emitState()
+                    }
+
                     if (receiving.get() && lastPacketMs > 0L && (System.currentTimeMillis() - lastPacketMs > 4000L)) {
                         receiving.set(false)
                         playing.set(false)

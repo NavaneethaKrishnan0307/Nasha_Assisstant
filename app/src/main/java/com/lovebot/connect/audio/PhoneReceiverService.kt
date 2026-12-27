@@ -53,6 +53,7 @@ class PhoneReceiverService : Service() {
                 }
                 acquireWakeLock()
                 AudioOutputRouter.initialize(this)
+                ReceiverCallFocusManager.start(this)
                 val mode = AudioTransportMode.entries.firstOrNull {
                     it.name == intent.getStringExtra(EXTRA_MODE)
                 } ?: AudioTransportMode.LOCAL_WIFI_UDP
@@ -75,6 +76,10 @@ class PhoneReceiverService : Service() {
     }
 
     private fun stopReceivers() {
+        try {
+            ReceiverCallFocusManager.stop()
+        } catch (_: Exception) {
+        }
         try {
             CloudflarePhoneReceiverManager.stopListening()
         } catch (_: Exception) {
