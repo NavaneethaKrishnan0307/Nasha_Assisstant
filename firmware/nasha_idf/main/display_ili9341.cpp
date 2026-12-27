@@ -150,27 +150,32 @@ static void drawTextCenteredLocked(uint16_t y, const char* text, uint16_t fg, ui
     }
 }
 
-// Subtle 1-line bottom caption bar matching Nasha_Remote_Robot
+// Subtle 1-line bottom caption bar matching Nasha_Remote_Robot pixel-for-pixel
 static void drawCaptionLocked(uint16_t accent, const char* text = nullptr) {
-    fillRectLocked(0, 210, kWidth, 30, kBg);
-    fillRectLocked(18, 209, kWidth - 36, 1, kMuted);
+    fillRectLocked(0, 206, kWidth, kHeight - 206, kBg);
+    fillRectLocked(16, 206, kWidth - 32, 1, kMuted);
+    // Outer 1px frame matching tft.drawRect(0, 0, 320, 240, COL_MUTED)
+    fillRectLocked(0, 0, kWidth, 1, kMuted);
+    fillRectLocked(0, kHeight - 1, kWidth, 1, kMuted);
+    fillRectLocked(0, 0, 1, kHeight, kMuted);
+    fillRectLocked(kWidth - 1, 0, 1, kHeight, kMuted);
     if (text && text[0]) {
         drawTextCenteredLocked(218, text, accent, 1);
     } else {
         const char* status = s_appOk ? "READY  |  APP CONNECTED"
-                            : (s_relayOk ? "RELAY ON  |  SAY NASHA"
+                            : (s_relayOk ? "STANDBY  |  SAY NASHA"
                             : (s_wifiOk ? s_ip : "WIFI SETUP"));
         drawTextCenteredLocked(218, status, accent, 1);
     }
 }
 
-// Full-screen glowing rounded eyes matching Nasha_Remote_Robot
-static void drawRobotEyesLocked(uint16_t col, int eyeH = 66, int eyeW = 60, int radius = 18) {
-    constexpr int LX = 96;
-    constexpr int RX = 224;
-    constexpr int CY = 92;
-    fillRoundRectLocked(LX - eyeW / 2, CY - eyeH / 2, eyeW, eyeH, radius, col);
-    fillRoundRectLocked(RX - eyeW / 2, CY - eyeH / 2, eyeW, eyeH, radius, col);
+// Exact Nasha_Remote_Robot coordinates: EYE_Y=96, LX=104, RX=216, EW=54, EH=66, ER=16
+static void drawRobotEyesLocked(uint16_t col, int eyeH = 66, int eyeW = 54, int radius = 16) {
+    constexpr int LX = 104;
+    constexpr int RX = 216;
+    constexpr int EYE_Y = 96;
+    fillRoundRectLocked(LX - eyeW / 2, EYE_Y - eyeH / 2, eyeW, eyeH, radius, col);
+    fillRoundRectLocked(RX - eyeW / 2, EYE_Y - eyeH / 2, eyeW, eyeH, radius, col);
 }
 
 esp_err_t init() {
@@ -292,30 +297,35 @@ void showMode(Mode mode, const char* line1, const char*) {
     fillRectLocked(0, 0, kWidth, kHeight, kBg);
     switch (mode) {
         case Mode::LISTENING:
-            drawRobotEyesLocked(kListen, 74, 62, 18);
-            fillRoundRectLocked(150, 152, 20, 14, 7, kListen);
+            drawRobotEyesLocked(kListen, 74, 60, 18);
+            fillRoundRectLocked(150, 156, 20, 14, 7, kListen);
+            for (int i = 0; i < 4; ++i) {
+                int h = 14 + (i % 2) * 14;
+                fillRoundRectLocked(22 + i * 10, 96 - h / 2, 6, h, 3, kListen);
+                fillRoundRectLocked(kWidth - 28 - i * 10, 96 - h / 2, 6, h, 3, kListen);
+            }
             drawCaptionLocked(kListen, "LISTENING...");
             break;
         case Mode::THINKING:
             drawRobotEyesLocked(kAmber, 54, 48, 14);
-            fillRoundRectLocked(138, 158, 44, 5, 2, kAmber);
-            fillRoundRectLocked(126, 178, 12, 12, 6, kWhite);
+            fillRoundRectLocked(138, 160, 44, 5, 2, kAmber);
+            fillRoundRectLocked(126, 174, 12, 12, 6, kWhite);
             fillRoundRectLocked(154, 180, 12, 12, 6, kAmber);
             fillRoundRectLocked(182, 180, 12, 12, 6, kAmber);
-            drawCaptionLocked(kAmber, "THINKING...");
+            drawCaptionLocked(kAmber, "UNDERSTANDING...");
             break;
         case Mode::SPEAKING:
-            drawRobotEyesLocked(kCyan, 62, 60, 18);
+            drawRobotEyesLocked(kCyan, 62, 54, 16);
             for (int i = 0; i < 7; ++i) {
                 int h = 10 + ((i % 2 == 0) ? 20 : 10);
-                fillRoundRectLocked(112 + i * 14, 162 - h / 2, 9, h, 4, kCyan);
+                fillRoundRectLocked(114 + i * 14, 167 - h / 2, 10, h, 4, kCyan);
             }
             drawCaptionLocked(kCyan, line1 ? line1 : "SPEAKING");
             break;
-        default: // IDLE / BOOT
-            drawRobotEyesLocked(kCyan, 66, 60, 18);
-            fillRectLocked(142, 160, 36, 4, kCyan);
-            drawCaptionLocked(kCyan, line1);
+        default: // IDLE / BOOT (exact Nasha_Remote_Robot STANDBY)
+            drawRobotEyesLocked(kCyan, 66, 54, 16);
+            fillRectLocked(142, 162, 36, 1, kCyan);
+            drawCaptionLocked(kCyan, line1 ? line1 : "STANDBY");
             break;
     }
     xSemaphoreGive(s_mtx);
