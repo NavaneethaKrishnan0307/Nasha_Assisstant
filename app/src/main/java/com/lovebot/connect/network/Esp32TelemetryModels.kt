@@ -25,6 +25,7 @@ data class Esp32DeviceTelemetry(
     val chatCount: Int = 0,
     val ttsPacketsRx: Long = 0L,
     val ttsPacketsDropped: Long = 0L,
+    val ttsUnderruns: Long = 0L,
     val timeSynced: Boolean = false,
     val batteryPct: Int? = null,
     val lastUpdatedMs: Long = 0L
@@ -50,6 +51,7 @@ data class Esp32DeviceTelemetry(
                 chatCount = json.optInt("chatCount", 0),
                 ttsPacketsRx = json.optLong("ttsPacketsRx", 0L),
                 ttsPacketsDropped = json.optLong("ttsPacketsDropped", 0L),
+                ttsUnderruns = json.optLong("ttsUnderruns", 0L),
                 timeSynced = json.optBoolean("timeSynced", false),
                 batteryPct = if (json.has("batteryPct") && !json.isNull("batteryPct")) {
                     json.optInt("batteryPct", -1).takeIf { it in 0..100 }

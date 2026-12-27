@@ -626,6 +626,221 @@ fun VoiceStudioSettingsSection(
     Spacer(Modifier.height(10.dp))
 
     // ------------------------------------------
+    // 0B. ALEXA-STYLE AUDIO EQ & DSP (Android -> ESP32-S3 24 kHz)
+    // ------------------------------------------
+    val dspPrefs = remember(context) {
+        context.getSharedPreferences("lovebot_preferences", android.content.Context.MODE_PRIVATE)
+    }
+    var dspSettings by remember(dspPrefs) {
+        mutableStateOf(com.lovebot.connect.audio.AudioDspSettingsStore.load(dspPrefs))
+    }
+    var dspTestStatus by remember { mutableStateOf<String?>(null) }
+
+    fun updateDsp(next: com.lovebot.connect.audio.AudioDspSettings) {
+        dspSettings = next
+        com.lovebot.connect.audio.AudioDspSettingsStore.save(dspPrefs, next)
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = cardBg),
+        border = BorderStroke(1.dp, if (dspSettings.enabled) primaryPurple.copy(alpha = 0.55f) else borderColor)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.GraphicEq,
+                    contentDescription = null,
+                    tint = primaryPurple,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Alexa-Style Audio EQ & DSP",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = textColor
+                    )
+                    Text(
+                        text = "100 Hz HPF · 7-band EQ · -16 dBFS normalizer · soft limiter",
+                        fontSize = 11.sp,
+                        color = subTextColor
+                    )
+                }
+                Switch(
+                    checked = dspSettings.enabled,
+                    onCheckedChange = { updateDsp(dspSettings.copy(enabled = it)) }
+                )
+            }
+
+            // Preset chips
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                com.lovebot.connect.audio.AudioDspPreset.entries.forEach { preset ->
+                    FilterChip(
+                        selected = dspSettings.preset == preset,
+                        onClick = { updateDsp(dspSettings.copy(preset = preset)) },
+                        label = { Text(preset.label, fontSize = 11.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = primaryPurple.copy(alpha = 0.2f),
+                            selectedLabelColor = primaryPurple
+                        )
+                    )
+                }
+            }
+
+            // Master Volume (synced to both DSP & ESP32-S3)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Master Volume", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textColor)
+                Text("${dspSettings.masterVolumePct}%", fontSize = 12.sp, color = primaryPurple, fontWeight = FontWeight.Bold)
+            }
+            Slider(
+                value = dspSettings.masterVolumePct.toFloat(),
+                onValueChange = {
+                    val pct = it.toInt().coerceIn(10, 100)
+                    updateDsp(dspSettings.copy(masterVolumePct = pct))
+                },
+                onValueChangeFinished = {
+                    com.lovebot.connect.service.NashaRelayService.sendDeviceCommand(
+                        "set_volume",
+                        mapOf("volume" to dspSettings.masterVolumePct)
+                    )
+                },
+                valueRange = 10f..100f,
+                colors = SliderDefaults.colors(thumbColor = primaryPurple, activeTrackColor = primaryPurple)
+            )
+
+            // Bass trim (100/200 Hz)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Bass (100 / 200 Hz)", fontSize = 12.sp, color = textColor)
+                Text("${if (dspSettings.bassDb >= 0f) "+" else ""}${"%.1f".format(dspSettings.bassDb)} dB", fontSize = 12.sp, color = subTextColor)
+            }
+            Slider(
+                value = dspSettings.bassDb,
+                onValueChange = { updateDsp(dspSettings.copy(bassDb = it)) },
+                valueRange = -6f..6f,
+                enabled = dspSettings.enabled,
+                colors = SliderDefaults.colors(thumbColor = primaryPurple, activeTrackColor = primaryPurple)
+            )
+
+            // Speech Clarity trim (2/4 kHz)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Speech Clarity (2 / 4 kHz)", fontSize = 12.sp, color = textColor)
+                Text("${if (dspSettings.clarityDb >= 0f) "+" else ""}${"%.1f".format(dspSettings.clarityDb)} dB", fontSize = 12.sp, color = subTextColor)
+            }
+            Slider(
+                value = dspSettings.clarityDb,
+                onValueChange = { updateDsp(dspSettings.copy(clarityDb = it)) },
+                valueRange = -6f..6f,
+                enabled = dspSettings.enabled,
+                colors = SliderDefaults.colors(thumbColor = primaryPurple, activeTrackColor = primaryPurple)
+            )
+
+            // Treble trim (4/8 kHz)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Treble (4 / 8 kHz)", fontSize = 12.sp, color = textColor)
+                Text("${if (dspSettings.trebleDb >= 0f) "+" else ""}${"%.1f".format(dspSettings.trebleDb)} dB", fontSize = 12.sp, color = subTextColor)
+            }
+            Slider(
+                value = dspSettings.trebleDb,
+                onValueChange = { updateDsp(dspSettings.copy(trebleDb = it)) },
+                valueRange = -6f..6f,
+                enabled = dspSettings.enabled,
+                colors = SliderDefaults.colors(thumbColor = primaryPurple, activeTrackColor = primaryPurple)
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Loudness Normalization (-16 dBFS)",
+                    fontSize = 12.sp,
+                    color = textColor,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = dspSettings.normalizeEnabled,
+                    onCheckedChange = { updateDsp(dspSettings.copy(normalizeEnabled = it)) },
+                    enabled = dspSettings.enabled
+                )
+            }
+
+            // Live streaming / playback telemetry
+            val tel = v1State.telemetry
+            Text(
+                text = "Stream: ${v1State.phase} · RX ${tel.ttsPacketsRx} · Drop ${tel.ttsPacketsDropped} · Underrun ${tel.ttsUnderruns}",
+                fontSize = 11.sp,
+                color = subTextColor
+            )
+            dspTestStatus?.let {
+                Text(text = it, fontSize = 11.sp, color = primaryPurple)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        val ok = com.lovebot.connect.service.NashaRelayService.sendAudioTest()
+                        dspTestStatus = if (ok) {
+                            "Sent 24 kHz DSP test chime to ESP32-S3 speaker"
+                        } else {
+                            "Start Nasha v1 Relay first to test ESP32 speaker"
+                        }
+                    }
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Test Speaker", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        updateDsp(com.lovebot.connect.audio.AudioDspSettings())
+                        com.lovebot.connect.service.NashaRelayService.sendDeviceCommand(
+                            "set_volume",
+                            mapOf("volume" to 100)
+                        )
+                        dspTestStatus = "Reset to Balanced Alexa (100%)"
+                    }
+                ) {
+                    Text("Reset", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(10.dp))
+
+    // ------------------------------------------
     // 1. ACTIVE VOICE STUDIO HERO CARD
     // ------------------------------------------
     Card(

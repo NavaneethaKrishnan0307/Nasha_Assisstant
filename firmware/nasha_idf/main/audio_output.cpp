@@ -33,6 +33,7 @@ static volatile bool s_currentStreamIsMusic = false;
 static volatile float s_audioLevel = 0.0f;
 static volatile uint32_t s_packetsRx = 0;
 static volatile uint32_t s_packetsDropped = 0;
+static volatile uint32_t s_underrunCount = 0;
 static uint32_t s_utteranceBytesPlayed = 0;
 static int32_t s_utterancePeak = 0;
 static size_t s_fadeInLeft = kFadeInSamples;
@@ -99,6 +100,9 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
             s_tail = (s_tail + avail) % kRingCapacityBytes;
             s_count -= avail;
             popped = avail;
+            if (s_count == 0 && s_streaming) {
+                s_underrunCount = s_underrunCount + 1;
+            }
             // Do NOT re-enter prebuffering mid-utterance — resume immediately as soon as the next packet lands!
             // Hardware I2S DMA auto_clear emits clean silence during any momentary network gap.
         }
@@ -326,6 +330,7 @@ void playChime(const char* presetName) {
 }
 uint32_t getPacketsReceived() { return s_packetsRx; }
 uint32_t getPacketsDropped() { return s_packetsDropped; }
+uint32_t getUnderrunCount() { return s_underrunCount; }
 void setReferenceCallback(ReferenceCallback cb) { s_refCb = cb; }
 
 }  // namespace nasha::audio_out

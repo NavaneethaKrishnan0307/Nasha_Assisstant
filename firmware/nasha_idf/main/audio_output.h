@@ -27,6 +27,7 @@ void setDucking(bool ducked);
 void playChime(const char* presetName);
 uint32_t getPacketsReceived();
 uint32_t getPacketsDropped();
+uint32_t getUnderrunCount();
 
 // Optional reference tap for Phase 9 AEC (called with played 16-bit mono samples).
 using ReferenceCallback = void(*)(const int16_t* pcm16, size_t samples, uint32_t sampleRateHz);

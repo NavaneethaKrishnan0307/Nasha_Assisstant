@@ -501,9 +501,13 @@ class NashaRelayService : Service() {
                 }
             }
         }
-        val fullPcm24k = mergedPcm.toByteArray()
+        val dspSettings = com.lovebot.connect.audio.AudioDspSettingsStore.load(lovebotPrefs)
+        val processedPcm24k = com.lovebot.connect.audio.NashaAudioDsp.processPcm24k(
+            mergedPcm.toByteArray(),
+            dspSettings
+        )
 
-        if (fullPcm24k.isNotEmpty()) {
+        if (processedPcm24k.isNotEmpty()) {
             connectionManager.sendControl("tts_start", sessionId)
             connectionManager.sendAudioFrame(
                 NashaRelayProtocol.encodeBinaryFrame(
@@ -517,7 +521,7 @@ class NashaRelayService : Service() {
             )
             streamManager.streamDownlinkPcm24k(
                 sessionId = sessionId,
-                pcm24kLe = fullPcm24k,
+                pcm24kLe = processedPcm24k,
                 isLastChunkOfUtterance = true,
                 sendBinary = { frame -> connectionManager.sendAudioFrame(frame) }
             )
@@ -812,5 +816,38 @@ class NashaRelayService : Service() {
 
         fun sendMusicFrame(frame: ByteArray): Boolean =
             instance?.connectionManager?.sendAudioFrame(frame) ?: false
+
+        /**
+         * Plays a pleasant 24 kHz Alexa-style chime through the exact DSP + relay pipeline
+         * to test speaker clarity, EQ tuning, and volume without needing a mic.
+         */
+        fun sendAudioTest(): Boolean {
+            val svc = instance ?: return false
+            val sid = "test-${System.currentTimeMillis()}"
+            svc.scope.launch {
+                val settings = com.lovebot.connect.audio.AudioDspSettingsStore.load(svc.lovebotPrefs)
+                val raw = com.lovebot.connect.audio.NashaAudioDsp.generateTestChimePcm24k()
+                val processed = com.lovebot.connect.audio.NashaAudioDsp.processPcm24k(raw, settings)
+                svc.connectionManager.sendControl("tts_start", sid)
+                svc.connectionManager.sendAudioFrame(
+                    NashaRelayProtocol.encodeBinaryFrame(
+                        streamType = NashaRelayProtocol.STREAM_SYNC,
+                        sequenceNumber = 0,
+                        sampleRateHz = NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
+                        sessionId = sid,
+                        payload = ByteArray(0),
+                        flags = 0
+                    )
+                )
+                svc.streamManager.streamDownlinkPcm24k(
+                    sessionId = sid,
+                    pcm24kLe = processed,
+                    isLastChunkOfUtterance = true,
+                    sendBinary = { frame -> svc.connectionManager.sendAudioFrame(frame) }
+                )
+                svc.connectionManager.sendControl("tts_end", sid)
+            }
+            return true
+        }
     }
 }

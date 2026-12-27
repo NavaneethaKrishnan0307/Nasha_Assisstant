@@ -443,6 +443,7 @@ std::string buildDeviceStatusJson(const std::string& deviceId, const std::string
     cJSON_AddNumberToObject(root, "chatCount", getChatCount());
     cJSON_AddNumberToObject(root, "ttsPacketsRx", static_cast<double>(nasha::audio_out::getPacketsReceived()));
     cJSON_AddNumberToObject(root, "ttsPacketsDropped", static_cast<double>(nasha::audio_out::getPacketsDropped()));
+    cJSON_AddNumberToObject(root, "ttsUnderruns", static_cast<double>(nasha::audio_out::getUnderrunCount()));
     cJSON_AddBoolToObject(root, "timeSynced", isTimeSynced());
 
     char* printed = cJSON_PrintUnformatted(root);
