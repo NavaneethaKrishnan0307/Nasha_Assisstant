@@ -617,6 +617,9 @@ class VoiceAssistantViewModel(
                                 "ai_stream_completed totalAiMs=${doneMs - requestStartMs} streamedDeltas=$streamedAnyDelta"
                             )
                             val finalReply = event.reply.ifBlank { accumulated.toString() }.trim()
+                            if (finalReply.isNotEmpty()) {
+                                chatPromptHistoryStore.attachReplyToLatestPrompt(text, finalReply)
+                            }
                             val action = event.deviceAction
 
                             if (action != null) {

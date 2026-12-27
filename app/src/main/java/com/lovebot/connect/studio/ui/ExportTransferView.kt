@@ -40,7 +40,7 @@ import kotlinx.coroutines.launch
 
 enum class CodeTab(val title: String, val badge: String) {
     OLED_SSD1306("LoveBot_OLED.ino", "SSD1306"),
-    INO_SKETCH("LoveBot_Animation.ino", "ST7789"),
+    INO_SKETCH("LoveBot_Animation.ino", "ILI9341/ST7789"),
     FRAMES_HEADER("frames.h", "Arrays"),
     CONFIG_HEADER("configuration.h", "Pins & Res"),
     RECEIVER_INO("LoveBot_Receiver.ino", "Wi-Fi & BLE");
@@ -90,9 +90,16 @@ fun ExportTransferView(
         }
     }
 
-    var espIpAddress by remember {
-        mutableStateOf(prefs.getString("esp_ip_address", "192.168.4.1") ?: "192.168.4.1")
+    val relayState by com.lovebot.connect.service.NashaRelayService.uiState.collectAsState()
+    val defaultEspIp = relayState.telemetry.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
+        ?: prefs.getString("esp_ip_address", "192.168.4.1")
+        ?: "192.168.4.1"
+    var espIpAddress by remember(defaultEspIp) {
+        mutableStateOf(defaultEspIp)
     }
+    var isProbingDevice by remember { mutableStateOf(false) }
+    var probeStatusText by remember { mutableStateOf("") }
+    var probeSuccess by remember { mutableStateOf<Boolean?>(null) }
 
     // Transfer state (shared for Wi-Fi and BLE with immediate cancellation / retry)
     val transferController = remember { TransferProtocol.TransferController() }
@@ -359,7 +366,7 @@ fun ExportTransferView(
                             lineHeight = 17.sp
                         )
                         Text(
-                            text = if (isOled) "SSD1306 OLED · Arduino C++" else "ST7789 TFT · Arduino C++",
+                            text = if (isOled) "SSD1306 OLED · Arduino C++" else "ILI9341 / ST7789 TFT · Arduino C++",
                             fontSize = 10.sp,
                             color = textColor.copy(alpha = 0.7f),
                             maxLines = 1,
@@ -555,19 +562,58 @@ fun ExportTransferView(
             )
             Spacer(Modifier.height(8.dp))
 
-            OutlinedTextField(
-                value = espIpAddress,
-                onValueChange = {
-                    espIpAddress = it
-                    prefs.edit().putString("esp_ip_address", it).apply()
-                },
-                label = { Text("LoveBot ESP32-S3 IP Address") },
-                placeholder = { Text("192.168.4.1 (SoftAP default)") },
-                leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null, tint = primaryPurple) },
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp)
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = espIpAddress,
+                    onValueChange = {
+                        espIpAddress = it
+                        prefs.edit().putString("esp_ip_address", it.trim()).apply()
+                    },
+                    label = { Text("LoveBot ESP32-S3 IP Address") },
+                    placeholder = { Text("192.168.4.1 (or live bot IP from Dashboard)") },
+                    leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null, tint = primaryPurple) },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp)
+                )
+                OutlinedButton(
+                    onClick = {
+                        isProbingDevice = true
+                        probeStatusText = "Checking $espIpAddress..."
+                        probeSuccess = null
+                        coroutineScope.launch {
+                            val st = TransferProtocol.probeDeviceStatus(espIpAddress)
+                            probeSuccess = st.reachable
+                            probeStatusText = st.message
+                            isProbingDevice = false
+                        }
+                    },
+                    enabled = !isProbingDevice && espIpAddress.isNotBlank(),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, primaryPurple),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                    modifier = Modifier.height(52.dp)
+                ) {
+                    Text(if (isProbingDevice) "..." else "Check", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = primaryPurple)
+                }
+            }
+            if (probeStatusText.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = probeStatusText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = when (probeSuccess) {
+                        true -> Color(0xFF4EFA9D)
+                        false -> Color(0xFFFF8A80)
+                        null -> textColor.copy(alpha = 0.75f)
+                    }
+                )
+            }
 
             Spacer(Modifier.height(10.dp))
 
@@ -672,7 +718,7 @@ fun ExportTransferView(
                 text = if (isOled)
                     "2. LoveBot_OLED.ino (SSD1306 · Arduino C++)"
                 else
-                    "2. Arduino C++ Firmware Code (ST7789 TFT)",
+                    "2. Arduino C++ Firmware Code (ILI9341 / ST7789 TFT)",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 color = primaryPurple

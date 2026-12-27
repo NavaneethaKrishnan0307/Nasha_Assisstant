@@ -156,13 +156,23 @@ fun AnimationStudioScreen(
         val oldW = activeProject.config.width
         val oldH = activeProject.config.height
 
+        // Aspect-fit nearest-neighbor scaling centered inside the new canvas (never pins to top-left corner)
+        val scale = minOf(newW.toFloat() / oldW.toFloat(), newH.toFloat() / oldH.toFloat())
+        val drawW = (oldW * scale).toInt().coerceIn(1, newW)
+        val drawH = (oldH * scale).toInt().coerceIn(1, newH)
+        val offX = (newW - drawW) / 2
+        val offY = (newH - drawH) / 2
+        val bg = if (activeProject.config.tech == DisplayTech.OLED_MONO) 0xFF000000.toInt() else activeProject.config.monoBgColor
+
         val resizedFrames = activeProject.frames.map { oldFrame ->
-            val newPixels = IntArray(newW * newH) { 0xFF000000.toInt() }
-            val copyW = minOf(oldW, newW)
-            val copyH = minOf(oldH, newH)
-            for (y in 0 until copyH) {
-                for (x in 0 until copyW) {
-                    newPixels[y * newW + x] = oldFrame.pixels[y * oldW + x]
+            val newPixels = IntArray(newW * newH) { bg }
+            for (dy in 0 until drawH) {
+                val sy = ((dy * oldH) / drawH).coerceIn(0, oldH - 1)
+                val dstRow = (offY + dy) * newW + offX
+                val srcRow = sy * oldW
+                for (dx in 0 until drawW) {
+                    val sx = ((dx * oldW) / drawW).coerceIn(0, oldW - 1)
+                    newPixels[dstRow + dx] = oldFrame.pixels[srcRow + sx]
                 }
             }
             oldFrame.copy(pixels = newPixels)

@@ -340,6 +340,7 @@ fun VoiceStudioSettingsSection(
             speakerId = speakerId
         )
         syncCloudPreferences()
+        com.lovebot.connect.audio.NashaRelayBridgeService.syncVoicePreference(context)
         coroutineScope.launch {
             val fresh = settingsProvider.getVoiceSettings()
             if (compositeLocalEngine.isReadyFor(fresh)) {
@@ -453,6 +454,7 @@ fun VoiceStudioSettingsSection(
             .putString(SharedPrefsVoiceSettingsProvider.KEY_VOICE_LANGUAGE, language)
             .apply()
         syncCloudPreferences()
+        com.lovebot.connect.audio.NashaRelayBridgeService.syncVoicePreference(context)
 
         val currentSettings = settingsProvider.getVoiceSettings()
         val sampleLine = VoiceSamplePlayer.localizedSamplePhrase(
@@ -490,6 +492,259 @@ fun VoiceStudioSettingsSection(
             .putFloat(SharedPrefsVoiceSettingsProvider.KEY_VOICE_SPEED, 1.0f)
             .apply()
         if (syncCloud) syncCloudPreferences()
+    }
+
+    Spacer(Modifier.height(10.dp))
+
+    // ------------------------------------------
+    // 0A. NASHA v1 REMOTE RELAY (nasha-relay + Keystore + ESP-IDF)
+    // ------------------------------------------
+    val v1State by com.lovebot.connect.service.NashaRelayService.uiState.collectAsState()
+    val v1ConnManager = remember(context) { com.lovebot.connect.network.NashaConnectionManager(context) }
+    val v1ConnInfo by v1ConnManager.state.collectAsState()
+    var v1PairCode by remember { mutableStateOf("") }
+    var v1PairMsg by remember { mutableStateOf<String?>(null) }
+    var v1IsPairing by remember { mutableStateOf(false) }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = cardBg),
+        border = BorderStroke(
+            1.dp,
+            if (v1State.peerOnline) Color(0xFF10B981)
+            else if (v1State.running) primaryPurple
+            else borderColor
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = if (v1State.peerOnline) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                    contentDescription = null,
+                    tint = if (v1State.peerOnline) Color(0xFF10B981) else primaryPurple,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Nasha v1 Remote Relay",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = textColor
+                    )
+                    val peerLabel = if (v1State.peerOnline) "ESP32 Online" else "Waiting for ESP32"
+                    val kokoroLabel = if (v1State.kokoroReady) " • Kokoro Ready" else ""
+                    Text(
+                        text = "${v1State.phase.name} • $peerLabel$kokoroLabel",
+                        fontSize = 12.sp,
+                        color = if (v1State.peerOnline) Color(0xFF10B981) else subTextColor
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = v1PairCode,
+                    onValueChange = { v1PairCode = it.uppercase().take(6) },
+                    label = { Text("6-char ESP-IDF code") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    enabled = !v1IsPairing && v1PairCode.trim().length == 6,
+                    onClick = {
+                        v1IsPairing = true
+                        v1PairMsg = "Pairing with nasha-relay…"
+                        val code = v1PairCode.trim()
+                        coroutineScope.launch {
+                            val result = v1ConnManager.claimPairingCode(code)
+                            v1IsPairing = false
+                            result.onSuccess { devId ->
+                                v1PairMsg = "Paired & encrypted: $devId"
+                                v1PairCode = ""
+                                com.lovebot.connect.service.NashaRelayService.start(context)
+                            }.onFailure { err ->
+                                v1PairMsg = "Pair failed: ${err.message}"
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (v1IsPairing) "…" else "Pair v1")
+                }
+            }
+
+            if (v1ConnInfo.paired) {
+                Text(
+                    text = "Paired: ${v1ConnInfo.deviceName.ifBlank { "Nasha ESP32-S3" }} (${v1ConnInfo.deviceId})",
+                    fontSize = 12.sp,
+                    color = subTextColor
+                )
+            }
+            if (!v1PairMsg.isNullOrBlank()) {
+                Text(text = v1PairMsg!!, fontSize = 12.sp, color = subTextColor)
+            }
+            if (v1State.lastTranscript.isNotBlank()) {
+                Text(text = "You: ${v1State.lastTranscript}", fontSize = 12.sp, color = textColor)
+            }
+            if (v1State.lastReply.isNotBlank()) {
+                Text(text = "Nasha: ${v1State.lastReply}", fontSize = 12.sp, color = primaryPurple)
+            }
+            if (!v1State.lastError.isNullOrBlank()) {
+                Text(text = "Error: ${v1State.lastError}", fontSize = 12.sp, color = Color(0xFFFF8A80))
+            }
+
+            Button(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    if (v1State.running) {
+                        com.lovebot.connect.service.NashaRelayService.stop(context)
+                    } else {
+                        com.lovebot.connect.service.NashaRelayService.start(context)
+                    }
+                }
+            ) {
+                Text(
+                    if (v1State.running) "Stop Nasha v1 Relay" else "Start Nasha v1 Relay (nasha-relay)"
+                )
+            }
+        }
+    }
+
+    Spacer(Modifier.height(10.dp))
+
+    // ------------------------------------------
+    // 0. REMOTE ESP32-S3 KOKORO BRIDGE (PAIR + START/STOP)
+    // ------------------------------------------
+    val bridgeStatus by com.lovebot.connect.audio.NashaRelayBridgeService.status.collectAsState()
+    var pairCodeInput by remember { mutableStateOf("") }
+    var pairStatusText by remember { mutableStateOf<String?>(null) }
+    var isPairing by remember { mutableStateOf(false) }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = cardBg),
+        border = BorderStroke(1.dp, if (bridgeStatus.connected) Color(0xFF10B981) else borderColor)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = if (bridgeStatus.connected) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                    contentDescription = null,
+                    tint = if (bridgeStatus.connected) Color(0xFF10B981) else primaryPurple,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Remote ESP32-S3 Kokoro Bridge",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = textColor
+                    )
+                    Text(
+                        text = bridgeStatus.statusText +
+                            if (bridgeStatus.kokoroReady) " • Kokoro Ready" else "",
+                        fontSize = 12.sp,
+                        color = subTextColor
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                androidx.compose.material3.OutlinedTextField(
+                    value = pairCodeInput,
+                    onValueChange = { pairCodeInput = it.uppercase().take(6) },
+                    label = { Text("6-char ESP32 code") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                androidx.compose.material3.Button(
+                    enabled = !isPairing && pairCodeInput.trim().length == 6,
+                    onClick = {
+                        isPairing = true
+                        pairStatusText = "Pairing…"
+                        val code = pairCodeInput.trim()
+                        coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val relay = com.lovebot.connect.audio.CloudflareAudioRelayClient()
+                            val res = relay.pairWithCode(
+                                profileId = settingsProvider.getOrCreateProfileId(),
+                                deviceSecret = settingsProvider.getOrCreateDeviceSecret(),
+                                pairingCode = code,
+                                deviceName = "Nasha ESP32-S3"
+                            )
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                isPairing = false
+                                when (res) {
+                                    is com.lovebot.connect.audio.RelayApiResult.Success<*> -> {
+                                        val dev = res.data as com.lovebot.connect.audio.PairedLoveBotDevice
+                                        preferences.edit()
+                                            .putString("nasha_bridge_esp32_device_id", dev.deviceId)
+                                            .apply()
+                                        pairStatusText = "Paired: ${dev.deviceName} (${dev.deviceId})"
+                                        pairCodeInput = ""
+                                        com.lovebot.connect.audio.NashaRelayBridgeService.start(context)
+                                    }
+                                    is com.lovebot.connect.audio.RelayApiResult.Error -> {
+                                        pairStatusText = "Pair failed: ${res.message}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (isPairing) "…" else "Pair")
+                }
+            }
+
+            if (!pairStatusText.isNullOrBlank()) {
+                Text(
+                    text = pairStatusText!!,
+                    fontSize = 12.sp,
+                    color = subTextColor
+                )
+            }
+
+            androidx.compose.material3.Button(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    if (bridgeStatus.running) {
+                        com.lovebot.connect.audio.NashaRelayBridgeService.stop(context)
+                    } else {
+                        com.lovebot.connect.audio.NashaRelayBridgeService.start(context)
+                    }
+                }
+            ) {
+                Text(
+                    if (bridgeStatus.running) "Stop Remote Bridge" else "Start Remote Bridge (ESP32 Speaker Only)"
+                )
+            }
+        }
     }
 
     Spacer(Modifier.height(10.dp))
@@ -1567,6 +1822,7 @@ fun VoiceStudioSettingsSection(
                                 .putString(SharedPrefsVoiceSettingsProvider.KEY_VOICE_LANGUAGE, langName)
                                 .apply()
                             syncCloudPreferences()
+        com.lovebot.connect.audio.NashaRelayBridgeService.syncVoicePreference(context)
                         },
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(
@@ -1709,6 +1965,7 @@ fun VoiceStudioSettingsSection(
                             voiceEffect = effectKey
                             settingsProvider.saveVoiceEffect(effectKey)
                             syncCloudPreferences()
+        com.lovebot.connect.audio.NashaRelayBridgeService.syncVoicePreference(context)
                         },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = selectedCardBg,
@@ -1784,6 +2041,7 @@ fun VoiceStudioSettingsSection(
                     .putString(SharedPrefsVoiceSettingsProvider.KEY_VOICE_LANGUAGE, language)
                     .apply()
                 syncCloudPreferences()
+        com.lovebot.connect.audio.NashaRelayBridgeService.syncVoicePreference(context)
                 Toast.makeText(context, "Voice settings saved!", Toast.LENGTH_SHORT).show()
             },
             modifier = Modifier

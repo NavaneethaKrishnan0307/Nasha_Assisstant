@@ -117,7 +117,11 @@ data class DeviceActionCommand(
     val time: String? = null,
     val appName: String? = null,
     val enabled: Boolean? = null,
-    val isGroup: Boolean? = null
+    val isGroup: Boolean? = null,
+    val query: String? = null,
+    val artist: String? = null,
+    val title: String? = null,
+    val mediaAction: String? = null
 )
 
 data class VoiceAssistantUiState(

@@ -199,6 +199,88 @@ fun ControlManagerSettingsSection(
     Spacer(Modifier.height(6.dp))
 
     // ---------------------------------------------------------
+    // 0. DEVICE PERMISSIONS & VOICE CONTROL STATUS
+    // ---------------------------------------------------------
+    val hasContactsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    val hasNotifPerm = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    val hasOverlayPerm = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.M ||
+        android.provider.Settings.canDrawOverlays(context)
+    val hasLocationPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = cardBg),
+        border = BorderStroke(1.dp, borderColor)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = accentLavender, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Bot & Phone Permissions", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = textColor)
+            }
+            @Composable
+            fun permRow(label: String, granted: Boolean, onFix: () -> Unit) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, fontSize = 13.sp, color = textColor, modifier = Modifier.weight(1f))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (granted) enabledBg else disabledBg
+                    ) {
+                        Text(
+                            text = if (granted) "Ready" else "Needed",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (granted) enabledFg else disabledFg,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    if (!granted) {
+                        TextButton(onClick = onFix, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                            Text("Fix", fontSize = 12.sp, color = accentLavender, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+            permRow("Contacts (WhatsApp / Calls)", hasContactsPerm) {
+                contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+            }
+            permRow("Notifications (Reminders / Alerts)", hasNotifPerm) {
+                runCatching {
+                    context.startActivity(
+                        Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        }
+                    )
+                }
+            }
+            permRow("Background Launch (Voice Spotify)", hasOverlayPerm) {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            android.net.Uri.parse("package:${context.packageName}")
+                        )
+                    )
+                }
+            }
+            permRow("Location (Wi-Fi Scanning)", hasLocationPerm) {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.parse("package:${context.packageName}")
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(14.dp))
+
+    // ---------------------------------------------------------
     // 1. WHATSAPP MESSAGING MASTER CARD
     // ---------------------------------------------------------
     Card(

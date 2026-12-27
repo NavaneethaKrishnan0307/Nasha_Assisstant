@@ -8,6 +8,7 @@ import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import com.lovebot.connect.DisplayTech
 import com.lovebot.connect.LbaEngine
@@ -150,12 +151,16 @@ object TransferProtocol {
         val totalChunks = chunks.size
         val packets = mutableListOf<ByteArray>()
 
-        // 1. START PACKET (24 bytes)
+        // 1. START PACKET (28 bytes: bit 1 of flags signals trailing monoFg/monoBg RGB565 colors)
         val displayTechByte: Byte = if (isOled) 1 else 0
         val pixelFormatByte: Byte = pixelFormat.id.toByte()
-        val flagsByte: Byte = if (project.config.loop) 1 else 0
+        val flagsByte: Byte = ((if (project.config.loop) 1 else 0) or 0x02).toByte()
+        val fgArgb = if (isOled) project.config.phosphorColor.onColor.toArgb() else project.config.monoFgColor
+        val bgArgb = if (isOled) 0xFF000000.toInt() else project.config.monoBgColor
+        val fgRgb565 = Rgb565Engine.colorToRgb565(fgArgb)
+        val bgRgb565 = Rgb565Engine.colorToRgb565(bgArgb)
 
-        val startBuf = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+        val startBuf = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN)
         startBuf.put(MAGIC_START)
         startBuf.putShort(width.toShort())
         startBuf.putShort(height.toShort())
@@ -167,6 +172,8 @@ object TransferProtocol {
         startBuf.put(displayTechByte)
         startBuf.put(pixelFormatByte)
         startBuf.put(flagsByte)
+        startBuf.putShort(fgRgb565.toShort())
+        startBuf.putShort(bgRgb565.toShort())
         packets.add(startBuf.array())
 
         // 2. DATA CHUNKS (Header: 12 bytes + Payload + CRC32: 4 bytes)
@@ -209,6 +216,78 @@ object TransferProtocol {
         return transferOverWifiDetailed(espIp, port, project, null, onProgress).success
     }
 
+    data class DeviceStatus(
+        val reachable: Boolean,
+        val deviceName: String = "",
+        val display: String = "",
+        val width: Int = 0,
+        val height: Int = 0,
+        val psram: Boolean = false,
+        val animReady: Boolean = false,
+        val frameCount: Int = 0,
+        val status: String = "",
+        val message: String = ""
+    )
+
+    /**
+     * Queries GET http://<espIp>:<port>/status to verify the ESP32-S3 animation receiver is online.
+     */
+    suspend fun probeDeviceStatus(
+        espIp: String,
+        port: Int = 80
+    ): DeviceStatus = withContext(Dispatchers.IO) {
+        val cleanIp = espIp.trim().removePrefix("http://").removeSuffix("/")
+        if (cleanIp.isBlank()) {
+            return@withContext DeviceStatus(false, message = "Enter the ESP32-S3 IP address first")
+        }
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL("http://$cleanIp:$port/status")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            val code = conn.responseCode
+            val body = try {
+                val s = if (code in 200..299) conn.inputStream else conn.errorStream
+                s?.bufferedReader()?.readText().orEmpty()
+            } catch (_: Exception) { "" }
+
+            if (code in 200..299 && body.startsWith("{")) {
+                val json = JSONObject(body)
+                val dev = json.optString("device", "ESP32-S3")
+                val disp = json.optString("display", "TFT")
+                val w = json.optInt("width", 0)
+                val h = json.optInt("height", 0)
+                val psram = json.optBoolean("psram", false)
+                val ready = json.optBoolean("animReady", false)
+                val frames = json.optInt("frameCount", 0)
+                val st = json.optString("status", "ready")
+                val sizeInfo = if (w > 0 && h > 0) " ${w}×${h}" else ""
+                val msg = "Online: $dev ($disp$sizeInfo)" + (if (psram) " · PSRAM" else "")
+                DeviceStatus(
+                    reachable = true,
+                    deviceName = dev,
+                    display = disp,
+                    width = w,
+                    height = h,
+                    psram = psram,
+                    animReady = ready,
+                    frameCount = frames,
+                    status = st,
+                    message = msg
+                )
+            } else {
+                DeviceStatus(false, message = "HTTP $code from $cleanIp")
+            }
+        } catch (e: Exception) {
+            DeviceStatus(false, message = "Unreachable: ${e.message ?: "Check Wi-Fi & IP"}")
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     /**
      * Sends chunked animation packets to ESP32-S3 over Wi-Fi HTTP, verifies CRC32/storage response,
      * and handles interruption / cancellation immediately and cleanly via socket disconnect + /upload/abort.
@@ -248,15 +327,16 @@ object TransferProtocol {
 
             val packets = buildPacketStream(project)
             val totalPackets = packets.size
+            val totalStreamBytes = packets.sumOf { it.size.toLong() }
 
             val url = URL("http://$cleanIp:$port/upload")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 5000
-                readTimeout = 12000
+                readTimeout = 20000
                 setRequestProperty("Content-Type", "application/octet-stream")
-                setChunkedStreamingMode(528)
+                setFixedLengthStreamingMode(totalStreamBytes)
             }
             val currentConn = conn
             controller?.registerAbort {

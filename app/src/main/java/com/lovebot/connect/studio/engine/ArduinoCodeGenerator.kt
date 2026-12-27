@@ -67,16 +67,19 @@ object ArduinoCodeGenerator {
 #define MONO_FG_COLOR   0x%04X
 #define MONO_BG_COLOR   0x%04X
 
-// ESP32-S3 Hardware SPI Pinout for ST7789
+// Verified Nasha ESP32-S3 N16R8 Hardware SPI Pinout (2.4" ILI9341 320x240 landscape)
 #define TFT_CS   10
-#define TFT_DC   4
-#define TFT_RST  5
+#define TFT_RST  8
+#define TFT_DC   9
 #define TFT_MOSI 11
+#define TFT_SCK  12
 #define TFT_SCLK 12
-#define TFT_BL   6
+#define TFT_MISO 13
+// Display fix: tft.setRotation(3); uint8_t m = 0x40; tft.sendCommand(ILI9341_MADCTL, &m, 1); // RGB order
+// Note: Older ST7789 pins 4/5/6 collide with INMP441 mic (WS=4, SCK=5, SD=6) on Nasha hardware.
 
 // Display orientation (0=portrait, 1=landscape, 2=inv portrait, 3=inv landscape)
-#define DISPLAY_ROTATION 0
+#define DISPLAY_ROTATION 3
 
 #endif // CONFIGURATION_H
 """.trimIndent().format(fgRgb565, bgRgb565)

@@ -5,17 +5,29 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.app.SearchManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.lovebot.connect.audio.UniversalAudioCaptureManager
+import com.lovebot.connect.notifications.LoveBotNotificationManager
+import com.lovebot.connect.notifications.NotificationCategory
+import com.lovebot.connect.reminders.ReminderRepository
+import com.lovebot.connect.reminders.formatDisplayTime
+import com.lovebot.connect.reminders.formatTodayDate
+import com.lovebot.connect.service.NashaRelayService
 import com.lovebot.connect.assistant.control.AndroidWhatsAppMessageSender
 import com.lovebot.connect.assistant.control.ControlManagerRepository
 import com.lovebot.connect.assistant.control.RecipientPermissionDecision
@@ -56,7 +68,10 @@ class AndroidDeviceActionExecutor(
             "make_call" -> executeMakeCall(action)
             "send_sms" -> executeSendSms(action)
             "send_whatsapp" -> executeSendWhatsApp(action)
+            "create_reminder", "set_reminder" -> executeCreateReminder(action)
             "create_calendar_event" -> executeCreateCalendarEvent(action)
+            "play_spotify", "play_music", "play_song" -> executePlaySpotify(action)
+            "media_control" -> executeMediaControl(action)
             "open_app" -> executeOpenApp(action)
             "toggle_flashlight" -> executeToggleFlashlight(action)
             "open_wifi_settings" -> executeOpenWifiSettings()
@@ -206,6 +221,131 @@ class AndroidDeviceActionExecutor(
                 }
             }
         }
+    }
+
+    private fun executeCreateReminder(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val cal = Calendar.getInstance()
+        val parsedDate = action.date?.split("-")?.takeIf { it.size == 3 }?.mapNotNull { it.toIntOrNull() }
+        if (parsedDate != null && parsedDate.size == 3) {
+            cal.set(Calendar.YEAR, parsedDate[0])
+            cal.set(Calendar.MONTH, (parsedDate[1] - 1).coerceIn(0, 11))
+            cal.set(Calendar.DAY_OF_MONTH, parsedDate[2].coerceIn(1, 31))
+        }
+        val parsedTime = action.time?.split(":")?.takeIf { it.size >= 2 }?.mapNotNull { it.toIntOrNull() }
+        if (parsedTime != null && parsedTime.size >= 2) {
+            cal.set(Calendar.HOUR_OF_DAY, parsedTime[0].coerceIn(0, 23))
+            cal.set(Calendar.MINUTE, parsedTime[1].coerceIn(0, 59))
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+        } else if (action.hour != null) {
+            cal.set(Calendar.HOUR_OF_DAY, action.hour.coerceIn(0, 23))
+            cal.set(Calendar.MINUTE, (action.minute ?: 0).coerceIn(0, 59))
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+        } else {
+            cal.add(Calendar.MINUTE, 15)
+        }
+
+        val label = action.label?.trim().takeUnless { it.isNullOrEmpty() } ?: "Reminder"
+        val dateStr = formatTodayDate(cal.timeInMillis)
+        val timeStr = formatDisplayTime(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
+        val repo = ReminderRepository.getInstance(context)
+        repo.addReminder(
+            title = label,
+            date = dateStr,
+            time = timeStr,
+            source = "voice",
+            triggerAtEpochMs = cal.timeInMillis
+        )
+        return DeviceActionExecutionResult.Executed(
+            "Reminder saved for $dateStr at $timeStr: $label"
+        )
+    }
+
+    private fun executePlaySpotify(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val rawQuery = action.query?.trim()
+            .takeUnless { it.isNullOrEmpty() }
+            ?: listOfNotNull(action.title, action.artist).joinToString(" ").trim()
+        if (rawQuery.isEmpty()) {
+            return DeviceActionExecutionResult.Failed("Please tell me which song to play on Spotify.")
+        }
+
+        val pm = context.packageManager
+        val spotifyInstalled = pm.getLaunchIntentForPackage("com.spotify.music") != null
+        if (!spotifyInstalled) {
+            return DeviceActionExecutionResult.Failed("Spotify is not installed on this phone.")
+        }
+
+        // Prefer direct Spotify play-from-search intent so Spotify opens and starts playing
+        val playIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+            setPackage("com.spotify.music")
+            putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+            putExtra(SearchManager.QUERY, rawQuery)
+            action.title?.let { putExtra(MediaStore.EXTRA_MEDIA_TITLE, it) }
+            action.artist?.let { putExtra(MediaStore.EXTRA_MEDIA_ARTIST, it) }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val fallbackSearch = Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:${Uri.encode(rawQuery)}")).apply {
+            setPackage("com.spotify.music")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        val target = if (canResolve(playIntent)) playIntent else fallbackSearch
+        val started = launchActivitySafely(target, "Unable to open Spotify.")
+        if (started is DeviceActionExecutionResult.Failed) {
+            // Android 10+ background launch restriction fallback: high-priority notification tap
+            LoveBotNotificationManager.showNotification(
+                context = context,
+                title = "Play on Spotify",
+                body = "Tap to play \"$rawQuery\" on your LoveBot speaker",
+                category = NotificationCategory.GENERAL,
+                urgent = true
+            )
+            return DeviceActionExecutionResult.Failed(
+                "Please allow 'Display over other apps' or tap the notification to open Spotify."
+            )
+        }
+
+        // Mirror track intent onto ESP32-S3 display
+        NashaRelayService.sendMediaControl(
+            action = "play",
+            track = action.title ?: rawQuery,
+            artist = action.artist.orEmpty()
+        )
+
+        val streamActive = UniversalAudioCaptureManager.state.value.isStreamingActive
+        val feedback = if (streamActive) {
+            "Playing $rawQuery on Spotify through your LoveBot speaker."
+        } else {
+            LoveBotNotificationManager.showNotification(
+                context = context,
+                title = "Route Spotify to LoveBot",
+                body = "Open LoveBot → Spotify and tap Start Streaming once to send sound to the bot speaker.",
+                category = NotificationCategory.GENERAL,
+                urgent = true
+            )
+            "Opened $rawQuery on Spotify. Tap Start Streaming in the Spotify screen once to route audio to the bot speaker."
+        }
+        return DeviceActionExecutionResult.Executed(feedback)
+    }
+
+    private fun executeMediaControl(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val cmd = action.mediaAction?.lowercase(Locale.US)?.trim().orEmpty()
+        val keyCode = when (cmd) {
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "play", "resume" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
+            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "prev", "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        }
+        val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return DeviceActionExecutionResult.Failed("Audio service unavailable.")
+        val now = SystemClock.uptimeMillis()
+        audioMgr.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        audioMgr.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+        NashaRelayService.sendMediaControl(action = cmd.ifBlank { "toggle" })
+        return DeviceActionExecutionResult.Executed("Done.")
     }
 
     private fun executeCreateCalendarEvent(action: DeviceActionCommand): DeviceActionExecutionResult {

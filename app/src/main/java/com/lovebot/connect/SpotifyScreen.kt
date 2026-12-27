@@ -346,6 +346,65 @@ fun SpotifyScreen(
 
         if (!isReceiverTestMode) {
         // ------------------------------------------------------------------
+        // SECTION 0: VOICE SPOTIFY -> BOT SPEAKER READINESS
+        // ------------------------------------------------------------------
+        val spotifyInstalled = remember(context) {
+            context.packageManager.getLaunchIntentForPackage("com.spotify.music") != null
+        }
+        val canDrawOverlays = remember {
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+        }
+        Card(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = cardBg),
+            border = BorderStroke(
+                1.dp,
+                if (spotifyInstalled && state.isStreamingActive) StreamGreen else borderColor
+            )
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Voice Spotify → Bot Speaker",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = textColor
+                )
+                Text(
+                    text = "Say \"Nasha, play <song> on Spotify\". Spotify opens & plays on your phone while audio streams to the ESP32-S3 speaker.",
+                    fontSize = 11.sp,
+                    color = subtitleColor,
+                    lineHeight = 15.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    AssistChip(
+                        onClick = {},
+                        label = { Text(if (spotifyInstalled) "Spotify ✓" else "Install Spotify", fontSize = 10.sp) }
+                    )
+                    AssistChip(
+                        onClick = { if (!state.isStreamingActive) onStartStreamingClick() },
+                        label = { Text(if (state.isStreamingActive) "Audio Armed ✓" else "Arm Audio", fontSize = 10.sp) }
+                    )
+                    if (!canDrawOverlays && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        AssistChip(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                    )
+                                }
+                            },
+                            label = { Text("Allow BG Launch", fontSize = 10.sp) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
         // SECTION 1: AUDIO SOURCE
         // ------------------------------------------------------------------
         Card(

@@ -785,7 +785,9 @@ class LoveBotLogicTest {
         start.short                             // totalChunks
         assertEquals(1.toByte(), start.get())   // displayTech = 1 (OLED)
         assertEquals(0.toByte(), start.get())   // pixelFormat = 0 (Monochrome)
-        assertEquals(1.toByte(), start.get())   // loop flag = 1
+        val flags = start.get().toInt() and 0xFF
+        assertEquals(1, flags and 0x01)         // loop flag = bit 0
+        assertEquals(0x02, flags and 0x02)      // trailing monoFg/monoBg RGB565 = bit 1
 
         // Also check CodeTab filtering (only Arduino C++ TFT or Arduino C++ SSD1306 OLED)
         val oledTabs = CodeTab.availableFor(DisplayTech.OLED_MONO)

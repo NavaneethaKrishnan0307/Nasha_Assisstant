@@ -1,4 +1,3 @@
-
 package com.lovebot.connect
 
 import android.Manifest
@@ -7,13 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -23,7 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -36,10 +34,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -47,33 +41,27 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lovebot.connect.network.WifiProvisioningClient
+import com.lovebot.connect.service.NashaRelayService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.random.Random
 
 private val LovePurple = Color(0xFF8052B8)
 private val LightPurpleBack = Color(0xFFA78BFA)
 private val LoveDark = Color(0xFF25183D)
 private val LoveGreen = Color(0xFF20A45A)
 private val InactiveGrey = Color(0xFFB8B2C1)
+private val WarningAmber = Color(0xFFE69A00)
 
 data class WifiNetworkUi(
     val ssid: String,
     val level: Int,
     val isSecured: Boolean,
-    val capabilities: String = ""
-)
-
-private fun generateMockNearbyNetworks(): List<WifiNetworkUi> {
-    val jitter = Random.nextInt(-3, 4)
-    return listOf(
-        WifiNetworkUi("LoveBot_Direct_5G", -48 + jitter, isSecured = true),
-        WifiNetworkUi("Home_WiFi_5G", -55 + jitter, isSecured = true),
-        WifiNetworkUi("LoveBot_Setup_Hotspot", -59 + jitter, isSecured = false),
-        WifiNetworkUi("SweetHome_Mesh_2.4G", -66 + jitter, isSecured = true),
-        WifiNetworkUi("Office_Guest_HighSpeed", -73 + jitter, isSecured = false),
-        WifiNetworkUi("Neighbor_Fiber_Ultra", -82 + jitter, isSecured = true)
-    ).sortedByDescending { it.level }
+    val capabilities: String = "",
+    val frequencyMhz: Int = 2412
+) {
+    val is5Ghz: Boolean get() = frequencyMhz >= 4900
 }
 
 @Composable
@@ -84,448 +72,379 @@ fun WiFiSetupScreen(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE) }
+    val relayState by NashaRelayService.uiState.collectAsStateWithLifecycle()
 
     val wifiManager = remember {
-        context.applicationContext.getSystemService(
-            Context.WIFI_SERVICE
-        ) as WifiManager
+        context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
     }
 
-    // Theme colours
-    val screenTop =
-        if (isDarkMode) Color(0xFF171020) else Color(0xFFF6EEFF)
+    val screenTop = if (isDarkMode) Color(0xFF171020) else Color(0xFFF6EEFF)
+    val screenMiddle = if (isDarkMode) Color(0xFF241832) else Color(0xFFF0E5FF)
+    val screenBottom = if (isDarkMode) Color(0xFF1C1428) else Color(0xFFFAF7FF)
+    val cardColor = if (isDarkMode) Color(0xFF30243D) else Color.White
+    val primaryText = if (isDarkMode) Color(0xFFF5EDFF) else LoveDark
+    val secondaryText = if (isDarkMode) Color(0xFFD0C1E0) else Color(0xFF594B70)
+    val fieldBorder = if (isDarkMode) Color(0xFF665477) else Color(0xFFD7C5EF)
 
-    val screenMiddle =
-        if (isDarkMode) Color(0xFF241832) else Color(0xFFF0E5FF)
-
-    val screenBottom =
-        if (isDarkMode) Color(0xFF1C1428) else Color(0xFFFAF7FF)
-
-    val cardColor =
-        if (isDarkMode) Color(0xFF30243D) else Color.White
-
-    val primaryText =
-        if (isDarkMode) Color(0xFFF5EDFF) else LoveDark
-
-    val secondaryText =
-        if (isDarkMode) Color(0xFFD0C1E0) else Color(0xFF594B70)
-
-    val fieldBorder =
-        if (isDarkMode) Color(0xFF665477) else Color(0xFFD7C5EF)
-
-    var networks by remember {
-        mutableStateOf<List<WifiNetworkUi>>(emptyList())
+    val defaultHost = remember(relayState.telemetry.ip) {
+        relayState.telemetry.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
+            ?: prefs.getString("esp_ip_address", null)?.takeIf { it.isNotBlank() }
+            ?: WifiProvisioningClient.DEFAULT_SOFTAP_HOST
     }
 
-    var selectedNetwork by remember {
-        mutableStateOf<String?>(null)
-    }
+    var botHost by remember(defaultHost) { mutableStateOf(defaultHost) }
+    var networks by remember { mutableStateOf<List<WifiNetworkUi>>(emptyList()) }
+    var selectedNetwork by remember { mutableStateOf<WifiNetworkUi?>(null) }
+    var networkName by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var scanning by remember { mutableStateOf(false) }
+    var provisioning by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf("") }
+    var scanSourceLabel by remember { mutableStateOf("") }
 
-    var networkName by remember {
-        mutableStateOf("")
-    }
-
-    var password by remember {
-        mutableStateOf("")
-    }
-
-    var passwordVisible by remember {
-        mutableStateOf(false)
-    }
-
-    var scanning by remember {
-        mutableStateOf(false)
-    }
-
-    var statusMessage by remember {
-        mutableStateOf("")
-    }
-
-    // Read available Wi-Fi networks
-    fun readScanResults() {
+    fun readPhoneScanResults() {
         try {
+            @Suppress("DEPRECATION")
             val realList = wifiManager.scanResults
-                .filter {
-                    it.SSID.isNotBlank() &&
-                            it.SSID != "<unknown ssid>"
-                }
+                .filter { it.SSID.isNotBlank() && it.SSID != "<unknown ssid>" }
                 .distinctBy { it.SSID }
                 .map { result ->
                     val caps = result.capabilities.uppercase()
-                    val isSecured = caps.contains("WPA") ||
-                            caps.contains("WEP") ||
-                            caps.contains("SAE") ||
-                            caps.contains("EAP")
+                    val isSecured = caps.contains("WPA") || caps.contains("WEP") ||
+                        caps.contains("SAE") || caps.contains("EAP")
                     WifiNetworkUi(
                         ssid = result.SSID,
                         level = result.level,
                         isSecured = isSecured,
-                        capabilities = result.capabilities
+                        capabilities = result.capabilities,
+                        frequencyMhz = result.frequency
                     )
                 }
-                .sortedByDescending { it.level }
+                .sortedWith(compareBy<WifiNetworkUi>({ it.is5Ghz }, { -it.level }))
 
-            if (realList.isNotEmpty()) {
-                networks = realList
-                statusMessage = "Found ${realList.size} nearby Wi-Fi networks"
+            networks = realList
+            scanSourceLabel = "Phone Wi-Fi scan"
+            statusMessage = if (realList.isNotEmpty()) {
+                val c24 = realList.count { !it.is5Ghz }
+                "Found ${realList.size} network(s) ($c24 compatible 2.4 GHz)"
             } else {
-                // When system throttles or in emulator without live Wi-Fi hardware
-                networks = generateMockNearbyNetworks()
-                statusMessage = "Discovered nearby Wi-Fi networks"
+                "No networks returned (Android may throttle scans). Enter SSID manually or scan from bot."
             }
-        } catch (e: SecurityException) {
-            networks = generateMockNearbyNetworks()
-            statusMessage = "Discovered nearby Wi-Fi networks"
+        } catch (_: SecurityException) {
+            networks = emptyList()
+            statusMessage = "Location permission is required to scan nearby Wi-Fi networks."
         } finally {
             scanning = false
         }
     }
 
-    // Start Wi-Fi scanning - executes every time user taps scan
-    fun startWifiScan() {
-        val fineGranted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (!fineGranted) {
-            scanning = false
-            statusMessage = "Please allow Location permission to scan Wi-Fi."
-            return
-        }
-
-        if (!wifiManager.isWifiEnabled) {
-            scanning = false
-            statusMessage = "Please turn on Wi-Fi on your phone."
-            networks = generateMockNearbyNetworks()
-            Toast.makeText(context, "Turn on Wi-Fi to scan nearby networks", Toast.LENGTH_SHORT).show()
-            return
-        }
-
+    fun startScan(preferBot: Boolean = false) {
         scanning = true
-        statusMessage = "Scanning for nearby Wi-Fi networks..."
-
+        statusMessage = if (preferBot) "Asking ESP32-S3 at $botHost to scan 2.4 GHz..." else "Scanning nearby Wi-Fi..."
         coroutineScope.launch {
+            if (preferBot) {
+                val botRes = WifiProvisioningClient.scanNetworks(botHost)
+                if (botRes.isSuccess) {
+                    val list = botRes.getOrDefault(emptyList()).map {
+                        WifiNetworkUi(
+                            ssid = it.ssid,
+                            level = it.rssi,
+                            isSecured = it.isSecured,
+                            frequencyMhz = 2412
+                        )
+                    }
+                    networks = list
+                    scanSourceLabel = "ESP32-S3 2.4 GHz scan"
+                    statusMessage = "Bot found ${list.size} compatible 2.4 GHz network(s)."
+                    scanning = false
+                    return@launch
+                } else {
+                    statusMessage = "Bot scan unreachable (${botRes.exceptionOrNull()?.message}). Trying phone scan..."
+                }
+            }
+
+            val fineGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!fineGranted) {
+                scanning = false
+                statusMessage = "Allow Location permission to scan Wi-Fi, or type SSID manually."
+                return@launch
+            }
+            if (!wifiManager.isWifiEnabled) {
+                scanning = false
+                statusMessage = "Turn on Wi-Fi on your phone to scan nearby networks."
+                return@launch
+            }
             try {
+                @Suppress("DEPRECATION")
                 wifiManager.startScan()
             } catch (_: Exception) {}
-
-            // Realistic scan duration for visible feedback every time
             delay(1200)
-            readScanResults()
+            readPhoneScanResults()
         }
     }
 
-    // Request location permissions
-    val permissionLauncher =
-        rememberLauncherForActivityResult(
-            ActivityResultContracts.RequestMultiplePermissions()
-        ) { permissions ->
-
-            val fineGranted =
-                permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true
-
-            if (fineGranted) {
-                startWifiScan()
-            } else {
-                scanning = false
-                statusMessage =
-                    "Location permission is required to scan nearby Wi-Fi networks."
-                networks = generateMockNearbyNetworks()
-            }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        if (permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true) {
+            startScan(preferBot = false)
+        } else {
+            scanning = false
+            statusMessage = "Location permission denied. You can still type the 2.4 GHz SSID manually."
         }
+    }
 
-    // Receive scan results
     DisposableEffect(wifiManager) {
-
         val receiver = object : BroadcastReceiver() {
-
-            override fun onReceive(
-                context: Context?,
-                intent: Intent?
-            ) {
-                if (
-                    intent?.action ==
-                    WifiManager.SCAN_RESULTS_AVAILABLE_ACTION
-                ) {
-                    readScanResults()
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == WifiManager.SCAN_RESULTS_AVAILABLE_ACTION) {
+                    readPhoneScanResults()
                 }
             }
         }
-
         ContextCompat.registerReceiver(
             context,
             receiver,
-            IntentFilter(
-                WifiManager.SCAN_RESULTS_AVAILABLE_ACTION
-            ),
+            IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
-
-        onDispose {
-            context.unregisterReceiver(receiver)
-        }
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    // Initial scan and permission request
     LaunchedEffect(Unit) {
-
         val fineGranted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
-
         if (fineGranted) {
-            startWifiScan()
+            startScan(preferBot = true)
         } else {
             permissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                )
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             )
         }
     }
 
-    // Main screen
+    fun sendCredentialsToBot() {
+        val ssid = networkName.trim()
+        if (ssid.isEmpty()) {
+            statusMessage = "Please enter a 2.4 GHz Wi-Fi network name (SSID)."
+            return
+        }
+        if (selectedNetwork?.is5Ghz == true) {
+            statusMessage = "Warning: ESP32-S3 supports 2.4 GHz Wi-Fi only. Choose a 2.4 GHz network."
+            Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+            return
+        }
+        val requiresPass = selectedNetwork?.isSecured ?: false
+        if (requiresPass && password.isEmpty()) {
+            statusMessage = "This network is secured — enter its Wi-Fi password."
+            return
+        }
+
+        provisioning = true
+        statusMessage = "Sending Wi-Fi credentials to LoveBot..."
+        coroutineScope.launch {
+            // 1) Try direct HTTP provisioning (SoftAP 192.168.4.1 or LAN IP)
+            val httpRes = WifiProvisioningClient.provision(botHost, ssid, password)
+            if (httpRes.isSuccess) {
+                statusMessage = "Credentials sent! Checking bot connection..."
+                var finalIp = ""
+                var connected = false
+                repeat(6) {
+                    delay(2000)
+                    val st = WifiProvisioningClient.getStatus(botHost)
+                    if (st.reachable && st.connected) {
+                        connected = true
+                        finalIp = st.ip
+                        return@repeat
+                    }
+                }
+                if (connected) {
+                    if (finalIp.isNotBlank()) {
+                        prefs.edit().putString("esp_ip_address", finalIp).apply()
+                    }
+                    statusMessage = "Connected to $ssid${if (finalIp.isNotBlank()) " ($finalIp)" else ""}!"
+                } else {
+                    statusMessage = "Saved on ESP32-S3. Bot is connecting to $ssid (check TFT/Dashboard)."
+                }
+                Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+                provisioning = false
+                return@launch
+            }
+
+            // 2) Fallback: send over active Nasha v1 Relay if bot is online remotely
+            if (relayState.peerOnline && NashaRelayService.sendWifiProvision(ssid, password)) {
+                statusMessage = "Sent Wi-Fi update via Nasha Relay. Waiting for bot to switch to $ssid..."
+                Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+            } else {
+                statusMessage = "Could not reach ESP32-S3 at $botHost. Join 'Nasha_Setup_AP' (192.168.4.1) or connect the Relay first."
+                Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+            }
+            provisioning = false
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        screenTop,
-                        screenMiddle,
-                        screenBottom
-                    )
-                )
-            )
+            .background(Brush.verticalGradient(colors = listOf(screenTop, screenMiddle, screenBottom)))
             .statusBarsPadding()
             .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
             .padding(bottom = 24.dp)
     ) {
-
         // HEADER
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 18.dp, bottom = 28.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-
-                IconButton(
-                    onClick = onBackClick
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                        tint = LightPurpleBack,
-                        modifier = Modifier.size(26.dp)
-                    )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBackClick) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = LightPurpleBack, modifier = Modifier.size(26.dp))
                 }
-
-                Text(
-                    text = "Wi-Fi Setup",
-                    fontSize = 27.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = primaryText
-                )
+                Column {
+                    Text("Wi-Fi Setup", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = primaryText)
+                    Text("2.4 GHz provisioning for ESP32-S3", fontSize = 11.sp, color = secondaryText)
+                }
             }
 
             Surface(
                 shape = CircleShape,
-                color = if (isAuthenticated) {
-                    if (isDarkMode) Color(0xFF244632)
-                    else Color(0xFFDDF5E5)
+                color = if (relayState.peerOnline || isAuthenticated) {
+                    if (isDarkMode) Color(0xFF244632) else Color(0xFFDDF5E5)
                 } else {
-                    if (isDarkMode) Color(0xFF3B3045)
-                    else Color(0xFFEDE9F1)
+                    if (isDarkMode) Color(0xFF3B3045) else Color(0xFFEDE9F1)
                 }
             ) {
-
                 Row(
-                    modifier = Modifier.padding(
-                        horizontal = 14.dp,
-                        vertical = 10.dp
-                    ),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-
                     Icon(
-                        Icons.Default.Settings,
-                        contentDescription = "Setup",
-                        tint = if (isAuthenticated) {
-                            LoveGreen
-                        } else {
-                            Color(0xFF918A9A)
-                        },
-                        modifier = Modifier.size(19.dp)
+                        imageVector = if (relayState.peerOnline) Icons.Default.CheckCircle else Icons.Default.Settings,
+                        contentDescription = null,
+                        tint = if (relayState.peerOnline) LoveGreen else Color(0xFF918A9A),
+                        modifier = Modifier.size(16.dp)
                     )
-
                     Text(
-                        text = "Setup",
-                        color = if (isAuthenticated) {
-                            Color(0xFF20A45A)
-                        } else {
-                            if (isDarkMode) Color.LightGray
-                            else Color(0xFF918A9A)
-                        },
+                        text = if (relayState.peerOnline) "Bot Online" else "Setup Mode",
+                        fontSize = 11.sp,
+                        color = if (relayState.peerOnline) LoveGreen else secondaryText,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
             }
         }
 
-        // AVAILABLE NETWORKS
-        Text(
-            text = "Available Wi-Fi networks",
-            fontSize = 23.sp,
-            fontWeight = FontWeight.Bold,
-            color = primaryText
-        )
+        // BOT HOST / SOFTAP TARGET
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            color = cardColor,
+            border = BorderStroke(1.dp, fieldBorder)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Router, contentDescription = null, tint = LovePurple, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("ESP32-S3 Address (SoftAP or LAN)", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = primaryText)
+                }
+                OutlinedTextField(
+                    value = botHost,
+                    onValueChange = { botHost = it.trim() },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("192.168.4.1 (Nasha_Setup_AP)") },
+                    shape = RoundedCornerShape(14.dp)
+                )
+                Text(
+                    text = "Tip: If bot isn't on Wi-Fi yet, connect your phone to 'Nasha_Setup_AP' and keep 192.168.4.1.",
+                    fontSize = 11.sp,
+                    color = secondaryText
+                )
+            }
+        }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(18.dp))
 
+        // SCAN HEADER
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-
-            Text(
-                text = "Nearby networks",
-                fontSize = 17.sp,
-                color = primaryText
-            )
-
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable {
-
-                        val fineGranted = ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.ACCESS_FINE_LOCATION
-                        ) == PackageManager.PERMISSION_GRANTED
-
-                        if (fineGranted) {
-                            startWifiScan()
-                        } else {
-                            permissionLauncher.launch(
-                                arrayOf(
-                                    Manifest.permission.ACCESS_FINE_LOCATION,
-                                    Manifest.permission.ACCESS_COARSE_LOCATION
-                                )
-                            )
-                        }
-                    }
-                    .padding(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-
-                Text(
-                    text = if (scanning) "Scanning..." else "Scan again",
-                    color = if (isDarkMode) {
-                        Color(0xFFD4B8F5)
+            Column {
+                Text("Nearby Networks", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = primaryText)
+                if (scanSourceLabel.isNotBlank()) {
+                    Text(scanSourceLabel, fontSize = 11.sp, color = secondaryText)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(enabled = !scanning, onClick = { startScan(preferBot = true) }) {
+                    Text("Scan Bot", color = LovePurple, fontWeight = FontWeight.SemiBold)
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = !scanning) { startScan(preferBot = false) }
+                        .padding(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (scanning) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), color = LovePurple, strokeWidth = 2.dp)
                     } else {
-                        LovePurple
-                    },
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                if (scanning) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        color = LovePurple,
-                        strokeWidth = 2.dp
-                    )
-                } else {
-                    Text(
-                        text = "↻",
-                        fontSize = 25.sp,
-                        color = LovePurple
-                    )
+                        Text("↻ Scan", color = LovePurple, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
 
-        // NETWORK LIST
         if (networks.isEmpty()) {
-
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                color = cardColor.copy(alpha = 0.92f)
-            ) {
-
-                Column(
-                    modifier = Modifier.padding(22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-
+            Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), color = cardColor) {
+                Column(modifier = Modifier.padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = if (scanning) {
-                            "Searching for nearby networks..."
-                        } else {
-                            "No networks found yet"
-                        },
+                        text = if (scanning) "Searching for real nearby networks..." else "No real Wi-Fi networks scanned yet",
                         color = primaryText,
                         fontWeight = FontWeight.Medium
                     )
-
-                    Spacer(Modifier.height(5.dp))
-
+                    Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Tap Scan again to search for Wi-Fi networks.",
+                        text = "Tap 'Scan Bot' while on Nasha_Setup_AP, or type your 2.4 GHz SSID below.",
                         color = secondaryText,
-                        fontSize = 13.sp
+                        fontSize = 12.sp
                     )
                 }
             }
-
         } else {
-
             networks.forEach { network ->
-
                 WiFiNetworkRow(
-                    networkName = network.ssid,
-                    signalLevel = getSignalLevel(network.level),
-                    selected = selectedNetwork == network.ssid,
-                    isSecured = network.isSecured,
+                    network = network,
+                    selected = selectedNetwork?.ssid == network.ssid,
                     isDarkMode = isDarkMode,
                     onClick = {
-                        selectedNetwork = network.ssid
+                        selectedNetwork = network
                         networkName = network.ssid
-                        statusMessage = ""
+                        statusMessage = if (network.is5Ghz) {
+                            "Note: ${network.ssid} is 5 GHz — ESP32-S3 only connects to 2.4 GHz."
+                        } else ""
                     }
                 )
-
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
             }
         }
 
-        Spacer(Modifier.height(24.dp))
-
-        // SELECTED NETWORK
-        Text(
-            text = "Selected network",
-            fontSize = 21.sp,
-            fontWeight = FontWeight.Bold,
-            color = primaryText
-        )
-
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(20.dp))
 
         OutlinedTextField(
             value = networkName,
@@ -534,83 +453,34 @@ fun WiFiSetupScreen(
                 selectedNetwork = null
             },
             modifier = Modifier.fillMaxWidth(),
-            label = {
-                Text("Wi-Fi network name (SSID)")
-            },
-            placeholder = {
-                Text("Enter Wi-Fi network name")
-            },
-            shape = RoundedCornerShape(22.dp),
+            label = { Text("Wi-Fi network name (2.4 GHz SSID)") },
+            shape = RoundedCornerShape(18.dp),
             singleLine = true,
             colors = OutlinedTextFieldDefaults.colors(
                 focusedTextColor = primaryText,
                 unfocusedTextColor = primaryText,
-                focusedPlaceholderColor = InactiveGrey,
-                unfocusedPlaceholderColor = InactiveGrey,
-                focusedLabelColor = LovePurple,
-                unfocusedLabelColor = secondaryText,
                 focusedBorderColor = LovePurple,
                 unfocusedBorderColor = fieldBorder,
-                cursorColor = LovePurple,
                 focusedContainerColor = cardColor,
                 unfocusedContainerColor = cardColor
             )
         )
 
-        Spacer(Modifier.height(7.dp))
-
-        Text(
-            text = "Automatically filled when a network is selected. You can edit it manually.",
-            fontSize = 12.sp,
-            color = secondaryText,
-            modifier = Modifier.padding(horizontal = 5.dp)
-        )
-
-        Spacer(Modifier.height(24.dp))
-
-        // PASSWORD
-        Text(
-            text = "Wi-Fi password",
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            color = primaryText
-        )
-
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
 
         OutlinedTextField(
             value = password,
-            onValueChange = {
-                password = it
-            },
+            onValueChange = { password = it },
             modifier = Modifier.fillMaxWidth(),
-            label = {
-                Text("Wi-Fi password")
-            },
-            placeholder = {
-                Text("Enter Wi-Fi password")
-            },
-            shape = RoundedCornerShape(22.dp),
+            label = { Text("Wi-Fi password (blank for open network)") },
+            shape = RoundedCornerShape(18.dp),
             singleLine = true,
-            visualTransformation = if (passwordVisible) {
-                VisualTransformation.None
-            } else {
-                PasswordVisualTransformation()
-            },
+            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
             trailingIcon = {
-
-                IconButton(
-                    onClick = {
-                        passwordVisible = !passwordVisible
-                    }
-                ) {
+                IconButton(onClick = { passwordVisible = !passwordVisible }) {
                     Icon(
-                        imageVector = if (passwordVisible) {
-                            Icons.Default.Visibility
-                        } else {
-                            Icons.Default.VisibilityOff
-                        },
-                        contentDescription = "Show or hide password",
+                        imageVector = if (passwordVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                        contentDescription = "Toggle password visibility",
                         tint = LovePurple
                     )
                 }
@@ -618,245 +488,93 @@ fun WiFiSetupScreen(
             colors = OutlinedTextFieldDefaults.colors(
                 focusedTextColor = primaryText,
                 unfocusedTextColor = primaryText,
-                focusedPlaceholderColor = InactiveGrey,
-                unfocusedPlaceholderColor = InactiveGrey,
-                focusedLabelColor = LovePurple,
-                unfocusedLabelColor = secondaryText,
                 focusedBorderColor = LovePurple,
                 unfocusedBorderColor = fieldBorder,
-                cursorColor = LovePurple,
                 focusedContainerColor = cardColor,
                 unfocusedContainerColor = cardColor
             )
         )
 
-        Spacer(Modifier.height(26.dp))
+        Spacer(Modifier.height(20.dp))
 
-        // CONNECT BUTTON
         Button(
-            onClick = {
-
-                statusMessage = when {
-
-                    networkName.isBlank() -> {
-                        "Please enter a Wi-Fi network name."
-                    }
-
-                    password.isBlank() -> {
-                        "Please enter the Wi-Fi password."
-                    }
-
-                    !isAuthenticated -> {
-                        "LoveBot hardware is not connected yet. Setup details are ready."
-                    }
-
-                    else -> {
-                        "Details are ready. Waiting for LoveBot Wi-Fi provisioning."
-                    }
-                }
-
-                Toast.makeText(
-                    context,
-                    statusMessage,
-                    Toast.LENGTH_LONG
-                ).show()
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(62.dp),
-            shape = RoundedCornerShape(30.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = LovePurple
-            )
+            enabled = !provisioning,
+            onClick = { sendCredentialsToBot() },
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+            shape = RoundedCornerShape(28.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = LovePurple)
         ) {
-
-            Text(
-                text = "Connect LoveBot",
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
-            )
+            if (provisioning) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text("Provisioning LoveBot...", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            } else {
+                Text("Connect LoveBot", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            }
         }
 
         if (statusMessage.isNotBlank()) {
-
             Spacer(Modifier.height(12.dp))
-
-            Text(
-                text = statusMessage,
-                color = secondaryText,
-                fontSize = 13.sp,
-                modifier = Modifier.fillMaxWidth()
-            )
+            Text(text = statusMessage, color = secondaryText, fontSize = 13.sp, modifier = Modifier.fillMaxWidth())
         }
 
-        Spacer(Modifier.height(17.dp))
-
-        // SECURITY NOTE
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-
+        if (!relayState.wifiProvisionStatus.isNullOrBlank()) {
+            Spacer(Modifier.height(6.dp))
             Text(
-                text = "🔒",
-                fontSize = 17.sp
-            )
-
-            Spacer(Modifier.width(8.dp))
-
-            Text(
-                text = "Your Wi-Fi password will be sent securely to LoveBot",
+                text = "Bot reported: ${relayState.wifiProvisionStatus}",
+                color = LoveGreen,
                 fontSize = 12.sp,
-                color = secondaryText
+                fontWeight = FontWeight.Medium
             )
         }
     }
 }
 
-
-// NETWORK ROW
 @Composable
-fun WiFiNetworkRow(
-    networkName: String,
-    signalLevel: Int,
+private fun WiFiNetworkRow(
+    network: WifiNetworkUi,
     selected: Boolean,
-    isSecured: Boolean,
     isDarkMode: Boolean,
     onClick: () -> Unit
 ) {
-
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        shape = RoundedCornerShape(18.dp),
         color = when {
             selected && isDarkMode -> Color(0xFF49345F)
             selected -> Color(0xFFE8D9FA)
             isDarkMode -> Color(0xFF30243D)
             else -> Color.White.copy(alpha = 0.92f)
         },
-        border = if (selected) {
-            BorderStroke(
-                1.5.dp,
-                LovePurple
-            )
-        } else {
-            null
-        }
+        border = if (selected) BorderStroke(1.5.dp, LovePurple) else null
     ) {
-
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(
-                    horizontal = 20.dp,
-                    vertical = 17.dp
-                ),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-
-            Text(
-                text = networkName,
-                fontSize = 17.sp,
-                color = if (isDarkMode) Color.White else LoveDark,
-                fontWeight = FontWeight.Medium
-            )
-
-            Spacer(Modifier.weight(1f))
-
-            // Wi-Fi symbol with lock overlay matching user's image
-            Icon(
-                imageVector = if (isSecured) Icons.Filled.WifiLock else Icons.Filled.Wifi,
-                contentDescription = if (isSecured) "Secured Wi-Fi" else "Open Wi-Fi",
-                tint = if (isDarkMode) Color.White else LoveDark,
-                modifier = Modifier.size(26.dp)
-            )
-        }
-    }
-}
-
-
-// CURVED WI-FI SIGNAL INDICATOR
-@Composable
-fun WiFiSignalArcs(level: Int) {
-
-    val activeColor = LoveGreen
-    val inactiveColor = InactiveGrey
-
-    Canvas(
-        modifier = Modifier.size(
-            width = 42.dp,
-            height = 32.dp
-        )
-    ) {
-
-        val strokeWidth = 2.8.dp.toPx()
-        val centerX = size.width / 2
-
-        val arcs = listOf(
-            Triple(3f, 12f, 39f),
-            Triple(9f, 18f, 33f),
-            Triple(15f, 24f, 27f)
-        )
-
-        arcs.forEachIndexed { index, arc ->
-
-            val path = Path().apply {
-
-                moveTo(
-                    arc.first.dp.toPx(),
-                    arc.second.dp.toPx()
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = network.ssid,
+                    fontSize = 15.sp,
+                    color = if (isDarkMode) Color.White else LoveDark,
+                    fontWeight = FontWeight.Medium
                 )
-
-                quadraticTo(
-                    centerX,
-                    (arc.second - 15f + index * 2f).dp.toPx(),
-                    arc.third.dp.toPx(),
-                    arc.second.dp.toPx()
+                Text(
+                    text = if (network.is5Ghz) {
+                        "5 GHz • Not supported by ESP32-S3"
+                    } else {
+                        "2.4 GHz • ${network.level} dBm"
+                    },
+                    fontSize = 11.sp,
+                    color = if (network.is5Ghz) WarningAmber else InactiveGrey
                 )
             }
-
-            drawPath(
-                path = path,
-                color = if (level >= 3 - index) {
-                    activeColor
-                } else {
-                    inactiveColor
-                },
-                style = Stroke(
-                    width = strokeWidth,
-                    cap = StrokeCap.Round
-                )
+            Icon(
+                imageVector = if (network.isSecured) Icons.Filled.WifiLock else Icons.Filled.Wifi,
+                contentDescription = if (network.isSecured) "Secured" else "Open",
+                tint = if (network.is5Ghz) WarningAmber else (if (isDarkMode) Color.White else LoveDark),
+                modifier = Modifier.size(22.dp)
             )
         }
-
-        // Central Wi-Fi dot
-        drawCircle(
-            color = if (level >= 1) {
-                activeColor
-            } else {
-                inactiveColor
-            },
-            radius = 2.2.dp.toPx(),
-            center = Offset(
-                centerX,
-                29.dp.toPx()
-            )
-        )
-    }
-}
-
-
-// RSSI TO SIGNAL LEVEL
-fun getSignalLevel(rssi: Int): Int {
-
-    return when {
-        rssi >= -55 -> 4
-        rssi >= -67 -> 3
-        rssi >= -75 -> 2
-        else -> 1
     }
 }

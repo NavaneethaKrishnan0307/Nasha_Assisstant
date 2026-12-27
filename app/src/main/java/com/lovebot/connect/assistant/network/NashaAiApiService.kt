@@ -524,7 +524,11 @@ class NashaAiApiService(
             time = optText("time"),
             appName = optText("appName"),
             enabled = if (obj.has("enabled") && !obj.isNull("enabled")) obj.optBoolean("enabled") else null,
-            isGroup = if (obj.has("isGroup") && !obj.isNull("isGroup")) obj.optBoolean("isGroup") else null
+            isGroup = if (obj.has("isGroup") && !obj.isNull("isGroup")) obj.optBoolean("isGroup") else null,
+            query = optText("query"),
+            artist = optText("artist"),
+            title = optText("title"),
+            mediaAction = optText("mediaAction")
         )
     }
 

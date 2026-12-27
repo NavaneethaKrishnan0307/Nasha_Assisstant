@@ -1,8 +1,9 @@
-
 package com.lovebot.connect
 
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -14,29 +15,32 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Circle
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Snooze
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lovebot.connect.reminders.ReminderItem
+import com.lovebot.connect.reminders.ReminderRepository
+import com.lovebot.connect.reminders.formatDisplayTime
+import com.lovebot.connect.reminders.formatTodayDate
+import com.lovebot.connect.service.NashaRelayService
 import java.util.Calendar
 
 private val LovePurple = Color(0xFF8055B8)
-
-private data class ReminderItem(
-    val title: String,
-    val date: String,
-    val time: String,
-    val completed: Boolean = false
-)
 
 @Composable
 fun ReminderAlarmScreen(
@@ -45,22 +49,18 @@ fun ReminderAlarmScreen(
 ) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
+    val repo = remember(context) { ReminderRepository.getInstance(context) }
+    val reminders by repo.reminders.collectAsStateWithLifecycle()
+    val relayState by NashaRelayService.uiState.collectAsStateWithLifecycle()
 
     var reminderTitle by remember { mutableStateOf("") }
-    var selectedDate by remember { mutableStateOf(getTodayDate()) }
+    var selectedDate by remember { mutableStateOf(formatTodayDate()) }
     var selectedTime by remember { mutableStateOf("09:00 AM") }
 
-    val reminders = remember {
-        mutableStateListOf<ReminderItem>()
-    }
-
-    val todayReminders = reminders.filter {
-        it.date == getTodayDate() && !it.completed
-    }
-
-    val completedReminders = reminders.filter {
-        it.date == getTodayDate() && it.completed
-    }
+    val todayStr = remember { formatTodayDate() }
+    val todayReminders = reminders.filter { it.date == todayStr && !it.completed }
+    val upcomingReminders = reminders.filter { it.date != todayStr && !it.completed }
+    val completedReminders = reminders.filter { it.completed }
 
     Column(
         modifier = Modifier
@@ -71,7 +71,6 @@ fun ReminderAlarmScreen(
             .verticalScroll(rememberScrollState())
             .padding(18.dp)
     ) {
-
         // HEADER
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -86,33 +85,85 @@ fun ReminderAlarmScreen(
                 )
             }
 
-            Column(
-                modifier = Modifier.weight(1f)
-            ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Reminders",
                     fontSize = 23.sp,
                     fontWeight = FontWeight.Bold,
                     color = colors.onBackground
                 )
-
                 Text(
-                    text = "Stay on top of your day",
-                    fontSize = 13.sp,
-                    color = colors.onSurfaceVariant
+                    text = if (relayState.peerOnline) {
+                        "Synced with ESP32-S3 bot"
+                    } else {
+                        "Saved locally · syncs when bot connects"
+                    },
+                    fontSize = 12.sp,
+                    color = if (relayState.peerOnline) Color(0xFF10B981) else colors.onSurfaceVariant
+                )
+            }
+
+            IconButton(
+                onClick = {
+                    val sent = NashaRelayService.syncRemindersNow()
+                    Toast.makeText(
+                        context,
+                        if (sent) "Reminders synced with ESP32-S3!" else "Start Nasha v1 Relay to sync with bot.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Sync,
+                    contentDescription = "Sync reminders with ESP32-S3",
+                    tint = if (relayState.peerOnline) Color(0xFF10B981) else LovePurple
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // ESP32 SYNC STATUS PILL
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = if (relayState.peerOnline) Color(0xFF10B981).copy(alpha = 0.12f) else colors.surfaceVariant.copy(alpha = 0.55f),
+            border = BorderStroke(
+                1.dp,
+                if (relayState.peerOnline) Color(0xFF10B981).copy(alpha = 0.45f) else colors.outline.copy(alpha = 0.3f)
+            )
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = if (relayState.peerOnline) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                    contentDescription = null,
+                    tint = if (relayState.peerOnline) Color(0xFF10B981) else colors.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = if (relayState.peerOnline) {
+                        "ESP32-S3 online · Bot has ${relayState.telemetry.reminderCount} reminder(s)"
+                    } else {
+                        "ESP32-S3 offline · Alarms still fire on your phone"
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.onSurface
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
 
         // REMIND ME CARD
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = colors.surface
-            )
+            colors = CardDefaults.cardColors(containerColor = colors.surface)
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -125,23 +176,16 @@ fun ReminderAlarmScreen(
                     color = colors.onSurface
                 )
 
-                // REMINDER TITLE
                 OutlinedTextField(
                     value = reminderTitle,
                     onValueChange = { reminderTitle = it },
                     modifier = Modifier.fillMaxWidth(),
                     placeholder = {
-                        Text(
-                            text = "What should I remind you about?",
-                            color = colors.onSurfaceVariant
-                        )
+                        Text("What should I remind you about?", color = colors.onSurfaceVariant)
                     },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
-                    textStyle = TextStyle(
-                        color = colors.onSurface,
-                        fontSize = 15.sp
-                    ),
+                    textStyle = TextStyle(color = colors.onSurface, fontSize = 15.sp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = colors.onSurface,
                         unfocusedTextColor = colors.onSurface,
@@ -153,124 +197,81 @@ fun ReminderAlarmScreen(
                     )
                 )
 
-                // DATE AND TIME
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedButton(
                         onClick = {
-                            val calendar = Calendar.getInstance()
-
+                            val cal = Calendar.getInstance()
                             DatePickerDialog(
                                 context,
                                 { _, year, month, day ->
-                                    selectedDate =
-                                        "%02d/%02d/%04d".format(
-                                            day,
-                                            month + 1,
-                                            year
-                                        )
+                                    selectedDate = "%02d/%02d/%04d".format(day, month + 1, year)
                                 },
-                                calendar.get(Calendar.YEAR),
-                                calendar.get(Calendar.MONTH),
-                                calendar.get(Calendar.DAY_OF_MONTH)
+                                cal.get(Calendar.YEAR),
+                                cal.get(Calendar.MONTH),
+                                cal.get(Calendar.DAY_OF_MONTH)
                             ).show()
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(
-                            Icons.Default.CalendarMonth,
-                            contentDescription = null,
-                            tint = LovePurple
-                        )
-
+                        Icon(Icons.Default.CalendarMonth, contentDescription = null, tint = LovePurple)
                         Spacer(Modifier.width(6.dp))
-
-                        Text(
-                            text = selectedDate,
-                            fontSize = 12.sp,
-                            color = colors.onSurface
-                        )
+                        Text(selectedDate, fontSize = 12.sp, color = colors.onSurface)
                     }
 
                     OutlinedButton(
                         onClick = {
-                            val calendar = Calendar.getInstance()
-
+                            val cal = Calendar.getInstance()
                             TimePickerDialog(
                                 context,
                                 { _, hour, minute ->
-                                    val amPm =
-                                        if (hour >= 12) "PM" else "AM"
-
-                                    val displayHour = when (hour % 12) {
-                                        0 -> 12
-                                        else -> hour % 12
-                                    }
-
-                                    selectedTime =
-                                        "%02d:%02d %s".format(
-                                            displayHour,
-                                            minute,
-                                            amPm
-                                        )
+                                    selectedTime = formatDisplayTime(hour, minute)
                                 },
-                                calendar.get(Calendar.HOUR_OF_DAY),
-                                calendar.get(Calendar.MINUTE),
+                                cal.get(Calendar.HOUR_OF_DAY),
+                                cal.get(Calendar.MINUTE),
                                 false
                             ).show()
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(
-                            Icons.Default.Schedule,
-                            contentDescription = null,
-                            tint = LovePurple
-                        )
-
+                        Icon(Icons.Default.Schedule, contentDescription = null, tint = LovePurple)
                         Spacer(Modifier.width(6.dp))
-
-                        Text(
-                            text = selectedTime,
-                            fontSize = 12.sp,
-                            color = colors.onSurface
-                        )
+                        Text(selectedTime, fontSize = 12.sp, color = colors.onSurface)
                     }
                 }
 
-                // ADD REMINDER BUTTON
                 Button(
                     onClick = {
-                        if (reminderTitle.isNotBlank()) {
-                            reminders.add(
-                                ReminderItem(
-                                    title = reminderTitle.trim(),
-                                    date = selectedDate,
-                                    time = selectedTime
-                                )
-                            )
-
-                            reminderTitle = ""
+                        val title = reminderTitle.trim()
+                        if (title.isEmpty()) {
+                            Toast.makeText(context, "Enter a reminder title", Toast.LENGTH_SHORT).show()
+                            return@Button
                         }
+                        repo.addReminder(
+                            title = title,
+                            date = selectedDate,
+                            time = selectedTime,
+                            source = "phone"
+                        )
+                        reminderTitle = ""
+                        Toast.makeText(
+                            context,
+                            if (relayState.peerOnline) "Reminder saved & sent to LoveBot!" else "Reminder saved & scheduled!",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
                     shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = LovePurple
-                    )
+                    colors = ButtonDefaults.buttonColors(containerColor = LovePurple)
                 ) {
-                    Icon(
-                        Icons.Default.Add,
-                        contentDescription = null
-                    )
-
+                    Icon(Icons.Default.Add, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
-
                     Text("Add Reminder")
                 }
             }
@@ -279,32 +280,37 @@ fun ReminderAlarmScreen(
         Spacer(modifier = Modifier.height(20.dp))
 
         // TODAY SECTION
-        Text(
-            text = "Today",
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            color = colors.onBackground
-        )
-
+        Text("Today", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
         Spacer(modifier = Modifier.height(10.dp))
-
         if (todayReminders.isEmpty()) {
             EmptyReminderCard("No upcoming reminders today.")
         } else {
             todayReminders.forEach { reminder ->
                 ReminderCard(
                     reminder = reminder,
-                    onComplete = {
-                        val index = reminders.indexOf(reminder)
-
-                        if (index >= 0) {
-                            reminders[index] =
-                                reminder.copy(completed = true)
-                        }
+                    onToggleComplete = { repo.setCompleted(reminder.id, !reminder.completed) },
+                    onSnooze = {
+                        repo.snoozeReminder(reminder.id, minutes = 5)
+                        Toast.makeText(context, "Snoozed 5 min", Toast.LENGTH_SHORT).show()
                     },
-                    onDelete = {
-                        reminders.remove(reminder)
-                    }
+                    onDelete = { repo.deleteReminder(reminder.id) }
+                )
+            }
+        }
+
+        if (upcomingReminders.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(20.dp))
+            Text("Upcoming", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+            Spacer(modifier = Modifier.height(10.dp))
+            upcomingReminders.forEach { reminder ->
+                ReminderCard(
+                    reminder = reminder,
+                    onToggleComplete = { repo.setCompleted(reminder.id, !reminder.completed) },
+                    onSnooze = {
+                        repo.snoozeReminder(reminder.id, minutes = 5)
+                        Toast.makeText(context, "Snoozed 5 min", Toast.LENGTH_SHORT).show()
+                    },
+                    onDelete = { repo.deleteReminder(reminder.id) }
                 )
             }
         }
@@ -316,50 +322,31 @@ fun ReminderAlarmScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "Today completed",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                color = colors.onBackground
-            )
-
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = colors.secondaryContainer
-            ) {
+            Text("Completed", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+            Surface(shape = RoundedCornerShape(20.dp), color = colors.secondaryContainer) {
                 Text(
                     text = "${completedReminders.size} completed",
-                    modifier = Modifier.padding(
-                        horizontal = 10.dp,
-                        vertical = 5.dp
-                    ),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     color = colors.onSecondaryContainer,
                     fontSize = 11.sp
                 )
             }
         }
-
         Spacer(modifier = Modifier.height(10.dp))
-
         if (completedReminders.isEmpty()) {
-            EmptyReminderCard(
-                "Your completed reminders will appear here."
-            )
+            EmptyReminderCard("Your completed reminders will appear here.")
         } else {
             completedReminders.forEach { reminder ->
                 ReminderCard(
                     reminder = reminder,
-                    onComplete = {},
-                    onDelete = {
-                        reminders.remove(reminder)
-                    }
+                    onToggleComplete = { repo.setCompleted(reminder.id, false) },
+                    onSnooze = {},
+                    onDelete = { repo.deleteReminder(reminder.id) }
                 )
             }
         }
 
         Spacer(modifier = Modifier.height(20.dp))
-
-        // LOVE BOT FOOTER
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.Center,
@@ -372,76 +359,79 @@ fun ReminderAlarmScreen(
                 fontWeight = FontWeight.Medium
             )
         }
-
         Spacer(modifier = Modifier.height(12.dp))
     }
 }
 
-// REMINDER CARD
 @Composable
 private fun ReminderCard(
     reminder: ReminderItem,
-    onComplete: () -> Unit,
+    onToggleComplete: () -> Unit,
+    onSnooze: () -> Unit,
     onDelete: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 8.dp),
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = colors.surface
-        )
+        colors = CardDefaults.cardColors(containerColor = colors.surface)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
+                .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onComplete) {
+            IconButton(onClick = onToggleComplete) {
                 Icon(
-                    imageVector = if (reminder.completed) {
-                        Icons.Default.CheckCircle
-                    } else {
-                        Icons.Default.Circle
-                    },
-                    contentDescription = "Mark completed",
-                    tint = if (reminder.completed) {
-                        Color(0xFF399B72)
-                    } else {
-                        LovePurple
-                    }
+                    imageVector = if (reminder.completed) Icons.Default.CheckCircle else Icons.Default.Circle,
+                    contentDescription = "Toggle completed",
+                    tint = if (reminder.completed) Color(0xFF399B72) else LovePurple
                 )
             }
 
-            Column(
-                modifier = Modifier.weight(1f)
-            ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = reminder.title,
-                    color = if (reminder.completed) {
-                        colors.onSurfaceVariant
-                    } else {
-                        colors.onSurface
-                    },
+                    color = if (reminder.completed) colors.onSurfaceVariant else colors.onSurface,
                     fontWeight = FontWeight.Medium,
-                    textDecoration = if (reminder.completed) {
-                        TextDecoration.LineThrough
-                    } else {
-                        TextDecoration.None
+                    textDecoration = if (reminder.completed) TextDecoration.LineThrough else TextDecoration.None
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${reminder.date} • ${reminder.time}",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.sp
+                    )
+                    if (reminder.source == "esp32" || reminder.source == "voice") {
+                        Text(
+                            text = if (reminder.source == "esp32") "• ESP32" else "• Voice",
+                            color = LovePurple,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
-                )
-
-                Text(
-                    text = "${reminder.date}  •  ${reminder.time}",
-                    color = colors.onSurfaceVariant,
-                    fontSize = 11.sp
-                )
+                    if (reminder.syncedToBot) {
+                        Text("• Synced", color = Color(0xFF10B981), fontSize = 10.sp)
+                    }
+                }
             }
 
+            if (!reminder.completed) {
+                IconButton(onClick = onSnooze) {
+                    Icon(
+                        imageVector = Icons.Default.Snooze,
+                        contentDescription = "Snooze 5 min",
+                        tint = LovePurple,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
             IconButton(onClick = onDelete) {
                 Icon(
                     imageVector = Icons.Default.Delete,
@@ -453,17 +443,13 @@ private fun ReminderCard(
     }
 }
 
-// EMPTY REMINDER CARD
 @Composable
 private fun EmptyReminderCard(message: String) {
     val colors = MaterialTheme.colorScheme
-
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = colors.surface
-        )
+        colors = CardDefaults.cardColors(containerColor = colors.surface.copy(alpha = 0.72f))
     ) {
         Text(
             text = message,
@@ -472,15 +458,4 @@ private fun EmptyReminderCard(message: String) {
             fontSize = 13.sp
         )
     }
-}
-
-// TODAY'S DATE
-private fun getTodayDate(): String {
-    val calendar = Calendar.getInstance()
-
-    return "%02d/%02d/%04d".format(
-        calendar.get(Calendar.DAY_OF_MONTH),
-        calendar.get(Calendar.MONTH) + 1,
-        calendar.get(Calendar.YEAR)
-    )
 }

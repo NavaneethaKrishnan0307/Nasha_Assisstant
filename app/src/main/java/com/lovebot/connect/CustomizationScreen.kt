@@ -86,6 +86,9 @@ import com.lovebot.connect.assistant.ui.ControlManagerSettingsSection
 import com.lovebot.connect.assistant.ui.VoiceStudioSettingsSection
 import com.lovebot.connect.assistant.voice.LoveBotAppTts
 import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
+import com.lovebot.connect.notifications.LoveBotNotificationManager
+import com.lovebot.connect.notifications.NotificationCategory
+import com.lovebot.connect.service.NashaRelayService
 import kotlin.math.min
 
 fun cleanTextForSpeech(text: String): String {
@@ -124,13 +127,14 @@ fun generateEsp32S3Code(mediaName: String, color: Color, brightness: Float): Str
 #include <SPI.h>
 #include <TFT_eSPI.h> // Hardware SPI driver for ESP32-S3
 ${if (isGif) "#include <AnimatedGIF.h> // AnimatedGIF library by Larry Bank\n" else ""}
-// ESP32-S3 Hardware SPI Pinout
+// Verified Nasha ESP32-S3 N16R8 Hardware SPI Pinout (2.4" ILI9341 320x240 landscape)
 #define TFT_CS   10
-#define TFT_DC   4
-#define TFT_RST  5
+#define TFT_DC   9
+#define TFT_RST  8
 #define TFT_MOSI 11
 #define TFT_SCLK 12
-#define TFT_BL   6
+#define TFT_MISO 13
+// After init: tft.setRotation(3); write MADCTL = 0x40 (RGB order)
 
 #define ANIM_COLOR $rgb565 // User-selected color tint
 #define BRIGHTNESS ${(brightness * 100).toInt()}%
@@ -962,10 +966,19 @@ fun CustomizationScreen(
                 }
                 var greeting by remember {
                     mutableStateOf(
-                        preferences.getString("bot_greeting", "Hello! How are you today? I'm always here for you ")
-                            ?: "Hello! How are you today? I'm always here for you"
+                        preferences.getString("bot_greeting", "Hello! How are you today? I'm always here for you.")
+                            ?: "Hello! How are you today? I'm always here for you."
                     )
                 }
+                val savedBotName = remember { preferences.getString("bot_name", "LoveBot") ?: "LoveBot" }
+                val savedNickname = remember { preferences.getString("user_nickname", "Darling") ?: "Darling" }
+                val savedGreeting = remember {
+                    preferences.getString("bot_greeting", "Hello! How are you today? I'm always here for you.")
+                        ?: "Hello! How are you today? I'm always here for you."
+                }
+                val hasUnsavedIdentity = botName.trim() != savedBotName.trim() ||
+                    userNickname.trim() != savedNickname.trim() ||
+                    greeting.trim() != savedGreeting.trim()
 
                 fun auditionIdentity() {
                     val phrase = "Hello $userNickname! I am $botName. It is so wonderful to be with you, $userNickname!"
@@ -1215,14 +1228,29 @@ fun CustomizationScreen(
                 // ------------------------------------------
                 Button(
                     onClick = {
+                        val cleanName = botName.trim().ifBlank { "LoveBot" }
+                        val cleanNick = userNickname.trim().ifBlank { "Darling" }
+                        val cleanGreeting = greeting.trim()
+                        botName = cleanName
+                        userNickname = cleanNick
+                        greeting = cleanGreeting
                         settingsProvider.saveIdentitySettings(
-                            botName = botName,
-                            userNickname = userNickname,
-                            botGreeting = greeting
+                            botName = cleanName,
+                            userNickname = cleanNick,
+                            botGreeting = cleanGreeting
                         )
                         appTts.syncCloudPreferencesAsync(preferences)
+                        val syncedBot = NashaRelayService.pushIdentity()
                         auditionIdentity()
-                        Toast.makeText(context, "Identity saved! LoveBot calls you \"$userNickname\" 💜", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            if (syncedBot) {
+                                "Identity saved & synced to ESP32-S3! 💜"
+                            } else {
+                                "Identity saved! Will sync when ESP32-S3 connects."
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1233,7 +1261,7 @@ fun CustomizationScreen(
                     Icon(imageVector = Icons.Filled.Save, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Save Identity Settings",
+                        text = if (hasUnsavedIdentity) "Save & Sync Identity Settings *" else "Save Identity Settings",
                         color = Color.White,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
@@ -1279,59 +1307,31 @@ fun CustomizationScreen(
                     mutableStateOf(preferences.getBoolean("quiet_hours_enabled", false))
                 }
 
-                var currentRingtone by remember { mutableStateOf<Ringtone?>(null) }
                 var isPlayingTone by remember { mutableStateOf(false) }
+
+                var hasNotifPermission by remember {
+                    mutableStateOf(LoveBotNotificationManager.hasPostNotificationPermission(context))
+                }
+                val notifPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    hasNotifPermission = granted
+                    Toast.makeText(
+                        context,
+                        if (granted) "Notification permission granted!" else "Enable notifications in Settings for alerts.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
 
                 DisposableEffect(Unit) {
                     onDispose {
-                        currentRingtone?.stop()
+                        LoveBotNotificationManager.stopTone()
                     }
                 }
 
                 fun playPresetSound(name: String, uriStr: String) {
-                    try {
-                        currentRingtone?.stop()
-                        isPlayingTone = true
-                        val vol = (toneVolume * 100).toInt().coerceIn(10, 100)
-                        when (name) {
-                            "LoveBot Chime" -> {
-                                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, vol)
-                                tg.startTone(ToneGenerator.TONE_PROP_PROMPT, 320)
-                            }
-                            "Sweet Bells" -> {
-                                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, vol)
-                                tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 360)
-                            }
-                            "Cyber Bubble" -> {
-                                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, vol)
-                                tg.startTone(ToneGenerator.TONE_CDMA_KEYPAD_VOLUME_KEY_LITE, 260)
-                            }
-                            "Heartbeat Ping" -> {
-                                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, vol)
-                                tg.startTone(ToneGenerator.TONE_PROP_BEEP, 200)
-                            }
-                            "Gentle Whistle" -> {
-                                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, vol)
-                                tg.startTone(ToneGenerator.TONE_CDMA_ALERT_NETWORK_LITE, 360)
-                            }
-                            "Cosmic Pulse" -> {
-                                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, vol)
-                                tg.startTone(ToneGenerator.TONE_PROP_ACK, 260)
-                            }
-                            else -> {
-                                val uri = if (uriStr.isNotBlank()) {
-                                    Uri.parse(uriStr)
-                                } else {
-                                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                                }
-                                val ringtone = RingtoneManager.getRingtone(context, uri)
-                                currentRingtone = ringtone
-                                ringtone?.play()
-                            }
-                        }
-                    } catch (_: Exception) {
-                        isPlayingTone = false
-                    }
+                    isPlayingTone = !name.equals("Silent", ignoreCase = true)
+                    LoveBotNotificationManager.playTone(context, name, uriStr, toneVolume)
                 }
 
                 fun playTonePreview(uriStr: String) {
@@ -1343,10 +1343,8 @@ fun CustomizationScreen(
                 }
 
                 fun stopTonePreview() {
-                    try {
-                        currentRingtone?.stop()
-                        isPlayingTone = false
-                    } catch (_: Exception) {}
+                    LoveBotNotificationManager.stopTone()
+                    isPlayingTone = false
                 }
 
                 val ringtonePickerLauncher = rememberLauncherForActivityResult(
@@ -1383,6 +1381,34 @@ fun CustomizationScreen(
                 }
 
                 Spacer(Modifier.height(10.dp))
+
+                if (!hasNotifPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFFB74D).copy(alpha = 0.16f)),
+                        border = BorderStroke(1.dp, Color(0xFFFFB74D))
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Notification permission is required for reminders & alerts.",
+                                fontSize = 12.sp,
+                                color = textColor,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    notifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            ) {
+                                Text("Allow", fontWeight = FontWeight.Bold, color = primaryPurple)
+                            }
+                        }
+                    }
+                }
 
                 // ------------------------------------------
                 // 1. MASTER NOTIFICATIONS TOGGLE
@@ -1826,7 +1852,12 @@ fun CustomizationScreen(
                             .putBoolean("heads_up_popup", headsUpPopup)
                             .putBoolean("quiet_hours_enabled", quietHours)
                             .apply()
-                        Toast.makeText(context, "Notification preferences saved! 🔔", Toast.LENGTH_SHORT).show()
+                        val synced = NashaRelayService.pushNotificationPrefs()
+                        Toast.makeText(
+                            context,
+                            if (synced) "Notification preferences saved & synced to ESP32-S3! 🔔" else "Notification preferences saved! 🔔",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1847,6 +1878,40 @@ fun CustomizationScreen(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                OutlinedButton(
+                    onClick = {
+                        val shown = LoveBotNotificationManager.showNotification(
+                            context = context,
+                            title = "LoveBot Test Alert",
+                            body = "Notifications are working with tone: $selectedToneName",
+                            category = NotificationCategory.GENERAL,
+                            bypassPolicy = true
+                        )
+                        val sentBot = NashaRelayService.sendNotificationAlert(
+                            title = "Test Alert",
+                            body = "Tone: $selectedToneName"
+                        )
+                        Toast.makeText(
+                            context,
+                            when {
+                                shown && sentBot -> "Test sent to phone & ESP32-S3!"
+                                shown -> "Test shown on phone (bot offline)."
+                                else -> "Grant notification permission first."
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(23.dp),
+                    border = BorderStroke(1.dp, primaryPurple)
+                ) {
+                    Icon(Icons.Filled.Notifications, contentDescription = null, tint = primaryPurple, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Send Test Notification (Phone + Bot)", color = primaryPurple, fontWeight = FontWeight.SemiBold)
                 }
             }
 
