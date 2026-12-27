@@ -286,16 +286,19 @@ static void serialConsoleTask(void*) {
 
 static void heartbeatTask(void*) {
     while (true) {
-        if (nasha::relay::isConnected()) {
+        if (nasha::relay::isConnected() && !nasha::audio_out::isPlaying()) {
             nasha::relay::sendControlJson(nasha::protocol::buildControlJson("ping"));
             // Only send telemetry when Android app is online (prevents PEER_OFFLINE spam)
             if (s_peerOnline) {
-                nasha::relay::sendControlJson(
-                    nasha::sync::buildDeviceStatusJson(
-                        s_activeDeviceId,
-                        nasha::audio_out::isPlaying() ? "speaking" : "idle"
-                    )
-                );
+                vTaskDelay(pdMS_TO_TICKS(150));
+                if (nasha::relay::isConnected() && !nasha::audio_out::isPlaying()) {
+                    nasha::relay::sendControlJson(
+                        nasha::sync::buildDeviceStatusJson(
+                            s_activeDeviceId,
+                            nasha::audio_out::isPlaying() ? "speaking" : "idle"
+                        )
+                    );
+                }
             }
         }
         vTaskDelay(pdMS_TO_TICKS(15000));

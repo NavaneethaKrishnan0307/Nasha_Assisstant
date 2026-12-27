@@ -26,9 +26,12 @@ static volatile bool s_playing = false;
 static volatile float s_volume = 1.0f;
 static volatile bool s_muted = false;
 static volatile bool s_ducked = false;
+static volatile bool s_currentStreamIsMusic = false;
 static volatile float s_audioLevel = 0.0f;
 static volatile uint32_t s_packetsRx = 0;
 static volatile uint32_t s_packetsDropped = 0;
+static uint32_t s_utteranceBytesPlayed = 0;
+static int32_t s_utterancePeak = 0;
 static uint32_t s_lastSeq = 0;
 static bool s_hasLastSeq = false;
 static ReferenceCallback s_refCb = nullptr;
@@ -92,18 +95,29 @@ static void playbackTask(void*) {
         if (got >= 2 && s_txChan) {
             size_t samples = got / 2;
             const auto* src = reinterpret_cast<const int16_t*>(chunk);
-            float vol = s_muted ? 0.0f : (s_ducked ? s_volume * 0.2f : s_volume);
+            // Duck ONLY music streams — never duck Kokoro TTS voice replies or chimes!
+            float vol = s_muted ? 0.0f : ((s_ducked && s_currentStreamIsMusic) ? s_volume * 0.2f : s_volume);
+            if (!s_playing) {
+                s_utteranceBytesPlayed = 0;
+                s_utterancePeak = 0;
+                ESP_LOGI(TAG, "Playback start (vol=%.0f%% mute=%d duck=%d music=%d ring=%u B)",
+                         vol * 100.0f, s_muted ? 1 : 0, s_ducked ? 1 : 0,
+                         s_currentStreamIsMusic ? 1 : 0, static_cast<unsigned>(s_count));
+            }
             double sumSq = 0.0;
             for (size_t i = 0; i < samples; ++i) {
                 int32_t v = static_cast<int32_t>(static_cast<float>(src[i]) * vol);
                 if (v > 32767) v = 32767;
                 else if (v < -32768) v = -32768;
                 scaled[i] = static_cast<int16_t>(v);
+                int32_t av = (v < 0) ? -v : v;
+                if (av > s_utterancePeak) s_utterancePeak = av;
                 sumSq += static_cast<double>(v) * static_cast<double>(v);
             }
             float rms = std::sqrt(static_cast<float>(sumSq / static_cast<double>(samples)));
             s_audioLevel = s_audioLevel * 0.4f + std::fmin(rms / 6500.0f, 1.0f) * 0.6f;
             s_playing = true;
+            s_utteranceBytesPlayed += static_cast<uint32_t>(samples * sizeof(int16_t));
 
             if (s_refCb) {
                 s_refCb(scaled, samples, NASHA_TTS_SAMPLE_RATE_HZ);
@@ -112,6 +126,9 @@ static void playbackTask(void*) {
             i2s_channel_write(s_txChan, scaled, samples * sizeof(int16_t), &written, pdMS_TO_TICKS(200));
         } else {
             if (!s_streaming && s_count == 0 && s_playing) {
+                ESP_LOGI(TAG, "Playback done (%lu bytes, peak=%ld)",
+                         static_cast<unsigned long>(s_utteranceBytesPlayed),
+                         static_cast<long>(s_utterancePeak));
                 s_playing = false;
                 s_audioLevel = 0.0f;
             }
@@ -196,8 +213,10 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
         s_lastSeq = hdr.sequenceNumber;
         s_hasLastSeq = true;
         if (s_packetsRx == 0) {
-            ESP_LOGI(TAG, "First 24kHz TTS frame received (%u bytes) -> buffering", hdr.payloadBytes);
+            ESP_LOGI(TAG, "First 24kHz audio frame received (type=%u, %u bytes) -> buffering",
+                     hdr.streamType, hdr.payloadBytes);
         }
+        s_currentStreamIsMusic = (hdr.streamType == nasha::protocol::kStreamMusicDownlink24k);
         s_packetsRx = s_packetsRx + 1;
         ringPush(data + nasha::protocol::kBinaryHeaderSize, hdr.payloadBytes);
         if ((hdr.flags & nasha::protocol::kFlagEndOfUtterance) != 0) {
@@ -212,6 +231,7 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
 void startUtterance() {
     ringClear();
     s_hasLastSeq = false;
+    s_currentStreamIsMusic = false;
     s_streaming = true;
 }
 
@@ -251,10 +271,11 @@ void playChime(const char* presetName) {
         for (size_t i = 0; i < kSamplesPerTone; ++i) {
             float env = 1.0f - (static_cast<float>(i) / static_cast<float>(kSamplesPerTone));
             float s = std::sin(2.0f * 3.1415926f * freq * static_cast<float>(i) / 24000.0f);
-            buf[i] = static_cast<int16_t>(s * env * 9000.0f);
+            buf[i] = static_cast<int16_t>(s * env * 18000.0f);
         }
         ringPush(reinterpret_cast<const uint8_t*>(buf), sizeof(buf));
     }
+    s_currentStreamIsMusic = false;
     s_streaming = false;
 }
 uint32_t getPacketsReceived() { return s_packetsRx; }

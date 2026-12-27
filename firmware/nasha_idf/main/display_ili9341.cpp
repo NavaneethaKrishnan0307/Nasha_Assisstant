@@ -434,7 +434,8 @@ void showMode(Mode mode, const char* line1, const char*) {
     }
     s_captionDirty = true;
 
-    if (s_animActive) return;
+    // Non-blocking once displayAnimTask is running so WebSocket callbacks never stall ws-client lock!
+    if (s_animActive || s_animUiTask != nullptr) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     renderModeFrameLocked(mode, 0, 0, 0);
     s_captionDirty = false;
