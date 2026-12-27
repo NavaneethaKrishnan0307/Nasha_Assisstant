@@ -88,12 +88,9 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
         release()
         val channelMask = if (safeCh == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        // ~240 ms of AudioTrack buffering: WRITE_BLOCKING keeps this buffer
-        // near-full in steady state, so its size is pure playout delay — but
-        // on slower devices (e.g. vivo Android 8.1) 120 ms was too thin and
-        // contributed to audible crackle. 240 ms is the smoothness/latency
-        // compromise; the jitter queue handles network smoothing.
-        val targetBuf = (safeRate * safeCh * 2 * 24) / 100
+        // ~160 ms of AudioTrack buffering: tighter sync with the transmitter
+        // than 240 ms while still avoiding crackle on slower devices (e.g. vivo 8.1).
+        val targetBuf = (safeRate * safeCh * 2 * 16) / 100
         val bufBytes = maxOf(minBuf * 2, targetBuf)
 
         val audioTrack = AudioTrack.Builder()
@@ -307,17 +304,15 @@ class CloudflareAudioReceiverClient(
         deviceId: String,
         deviceToken: String,
         deviceName: String = "LoveBot Phone Receiver",
-        // Internet relay jitter needs a deeper buffer than LAN: 10 packets at
-        // 100 ms = ~1 s prebuffer absorbs Cloudflare/mobile-network arrival
-        // spikes (>600 ms) that still caused occasional underrun gaps at 6.
-        // Prompt stop is handled by the source_silence flush, and warm resume
-        // uses only 2 packets, so this depth costs startup/steady delay only.
-        prebufferChunks: Int = 10,
+        // Balanced for tighter sync with the transmitter over the internet:
+        // 4 packets at 100 ms = ~400 ms prebuffer (down from 1,000 ms), with
+        // live catch-up trimming below to prevent drift.
+        prebufferChunks: Int = 4,
         onStateUpdate: (PhoneReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 64)
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 16)
         val sink = sinkFactory()
         val cleanBase = normalizeHttpBase(baseUrl)
 
@@ -628,6 +623,11 @@ class CloudflareAudioReceiverClient(
                             packetsRx.incrementAndGet()
 
                             if (parsed.payload.isNotEmpty()) {
+                                // Live catch-up: trim oldest excess packets if backlog
+                                // grows beyond ~800 ms so playback stays synced with live.
+                                while (jitterQueue.size() > 8) {
+                                    jitterQueue.poll(timeoutMs = 0L) ?: break
+                                }
                                 jitterQueue.offer(
                                     AudioStreamProtocol.PcmChunk(
                                         pcmBytes = parsed.payload,

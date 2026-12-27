@@ -103,12 +103,12 @@ class LocalWifiAudioReceiverClient(
         scope: CoroutineScope,
         httpPort: Int = DEFAULT_HTTP_PORT,
         udpPort: Int = DEFAULT_UDP_PORT,
-        prebufferChunks: Int = 3,
+        prebufferChunks: Int = 2,
         onStateUpdate: (LocalWifiReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 24)
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 8)
         val sink = sinkFactory()
         val prebuffering = AtomicBoolean(true)
 
@@ -286,6 +286,11 @@ class LocalWifiAudioReceiverClient(
                     if (!parsed.isNonSilent) packetsSilent.incrementAndGet()
 
                     if (parsed.payload.isNotEmpty()) {
+                        // Live catch-up: keep backlog small so receivers stay closely
+                        // synced with the transmitter instead of drifting behind.
+                        while (jitterQueue.size() > 5) {
+                            jitterQueue.poll(timeoutMs = 0L) ?: break
+                        }
                         jitterQueue.offer(
                             AudioStreamProtocol.PcmChunk(
                                 pcmBytes = parsed.payload,
