@@ -1,0 +1,27 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "protocol.cpp"
+        "wifi_manager.cpp"
+        "relay_client.cpp"
+        "audio_input.cpp"
+        "audio_output.cpp"
+        "wake_word.cpp"
+        "sync_store.cpp"
+        "http_server.cpp"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_http_client
+        esp_http_server
+        esp-tls
+        mbedtls
+        json
+        driver
+        freertos
+        esp_websocket_client
+        espressif__esp-sr
+)

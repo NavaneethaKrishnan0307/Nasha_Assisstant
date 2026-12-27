@@ -1,0 +1,35 @@
+#pragma once
+
+#include "esp_err.h"
+#include <stddef.h>
+#include <stdint.h>
+
+namespace nasha::audio_out {
+
+esp_err_t init();
+void deinit();
+
+// Enqueues a decoded NSHR downlink binary frame (24 kHz mono s16le PCM, SYNC, or STOP).
+void handleBinaryFrame(const uint8_t* data, size_t len);
+
+// Marks start/end of a TTS utterance from JSON control messages (tts_start / tts_end / cancel).
+void startUtterance();
+void endUtterance();
+void cancelAndClear();
+
+bool isPlaying();
+float getAudioLevel();
+void setVolume(float vol); // 0.0 .. 1.0
+float getVolume();
+void setMuted(bool muted);
+bool isMuted();
+void setDucking(bool ducked);
+void playChime(const char* presetName);
+uint32_t getPacketsReceived();
+uint32_t getPacketsDropped();
+
+// Optional reference tap for Phase 9 AEC (called with played 16-bit mono samples).
+using ReferenceCallback = void(*)(const int16_t* pcm16, size_t samples, uint32_t sampleRateHz);
+void setReferenceCallback(ReferenceCallback cb);
+
+}  // namespace nasha::audio_out

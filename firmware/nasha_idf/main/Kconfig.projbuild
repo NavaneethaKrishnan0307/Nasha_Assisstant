@@ -1,0 +1,25 @@
+menu "Nasha Remote Configuration"
+
+    config NASHA_WIFI_SSID
+        string "Wi-Fi SSID (2.4 GHz)"
+        default ""
+        help
+            Set your home 2.4 GHz Wi-Fi SSID. Do not commit secrets to Git.
+
+    config NASHA_WIFI_PASSWORD
+        string "Wi-Fi Password"
+        default ""
+        help
+            Set your Wi-Fi password. Stored in firmware config only; never logged.
+
+    config NASHA_RELAY_HOST
+        string "Cloudflare nasha-relay Hostname"
+        default "nasha-relay.navaneethakrishnan0307.workers.dev"
+        help
+            Hostname of the deployed nasha-relay TypeScript Worker (no https:// prefix).
+
+    config NASHA_DEVICE_NAME
+        string "Device Display Name"
+        default "Nasha ESP32-S3"
+
+endmenu
