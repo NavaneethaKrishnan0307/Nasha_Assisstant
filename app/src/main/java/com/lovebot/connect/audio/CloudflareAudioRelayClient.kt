@@ -543,10 +543,10 @@ class CloudflareAudioRelayClient(
                         val chunk = queue.poll(timeoutMs = 50L) ?: continue
                         if (!wsOpen.get()) continue
 
-                        // Energy-only fallback stop signal after ~300 ms of
-                        // sustained silence (3 packets at 100 ms) so quiet
-                        // music intros never false-break playback; real pauses
-                        // are signalled immediately via sendPlaybackStateControl.
+                        // Out-of-band stop signal, but only after ~300 ms of
+                        // SUSTAINED silence (3 packets at 100 ms): brief quiet
+                        // moments in music must not flush/clear the receiver
+                        // queue (that caused audible gaps/cracks).
                         if (chunk.isSilent) {
                             consecutiveSilentPackets++
                             if (consecutiveSilentPackets >= 3 && !sourceSilenceControlSent) {
@@ -646,21 +646,6 @@ class CloudflareAudioRelayClient(
         try {
             socket.send(JSONObject().apply {
                 put("type", "source_silence")
-            }.toString())
-        } catch (_: Exception) {
-        }
-    }
-
-    /**
-     * Immediate out-of-band pause/resume signal driven by real Android playback
-     * state (AudioPlaybackCallback / isMusicActive / call mode). Avoids waiting
-     * for energy-based silence thresholds or false-triggering on quiet music.
-     */
-    fun sendPlaybackStateControl(paused: Boolean) {
-        val socket = activeSocketRef.get() ?: return
-        try {
-            socket.send(JSONObject().apply {
-                put("type", if (paused) "playback_paused" else "playback_resumed")
             }.toString())
         } catch (_: Exception) {
         }

@@ -419,22 +419,6 @@ class UniversalAudioCaptureService : Service() {
             val accumulator = ByteArrayOutputStream(targetPacketBytes * 2)
             val silentThresholdChunks = (2500 / effectiveChunkMs).coerceAtLeast(10)
             var silentChunksDuringPlayback = 0
-            var lastPlaybackActive = false
-            var pendingResumeSync = false
-
-            fun notifyReceiversPlaybackState(paused: Boolean) {
-                if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
-                    relayClient?.sendPlaybackStateControl(paused)
-                } else {
-                    serviceScope.launch(Dispatchers.IO) {
-                        if (paused) {
-                            wifiStreamer?.sendPauseControlSync()
-                        } else {
-                            wifiStreamer?.sendResumeControlSync()
-                        }
-                    }
-                }
-            }
 
             try {
                 record.startRecording()
@@ -471,11 +455,6 @@ class UniversalAudioCaptureService : Service() {
                         AudioManager.MODE_NORMAL
                     }
                     if (ReceiverCallStateTracker.isCallAudioMode(txCallMode)) {
-                        if (lastPlaybackActive) {
-                            lastPlaybackActive = false
-                            notifyReceiversPlaybackState(paused = true)
-                        }
-                        pendingResumeSync = true
                         accumulator.reset()
                         silentChunksDuringPlayback = 0
                         audioQueue.offer(
@@ -521,15 +500,6 @@ class UniversalAudioCaptureService : Service() {
                     val stats = AudioStreamProtocol.analyzePcm16(packetPcm)
                     val playbackRunning = activePlaybackConfigDetected || (audioManager?.isMusicActive == true)
 
-                    if (playbackRunning && !lastPlaybackActive) {
-                        lastPlaybackActive = true
-                        pendingResumeSync = true
-                        notifyReceiversPlaybackState(paused = false)
-                    } else if (!playbackRunning && lastPlaybackActive) {
-                        lastPlaybackActive = false
-                        notifyReceiversPlaybackState(paused = true)
-                    }
-
                     if (playbackRunning && stats.isSilent) {
                         silentChunksDuringPlayback++
                     } else if (!stats.isSilent) {
@@ -563,17 +533,13 @@ class UniversalAudioCaptureService : Service() {
                         )
                     }
 
-                    val markSync = pendingResumeSync && !stats.isSilent
-                    if (markSync) pendingResumeSync = false
-
                     audioQueue.offer(
                         AudioStreamProtocol.PcmChunk(
                             pcmBytes = packetPcm,
                             sampleRateHz = targetSampleRateHz,
                             channels = AudioStreamProtocol.DEFAULT_RELAY_CHANNELS,
                             timestampMs = System.currentTimeMillis(),
-                            isSilent = stats.isSilent,
-                            isSyncMarker = markSync
+                            isSilent = stats.isSilent
                         )
                     )
                 }

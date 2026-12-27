@@ -120,18 +120,6 @@ class UniversalAudioStreamTest {
     }
 
     @Test
-    fun applyFadeInPcm16_rampsFromZeroToFullAmplitude() {
-        val sampleCount = 960 // 20 ms @ 48 kHz mono
-        val inBuf = ByteBuffer.allocate(sampleCount * 2).order(ByteOrder.LITTLE_ENDIAN)
-        repeat(sampleCount) { inBuf.putShort(10000) }
-        val faded = AudioStreamProtocol.applyFadeInPcm16(inBuf.array(), sampleRateHz = 48000, channels = 1, fadeMs = 8)
-        val outBuf = ByteBuffer.wrap(faded).order(ByteOrder.LITTLE_ENDIAN)
-        assertEquals(0, outBuf.getShort(0).toInt())
-        assertTrue("Mid-ramp sample should be attenuated", outBuf.getShort(192 * 2) in 4500..5500)
-        assertEquals(10000, outBuf.getShort(500 * 2).toInt())
-    }
-
-    @Test
     fun bufferedAudioQueue_dropsOldestOnOverflowAndClearsOnStop() {
         val queue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 3)
         for (i in 0 until 5) {

@@ -88,11 +88,12 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
         release()
         val channelMask = if (safeCh == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        // Adaptive AudioTrack buffer: 200 ms on older/slower devices (API < 28,
-        // e.g. vivo Android 8.1) to prevent crackle/breaking; 140 ms on modern
-        // devices (API 28+) for tighter live sync with the transmitter.
-        val bufferMs = if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P) 20 else 14
-        val targetBuf = (safeRate * safeCh * 2 * bufferMs) / 100
+        // ~240 ms of AudioTrack buffering: WRITE_BLOCKING keeps this buffer
+        // near-full in steady state, so its size is pure playout delay — but
+        // on slower devices (e.g. vivo Android 8.1) 120 ms was too thin and
+        // contributed to audible crackle. 240 ms is the smoothness/latency
+        // compromise; the jitter queue handles network smoothing.
+        val targetBuf = (safeRate * safeCh * 2 * 24) / 100
         val bufBytes = maxOf(minBuf * 2, targetBuf)
 
         val audioTrack = AudioTrack.Builder()
@@ -306,15 +307,17 @@ class CloudflareAudioReceiverClient(
         deviceId: String,
         deviceToken: String,
         deviceName: String = "LoveBot Phone Receiver",
-        // Smooth headroom over internet relay: 6 packets at 100 ms = ~600 ms
-        // prevents mid-song breaking/crackle during mobile-network jitter while
-        // explicit playback_paused / playback_resumed signals handle instant sync.
-        prebufferChunks: Int = 6,
+        // Internet relay jitter needs a deeper buffer than LAN: 10 packets at
+        // 100 ms = ~1 s prebuffer absorbs Cloudflare/mobile-network arrival
+        // spikes (>600 ms) that still caused occasional underrun gaps at 6.
+        // Prompt stop is handled by the source_silence flush, and warm resume
+        // uses only 2 packets, so this depth costs startup/steady delay only.
+        prebufferChunks: Int = 10,
         onStateUpdate: (PhoneReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 24)
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 64)
         val sink = sinkFactory()
         val cleanBase = normalizeHttpBase(baseUrl)
 
@@ -342,7 +345,6 @@ class CloudflareAudioReceiverClient(
         // lower the resume target immediately (warm path), while a network
         // stall (playback underrun) restores the full safety prebuffer.
         val resumePrebufferTarget = AtomicInteger(prebufferChunks.coerceAtLeast(1))
-        val needFadeIn = AtomicBoolean(false)
 
         fun emitState() {
             onStateUpdate(
@@ -413,8 +415,8 @@ class CloudflareAudioReceiverClient(
                         jitterQueue.clear()
                         sink.flushSilence()
                         prebuffering.set(true)
-                        // Warm resume after hang-up so audio returns on the first live packet.
-                        resumePrebufferTarget.set(1)
+                        // Warm resume after hang-up so audio returns quickly.
+                        resumePrebufferTarget.set(2)
                         latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                         latestMessage = "Call ended — resuming live song..."
                         emitState()
@@ -458,13 +460,12 @@ class CloudflareAudioReceiverClient(
                                 consecutiveSilentChunks++
                                 if (consecutiveSilentChunks >= 3 && !flushedForSilence) {
                                     flushedForSilence = true
-                                    needFadeIn.set(true)
                                     sink.flushSilence()
                                     jitterQueue.clear()
                                     prebuffering.set(true)
-                                    // Warm path: resume on the first live packet after pause;
-                                    // a network stall (below) restores full safety prebuffer.
-                                    resumePrebufferTarget.set(1)
+                                    // Warm path: resume quickly on next start;
+                                    // a network stall (below) restores full safety.
+                                    resumePrebufferTarget.set(2)
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                                     latestMessage = "Source silent — waiting for playback to resume..."
                                     emitState()
@@ -473,12 +474,7 @@ class CloudflareAudioReceiverClient(
                                 consecutiveSilentChunks = 0
                                 flushedForSilence = false
                                 sink.configure(chunk.sampleRateHz, chunk.channels)
-                                val pcmToWrite = if (needFadeIn.getAndSet(false)) {
-                                    AudioStreamProtocol.applyFadeInPcm16(chunk.pcmBytes, chunk.sampleRateHz, chunk.channels)
-                                } else {
-                                    chunk.pcmBytes
-                                }
-                                sink.writePcm(pcmToWrite)
+                                sink.writePcm(chunk.pcmBytes)
                                 playing.set(true)
                                 if (latestStatus != ReceiverStatus.PLAYING) {
                                     latestStatus = ReceiverStatus.PLAYING
@@ -662,33 +658,13 @@ class CloudflareAudioReceiverClient(
                                     latestMessage = json.optString("reason", "Stream stopped by Mobile 1")
                                     wsClosed.set(true)
                                 }
-                                "playback_paused" -> {
-                                    playing.set(false)
-                                    prebuffering.set(true)
-                                    resumePrebufferTarget.set(1)
-                                    needFadeIn.set(true)
-                                    jitterQueue.clear()
-                                    sink.flushSilence()
-                                    latestStatus = ReceiverStatus.CONNECTED_BUFFERING
-                                    latestMessage = "Paused by transmitter — waiting to resume live song..."
-                                    emitState()
-                                }
-                                "playback_resumed" -> {
-                                    jitterQueue.clear()
-                                    prebuffering.set(true)
-                                    resumePrebufferTarget.set(1)
-                                    needFadeIn.set(true)
-                                    latestStatus = ReceiverStatus.CONNECTED_BUFFERING
-                                    latestMessage = "Resuming live song from Mobile 1..."
-                                    emitState()
-                                }
                                 "source_silence" -> {
                                     // Transmitter detected the source stopped/paused and
                                     // signalled out-of-band: flush buffered audio NOW
                                     // instead of playing through the jitter queue.
                                     playing.set(false)
                                     prebuffering.set(true)
-                                    resumePrebufferTarget.set(1)
+                                    resumePrebufferTarget.set(2)
                                     jitterQueue.clear()
                                     sink.flushSilence()
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING

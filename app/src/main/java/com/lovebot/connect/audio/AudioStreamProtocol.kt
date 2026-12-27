@@ -521,34 +521,4 @@ object AudioStreamProtocol {
             isSilent = db <= silenceThresholdDbfs
         )
     }
-
-    /**
-     * Applies a short linear fade-in ramp (default 8 ms) to signed 16-bit LE PCM
-     * in a copy of [pcmBytes] to eliminate audible pop/click artifacts when
-     * resuming playback after a pause, call, or track sync.
-     */
-    fun applyFadeInPcm16(
-        pcmBytes: ByteArray,
-        sampleRateHz: Int,
-        channels: Int = 1,
-        fadeMs: Int = 8
-    ): ByteArray {
-        val safeCh = if (channels == 2) 2 else 1
-        val totalFrames = pcmBytes.size / (2 * safeCh)
-        if (totalFrames <= 0) return pcmBytes
-        val fadeFrames = ((sampleRateHz.coerceAtLeast(8000) * fadeMs.coerceIn(1, 50)) / 1000)
-            .coerceIn(1, totalFrames)
-        val out = pcmBytes.copyOf()
-        val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
-        for (frame in 0 until fadeFrames) {
-            val gain = frame.toDouble() / fadeFrames.toDouble()
-            for (ch in 0 until safeCh) {
-                val byteIndex = (frame * safeCh + ch) * 2
-                val sample = buf.getShort(byteIndex).toDouble()
-                val scaled = (sample * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                buf.putShort(byteIndex, scaled.toShort())
-            }
-        }
-        return out
-    }
 }
