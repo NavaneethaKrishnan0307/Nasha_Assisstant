@@ -524,8 +524,12 @@ static void lbraTask(void*) {
         wsCfg.crt_bundle_attach = esp_crt_bundle_attach;
         wsCfg.buffer_size = 8192;
         wsCfg.task_stack = 8192;
-        wsCfg.network_timeout_ms = 20000;
-        wsCfg.ping_interval_sec = 20;
+        wsCfg.network_timeout_ms = 8000;
+        wsCfg.ping_interval_sec = 15;
+        wsCfg.keep_alive_enable = true;
+        wsCfg.keep_alive_idle = 15;
+        wsCfg.keep_alive_interval = 5;
+        wsCfg.keep_alive_count = 3;
         wsCfg.disable_auto_reconnect = true; // Session join loop fetches fresh wsTicket cleanly
 
         s_ws = esp_websocket_client_init(&wsCfg);
@@ -549,6 +553,11 @@ static void lbraTask(void*) {
                 nasha::audio_out::endMusicStream();
                 ESP_LOGI(TAG, "LBRA stream idle/stalled -> waiting for Mobile 1 packets");
             }
+            if (s_wsOpen && s_lastPacketMs > 0 && (nowMs - s_lastPacketMs > 12000)) {
+                ESP_LOGW(TAG, "LBRA WSS stalled >12s -> reconnecting session cleanly");
+                s_wsClosed = true;
+                break;
+            }
             if (s_wsOpen && (nowMs - lastTelemetry >= kTelemetryMs)) {
                 lastTelemetry = nowMs;
                 bool playingNow = s_receiving && nasha::audio_out::isPlaying() && !nasha::audio_out::isMusicPaused();
@@ -566,7 +575,7 @@ static void lbraTask(void*) {
                     static_cast<unsigned long>(s_packetsDropped),
                     static_cast<unsigned long>(s_sampleRateHz)
                 );
-                esp_websocket_client_send_text(s_ws, tel, static_cast<int>(std::strlen(tel)), pdMS_TO_TICKS(300));
+                esp_websocket_client_send_text(s_ws, tel, static_cast<int>(std::strlen(tel)), pdMS_TO_TICKS(500));
             }
             vTaskDelay(pdMS_TO_TICKS(200));
         }
