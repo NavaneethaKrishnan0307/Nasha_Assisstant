@@ -91,8 +91,8 @@ static void setPhysWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
     sendCmd(0x2C);
 }
 
-// Flushes the full 320x240 logical landscape canvas rotated 90° CCW onto physical 240x320 GRAM
-// (14-pin header on LEFT, 4-pin SD header on RIGHT — exact breadboard orientation, 100% full screen!)
+// Flushes the full 320x240 logical landscape canvas rotated 90° CW onto physical 240x320 GRAM
+// Matches expected layout: 4-pin SD header (J4) on LEFT, 14-pin header (J2) on RIGHT, upright.
 static void flushFullLocked() {
     if (!s_ready || !s_fb) return;
     setPhysWindow(0, 0, kPhysW - 1, kPhysH - 1);
@@ -100,9 +100,9 @@ static void flushFullLocked() {
 
     uint16_t rowOut[kPhysW];
     for (uint16_t py = 0; py < kPhysH; ++py) {
-        const uint16_t lx = py; // 0..319
+        const uint16_t lx = (kWidth - 1) - py; // py=319 (J4/SD) -> LEFT, py=0 (J2/14-pin) -> RIGHT
         for (uint16_t px = 0; px < kPhysW; ++px) {
-            const uint16_t ly = (kHeight - 1) - px; // 239..0
+            const uint16_t ly = px; // px=0 -> TOP, px=239 -> BOTTOM
             rowOut[px] = s_fb[ly * kWidth + lx];
         }
         spi_transaction_t t = {};
