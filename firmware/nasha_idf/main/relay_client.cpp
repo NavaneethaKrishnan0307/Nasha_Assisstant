@@ -6,7 +6,11 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_websocket_client.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include "nvs.h"
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -15,13 +19,35 @@ namespace nasha::relay {
 static const char* TAG = "nasha_relay";
 static esp_websocket_client_handle_t s_ws = nullptr;
 static Callbacks s_callbacks;
-static bool s_connected = false;
+static volatile bool s_connected = false;
 static std::string s_authHeader;
 static uint8_t s_binReasmBuf[16384];
 static size_t s_binReasmLen = 0;
 static char s_txtReasmBuf[16384];
 static size_t s_txtReasmLen = 0;
 static uint8_t s_lastOpCode = 0;
+
+// Async TX queue so neither onWsEvent callbacks nor heartbeatTask EVER block or re-enter
+// esp_websocket_client's internal lock (eliminates 5000 ms lock timeouts & mid-voice disconnects!).
+static QueueHandle_t s_txQueue = nullptr;
+static TaskHandle_t s_txTask = nullptr;
+
+static void wsTxTask(void*) {
+    char* msg = nullptr;
+    while (true) {
+        if (xQueueReceive(s_txQueue, &msg, pdMS_TO_TICKS(100)) == pdTRUE && msg) {
+            if (s_connected && s_ws && esp_websocket_client_is_connected(s_ws)) {
+                size_t len = std::strlen(msg);
+                int sent = esp_websocket_client_send_text(s_ws, msg, static_cast<int>(len), pdMS_TO_TICKS(1500));
+                if (sent < 0) {
+                    ESP_LOGW(TAG, "Async control send timed out/failed (%u B)", static_cast<unsigned>(len));
+                }
+            }
+            std::free(msg);
+            msg = nullptr;
+        }
+    }
+}
 
 static bool readNvsString(nvs_handle_t h, const char* key, std::string& out) {
     size_t len = 0;
@@ -202,13 +228,22 @@ bool startWebSocket(
     wsCfg.uri = uri.c_str();
     wsCfg.headers = s_authHeader.c_str();
     wsCfg.crt_bundle_attach = esp_crt_bundle_attach;
-    wsCfg.buffer_size = 4096;
+    wsCfg.buffer_size = 8192; // Cuts fragmentation of 9624-byte TTS packets (smoother voice!)
+    wsCfg.task_stack = 8192;  // Generous stack for TLS 1.3 + cJSON + callbacks
     wsCfg.reconnect_timeout_ms = NASHA_RECONNECT_BASE_MS;
-    wsCfg.network_timeout_ms = 12000;
+    wsCfg.network_timeout_ms = 20000;
+    wsCfg.ping_interval_sec = 20; // Safe built-in WS ping handled inside WS task (no lock contention)
     wsCfg.keep_alive_enable = true;
-    wsCfg.keep_alive_idle = 15;
-    wsCfg.keep_alive_interval = 5;
-    wsCfg.keep_alive_count = 3;
+    wsCfg.keep_alive_idle = 25;
+    wsCfg.keep_alive_interval = 10;
+    wsCfg.keep_alive_count = 4;
+
+    if (!s_txQueue) {
+        s_txQueue = xQueueCreate(16, sizeof(char*));
+    }
+    if (!s_txTask && s_txQueue) {
+        xTaskCreatePinnedToCore(wsTxTask, "nasha_wstx", 4096, nullptr, 2, &s_txTask, 0);
+    }
 
     s_ws = esp_websocket_client_init(&wsCfg);
     if (!s_ws) return false;
@@ -232,14 +267,25 @@ bool isConnected() {
 }
 
 bool sendControlJson(const std::string& json) {
-    if (!isConnected()) return false;
-    int sent = esp_websocket_client_send_text(s_ws, json.c_str(), static_cast<int>(json.size()), pdMS_TO_TICKS(5000));
-    return sent >= 0;
+    if (!isConnected() || json.empty()) return false;
+    if (!s_txQueue) {
+        int sent = esp_websocket_client_send_text(s_ws, json.c_str(), static_cast<int>(json.size()), pdMS_TO_TICKS(1500));
+        return sent >= 0;
+    }
+    char* copy = static_cast<char*>(std::malloc(json.size() + 1));
+    if (!copy) return false;
+    std::memcpy(copy, json.c_str(), json.size() + 1);
+    if (xQueueSend(s_txQueue, &copy, 0) != pdTRUE) {
+        std::free(copy);
+        ESP_LOGW(TAG, "Control TX queue full — dropped frame");
+        return false;
+    }
+    return true;
 }
 
 bool sendBinaryFrame(const uint8_t* data, size_t len) {
     if (!isConnected() || !data || len == 0) return false;
-    int sent = esp_websocket_client_send_bin(s_ws, reinterpret_cast<const char*>(data), static_cast<int>(len), pdMS_TO_TICKS(10000));
+    int sent = esp_websocket_client_send_bin(s_ws, reinterpret_cast<const char*>(data), static_cast<int>(len), pdMS_TO_TICKS(3000));
     return sent >= 0;
 }
 

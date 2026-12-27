@@ -13,9 +13,10 @@
 namespace nasha::audio_out {
 
 static const char* TAG = "nasha_spk";
-static constexpr size_t kRingCapacityBytes = 512 * 1024; // ~10.9 s @ 24 kHz mono s16le
-static constexpr size_t kPrebufferBytes    = 38400;      // 0.8 s jitter cushion (fills in <60 ms)
-static constexpr size_t kFadeInSamples     = 64;         // ~2.6 ms pop-free start ramp
+static constexpr size_t kRingCapacityBytes   = 512 * 1024; // ~10.9 s @ 24 kHz mono s16le
+static constexpr size_t kPrebufferBytes      = 19200;      // 0.4 s initial cushion (fast, smooth start)
+static constexpr size_t kRebufferBytes       = 9600;       // 0.2 s gentle recovery if a brief dip occurs
+static constexpr size_t kFadeInSamples       = 64;         // ~2.6 ms pop-free start ramp
 
 static i2s_chan_handle_t s_txChan = nullptr;
 static uint8_t* s_ringBuf = nullptr;
@@ -23,9 +24,10 @@ static volatile size_t s_head = 0;
 static volatile size_t s_tail = 0;
 static volatile size_t s_count = 0;
 static volatile bool s_prebuffering = true;
+static volatile size_t s_prebufferTarget = kPrebufferBytes;
 static volatile bool s_streaming = false;
 static volatile bool s_playing = false;
-static volatile float s_volume = 0.72f; // Clean headroom on 5V MAX98357A (adjust with vol+/vol-)
+static volatile float s_volume = 1.00f; // 100% volume with soft-knee limiter above 26000
 static volatile bool s_muted = false;
 static volatile bool s_ducked = false;
 static volatile bool s_currentStreamIsMusic = false;
@@ -50,13 +52,14 @@ static void ringClear() {
     s_tail = 0;
     s_count = 0;
     s_prebuffering = true;
+    s_prebufferTarget = kPrebufferBytes;
     xSemaphoreGive(s_ringMtx);
 }
 
 static size_t ringPush(const uint8_t* data, size_t len) {
     if (!s_ringBuf || !s_ringMtx || len < 2) return 0;
     len &= ~1U;
-    xSemaphoreTake(s_ringMtx, portMAX_DELAY);
+    if (xSemaphoreTake(s_ringMtx, pdMS_TO_TICKS(25)) != pdTRUE) return 0;
     size_t space = kRingCapacityBytes - s_count;
     if (len > space) len = space;
     len &= ~1U;
@@ -70,7 +73,7 @@ static size_t ringPush(const uint8_t* data, size_t len) {
         }
         s_head = (s_head + len) % kRingCapacityBytes;
         s_count += len;
-        if (s_prebuffering && s_count >= kPrebufferBytes) {
+        if (s_prebuffering && s_count >= s_prebufferTarget) {
             s_prebuffering = false;
         }
     }
@@ -98,6 +101,8 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
             s_count -= avail;
             popped = avail;
             if (s_count == 0 && s_streaming) {
+                // Only gently rebuffer 0.2 s on a brief dip (never stall 0.8 s mid-sentence!)
+                s_prebufferTarget = kRebufferBytes;
                 s_prebuffering = true;
             }
         }
@@ -106,10 +111,10 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
     return popped;
 }
 
-// Gentle soft-knee limiter above 24000 so loud peaks stay clean & warm instead of crackling
+// Gentle soft-knee limiter above 26000 so 100% volume stays loud, clean & crack-free
 static inline int16_t softLimit(float x) {
-    constexpr float kKnee = 24000.0f;
-    constexpr float kMax  = 31500.0f;
+    constexpr float kKnee = 26000.0f;
+    constexpr float kMax  = 32000.0f;
     float ax = std::fabs(x);
     if (ax <= kKnee) return static_cast<int16_t>(x);
     float excess = (ax - kKnee) / (kMax - kKnee);
