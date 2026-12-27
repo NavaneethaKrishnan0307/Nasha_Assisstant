@@ -15,5 +15,5 @@ new_sqlite_classes = ["NashaRelay"]
 PAIRING_TTL_SECONDS = "300"
 MAX_CONTROL_BYTES = "16384"
 MAX_AUDIO_FRAME_BYTES = "32768"
-RATE_LIMIT_PER_SEC = "40"
+RATE_LIMIT_PER_SEC = "120"
 # Set optional secret via: npx wrangler secret put RELAY_PEPPER

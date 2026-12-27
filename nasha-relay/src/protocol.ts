@@ -39,7 +39,7 @@ export const FLAG_END_OF_UTTERANCE = 0x0002;
 
 export const DEFAULT_MAX_CONTROL_BYTES = 16_384;
 export const DEFAULT_MAX_AUDIO_FRAME_BYTES = 32_768;
-export const DEFAULT_RATE_LIMIT_PER_SEC = 40;
+export const DEFAULT_RATE_LIMIT_PER_SEC = 120;
 
 export const ALLOWED_CONTROL_TYPES = [
   "hello",
