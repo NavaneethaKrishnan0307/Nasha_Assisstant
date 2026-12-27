@@ -128,4 +128,23 @@ class AudioOutputRouteSelectorTest {
         assertEquals("Earbuds Pro (Bluetooth Audio)", AudioOutputRouteSelector.formatActiveLabel(btA2dp))
         assertEquals("Phone Speaker", AudioOutputRouteSelector.formatActiveLabel(phoneSpeaker))
     }
+
+    @Test
+    fun filterBluetoothMusicDevices_hidesDuplicateScoForSamePhysicalDevice() {
+        val scoOnlyHeadset = AudioOutputDevice(
+            id = 6,
+            name = "Mono Earpiece",
+            address = "11:22:33:44:55:66",
+            deviceType = AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            typeLabel = "Bluetooth Hands-Free",
+            isBluetooth = true,
+            isSpeaker = false,
+            isWiredHeadset = false,
+            isScoOrBleHeadset = true
+        )
+        val result = AudioOutputRouteSelector.filterBluetoothMusicDevices(
+            listOf(phoneSpeaker, btSco, btA2dp, scoOnlyHeadset)
+        )
+        assertEquals(listOf(btA2dp, scoOnlyHeadset), result)
+    }
 }

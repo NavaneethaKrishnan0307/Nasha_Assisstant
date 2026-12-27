@@ -77,14 +77,35 @@ object AudioOutputRouteSelector {
         }
     }
 
+    /**
+     * Groups connected Bluetooth outputs by physical device (MAC address when
+     * available, otherwise name) and keeps only the highest-quality music profile
+     * (A2DP / LE Audio) so a single pair of earbuds does not appear twice as both
+     * "Bluetooth Audio" and "Bluetooth Hands-Free". SCO is kept only if a device
+     * has no A2DP / LE Audio profile.
+     */
+    fun filterBluetoothMusicDevices(devices: List<AudioOutputDevice>): List<AudioOutputDevice> {
+        return devices
+            .filter { it.isBluetooth }
+            .sortedBy { bluetoothPriority(it) }
+            .groupBy { device ->
+                if (device.address.isNotBlank()) {
+                    "addr:${device.address.lowercase()}"
+                } else {
+                    "name:${device.displayName.lowercase()}"
+                }
+            }
+            .values
+            .map { group -> group.first() }
+            .sortedBy { bluetoothPriority(it) }
+    }
+
     fun selectDevice(
         availableDevices: List<AudioOutputDevice>,
         selectedRoute: AudioOutputRoute,
         preferredBluetoothKey: String? = null
     ): AudioOutputDevice? {
-        val btDevices = availableDevices
-            .filter { it.isBluetooth }
-            .sortedBy { bluetoothPriority(it) }
+        val btDevices = filterBluetoothMusicDevices(availableDevices)
         val wiredDevices = availableDevices.filter { it.isWiredHeadset }
         val speaker = availableDevices.firstOrNull { it.isSpeaker }
 
@@ -266,10 +287,7 @@ object AudioOutputRouter {
         }
 
         val mapped = rawInfos.mapNotNull { info -> toDescriptor(info) }
-        val btList = mapped
-            .filter { it.isBluetooth }
-            .sortedBy { AudioOutputRouteSelector.bluetoothPriority(it) }
-            .distinctBy { it.stableKey }
+        val btList = AudioOutputRouteSelector.filterBluetoothMusicDevices(mapped)
 
         val current = _state.value
         val selectedDescriptor = AudioOutputRouteSelector.selectDevice(
