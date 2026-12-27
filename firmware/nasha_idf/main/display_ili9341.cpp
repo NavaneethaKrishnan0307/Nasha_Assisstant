@@ -185,11 +185,11 @@ static void drawTextCentered(uint16_t y, const char* text, uint16_t fg, uint16_t
 }
 
 static void drawHeaderLocked() {
-    fillRect(0, 0, kWidth, 30, kHeader);
-    drawText(10, 8, s_botName, kWhite, kHeader, 2, 16);
+    fillRect(0, 0, kWidth, 32, kHeader);
+    drawText(12, 9, s_botName, kWhite, kHeader, 2, 16);
     const char* badge = s_appOk ? "APP ON" : (s_relayOk ? "RELAY" : (s_wifiOk ? "WIFI" : "OFF"));
     uint16_t bCol = s_appOk ? kGreen : (s_relayOk ? kCyan : (s_wifiOk ? kAmber : kPink));
-    drawText(235, 11, badge, bCol, kHeader, 1, 10);
+    drawText(242, 12, badge, bCol, kHeader, 1, 10);
 }
 
 static void drawEyesLocked(uint16_t eyeColor, bool wide = false) {
@@ -252,20 +252,38 @@ esp_err_t init() {
     vTaskDelay(pdMS_TO_TICKS(120));
 
     sendCmd(0x01); // SWRESET
-    vTaskDelay(pdMS_TO_TICKS(120));
-    sendCmd(0x11); // SLPOUT
-    vTaskDelay(pdMS_TO_TICKS(120));
+    vTaskDelay(pdMS_TO_TICKS(150));
 
-    uint8_t pixFmt = 0x55; // RGB565
-    sendCmd(0x3A); sendData(&pixFmt, 1);
+    // Standard ILI9341 panel init sequence (matches Adafruit_ILI9341::begin())
+    { const uint8_t d[] = {0x03, 0x80, 0x02}; sendCmd(0xEF); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x00, 0xC1, 0x30}; sendCmd(0xCF); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x64, 0x03, 0x12, 0x81}; sendCmd(0xED); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x85, 0x00, 0x78}; sendCmd(0xE8); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x39, 0x2C, 0x00, 0x34, 0x02}; sendCmd(0xCB); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x20}; sendCmd(0xF7); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x00, 0x00}; sendCmd(0xEA); sendData(d, sizeof(d)); }
+    { const uint8_t d[] = {0x23}; sendCmd(0xC0); sendData(d, sizeof(d)); }       // Power control 1
+    { const uint8_t d[] = {0x10}; sendCmd(0xC1); sendData(d, sizeof(d)); }       // Power control 2
+    { const uint8_t d[] = {0x3E, 0x28}; sendCmd(0xC5); sendData(d, sizeof(d)); } // VCOM control 1
+    { const uint8_t d[] = {0x86}; sendCmd(0xC7); sendData(d, sizeof(d)); }       // VCOM control 2
 
-    uint8_t madctl = NASHA_TFT_MADCTL; // Verified 0x40 (RGB landscape 320x240)
+    uint8_t madctl = NASHA_TFT_MADCTL; // 0x20 = MV=1, RGB, full 320x240 landscape
     sendCmd(0x36); sendData(&madctl, 1);
 
+    { const uint8_t d[] = {0x55}; sendCmd(0x3A); sendData(d, sizeof(d)); }       // RGB565
+    { const uint8_t d[] = {0x00, 0x18}; sendCmd(0xB1); sendData(d, sizeof(d)); } // Frame rate
+    { const uint8_t d[] = {0x08, 0x82, 0x27}; sendCmd(0xB6); sendData(d, sizeof(d)); } // Display function control
+    { const uint8_t d[] = {0x00}; sendCmd(0xF2); sendData(d, sizeof(d)); }       // 3Gamma disable
+    { const uint8_t d[] = {0x01}; sendCmd(0x26); sendData(d, sizeof(d)); }       // Gamma curve 1
+
+    sendCmd(0x11); // SLPOUT
+    vTaskDelay(pdMS_TO_TICKS(150));
     sendCmd(0x29); // DISPON
     vTaskDelay(pdMS_TO_TICKS(20));
 
     s_ready = true;
+    // Clear the ENTIRE 320x240 GRAM immediately so zero snow/static remains
+    fillRect(0, 0, kWidth, kHeight, kBg);
     showMode(Mode::BOOT, "STARTING...", "NASHA OS");
     ESP_LOGI(TAG, "ILI9341 ready (320x240, CS=%d DC=%d RST=%d MADCTL=0x%02X)",
              NASHA_TFT_CS_PIN, NASHA_TFT_DC_PIN, NASHA_TFT_RST_PIN, NASHA_TFT_MADCTL);
@@ -337,11 +355,11 @@ void showMode(Mode mode, const char* line1, const char* line2) {
 void showPairingCode(const char* code, const char* ipStr) {
     if (!s_ready || !s_mtx || !code) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return;
-    fillRect(0, 30, kWidth, kHeight - 30, kBg);
+    fillRect(0, 0, kWidth, kHeight, kBg);
     drawHeaderLocked();
-    fillRect(26, 62, kWidth - 52, 120, kCard);
-    drawTextCentered(76, "PAIRING CODE", kAccent, kCard, 2);
-    drawTextCentered(116, code, kGreen, kCard, 4);
+    fillRect(26, 56, kWidth - 52, 126, kCard);
+    drawTextCentered(72, "PAIRING CODE", kAccent, kCard, 2);
+    drawTextCentered(114, code, kGreen, kCard, 4);
     drawTextCentered(196, ipStr ? ipStr : s_ip, kMuted, kBg, 1);
     drawTextCentered(214, "ENTER IN NASHA APP", kMuted, kBg, 1);
     xSemaphoreGive(s_mtx);
