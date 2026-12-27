@@ -4,6 +4,7 @@
 #include "nasha_config.h"
 #include "cJSON.h"
 #include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
 #include "protocol.h"
 #include "relay_client.h"
 #include "wifi_manager.h"
@@ -246,18 +247,37 @@ static void handleSerialLine(const std::string& rawLine) {
 static void serialConsoleTask(void*) {
     std::string buf;
     buf.reserve(192);
-    ESP_LOGI(TAG, "Serial test console ready! Type 'help' or any sentence (e.g. 'play Believer on Spotify').");
+
+    usb_serial_jtag_driver_config_t usbCfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    usbCfg.rx_buffer_size = 512;
+    usbCfg.tx_buffer_size = 256;
+    bool useUsbJtag = (usb_serial_jtag_driver_install(&usbCfg) == ESP_OK);
+
+    ESP_LOGI(TAG, "Serial test console ready (%s)! Click inside idf_monitor, type 'help' or any sentence, and press Enter.",
+             useUsbJtag ? "USB-Serial-JTAG" : "UART stdin");
+    uint8_t ch = 0;
     while (true) {
-        int ch = std::getchar();
-        if (ch == EOF) {
-            vTaskDelay(pdMS_TO_TICKS(25));
-            continue;
+        int got = 0;
+        if (useUsbJtag) {
+            got = usb_serial_jtag_read_bytes(&ch, 1, pdMS_TO_TICKS(50));
+        } else {
+            int c = std::getchar();
+            if (c != EOF) {
+                ch = static_cast<uint8_t>(c);
+                got = 1;
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(25));
+            }
         }
+        if (got <= 0) continue;
+
         if (ch == '\n' || ch == '\r') {
             if (!buf.empty()) {
                 handleSerialLine(buf);
                 buf.clear();
             }
+        } else if (ch == 0x08 || ch == 0x7F) { // backspace / delete
+            if (!buf.empty()) buf.pop_back();
         } else if (buf.size() < 240 && ch >= 32 && ch < 127) {
             buf.push_back(static_cast<char>(ch));
         }

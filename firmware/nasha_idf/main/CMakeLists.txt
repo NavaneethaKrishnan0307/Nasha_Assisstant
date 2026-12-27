@@ -22,6 +22,7 @@ idf_component_register(
         mbedtls
         json
         driver
+        esp_driver_usb_serial_jtag
         freertos
         esp_websocket_client
         espressif__esp-sr
