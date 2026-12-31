@@ -789,7 +789,10 @@ test("Configured GEMINI_MODEL override falls back to Gemma when the Gemini model
     GEMINI_MODEL: "gemma-3-27b-it"
   };
 
-  const handler = createWorkerHandler({ fetchImpl: mockFetch });
+  const handler = createWorkerHandler({
+    fetchImpl: mockFetch,
+    nowProvider: () => new Date("2026-12-07T08:00:00Z")
+  });
   const res = await handler.fetch(
     new Request("https://example.com/", {
       method: "POST",

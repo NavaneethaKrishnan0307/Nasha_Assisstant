@@ -1841,7 +1841,11 @@ test("4006 neuron-limit fallback handles tool-outputs, deterministic/lifestyle f
     }
   });
 
-  const handler = createWorkerHandler({ fetchImpl: mockFetch, preferenceStore: prefStore });
+  const handler = createWorkerHandler({
+    fetchImpl: mockFetch,
+    preferenceStore: prefStore,
+    nowProvider: () => new Date("2026-12-07T08:00:00Z")
+  });
 
   // 1. Immediate 4006 on lifestyle query -> no retry (1 AI call), safe JS fallback using real tool output, uncached
   aiCallCount = 0;
