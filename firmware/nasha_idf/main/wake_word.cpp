@@ -47,7 +47,10 @@ static int s_mnChunkSize = 0;
 static int16_t s_mnAccumBuf[1024];
 static int s_mnAccumCount = 0;
 static bool s_mnReady = false;
-static float s_mnDetThreshold = 0.32f;
+static float s_mnDetThreshold = 0.48f;
+static int64_t s_lastLoudVoiceUs = 0;
+static float s_recentPeakRms = 0.0f;
+static uint32_t s_quietRejectedCount = 0;
 
 static void initMultiNetNasha() {
     s_models = esp_srmodel_init("model");
@@ -75,7 +78,7 @@ static void initMultiNetNasha() {
         ESP_LOGW(TAG, "Unexpected MultiNet chunksize: %d", s_mnChunkSize);
         return;
     }
-    // Balanced threshold (0.32) catches "NASHA" reliably while reducing false triggers from TV/room noise
+    // Strict threshold (0.48) + speech-energy gate prevents noise/TV from triggering "NASHA"
     s_multinet->set_det_threshold(s_mnData, s_mnDetThreshold);
     esp_mn_commands_alloc(s_multinet, s_mnData);
     esp_mn_commands_clear();
@@ -239,6 +242,17 @@ float getDetThreshold() {
     return s_mnDetThreshold;
 }
 
+void setMinWakeRms(float rms) {
+    if (rms < 100.0f) rms = 100.0f;
+    if (rms > 10000.0f) rms = 10000.0f;
+    s_cfg.minTriggerRms = rms;
+    ESP_LOGI(TAG, "Wake min speech RMS gate -> %.0f", s_cfg.minTriggerRms);
+}
+
+float getMinWakeRms() {
+    return s_cfg.minTriggerRms;
+}
+
 bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in::FrameStats& stats) {
     const int64_t tUs = esp_timer_get_time();
     const bool chimeActive = nasha::audio_out::isChimePlaying();
@@ -369,6 +383,18 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
         return false;
     }
 
+    // Track recent post-NS voice energy so faint room noise can NEVER trigger MultiNet "NASHA".
+    const float wakeGate = std::fmax(s_diag.noiseFloorRms * s_cfg.snrRatioTrigger, s_cfg.minTriggerRms);
+    if (s_state == State::LOCAL_LISTENING && !echoActive) {
+        if (stats.rms >= wakeGate && stats.rms <= s_cfg.maxTriggerRms) {
+            s_lastLoudVoiceUs = tUs;
+            if (stats.rms > s_recentPeakRms) s_recentPeakRms = stats.rms;
+            s_diag.lastSpeechRms = stats.rms;
+        } else if ((tUs - s_lastLoudVoiceUs) > 1200000LL) {
+            s_recentPeakRms = stats.rms;
+        }
+    }
+
     // 1. Primary: ESP-SR MultiNet 6 local wake-word ("nasha")
     if (s_mnReady && s_multinet && s_mnData && pcm16 && samples > 0) {
         size_t pos = 0;
@@ -389,13 +415,20 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
                     esp_mn_results_t* res = s_multinet->get_results(s_mnData);
                     int cmdId = (res && res->num > 0) ? res->command_id[0] : 0;
                     float prob = (res && res->num > 0) ? res->prob[0] : 0.0f;
-                    ESP_LOGI(TAG, "MultiNet DETECTED cmd=%d prob=%.2f text='%s'",
-                             cmdId, prob, (res ? res->string : ""));
+                    const bool hadSpeechEnergy = ((tUs - s_lastLoudVoiceUs) <= 1200000LL);
                     s_multinet->clean(s_mnData);
-                    if (cmdId == 1) {
+                    if (cmdId == 1 && hadSpeechEnergy) {
+                        ESP_LOGI(TAG, "MultiNet ACCEPTED cmd=%d prob=%.2f peakRMS=%.0f gate=%.0f text='%s'",
+                                 cmdId, prob, s_recentPeakRms, wakeGate, (res ? res->string : ""));
+                        s_lastLoudVoiceUs = 0;
+                        s_recentPeakRms = 0.0f;
                         triggerWake("multinet_nasha");
                         return true;
                     }
+                    s_quietRejectedCount++;
+                    ESP_LOGI(TAG, "MultiNet IGNORED (cmd=%d prob=%.2f, too quiet: peakRMS=%.0f < gate=%.0f, rej=%lu)",
+                             cmdId, prob, s_recentPeakRms, wakeGate,
+                             static_cast<unsigned long>(s_quietRejectedCount));
                 } else if (mnState == ESP_MN_STATE_TIMEOUT) {
                     s_multinet->clean(s_mnData);
                 }

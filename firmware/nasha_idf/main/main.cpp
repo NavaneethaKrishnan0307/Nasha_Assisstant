@@ -149,9 +149,10 @@ static void handleSerialLine(const std::string& rawLine) {
         ESP_LOGI(TAG, "  micmon [sec]    -> Stream live RMS/peak meter for N seconds (default 5, max 20)");
         ESP_LOGI(TAG, "  gain <10-16>    -> Set INMP441 bit-shift gain (lower=louder, default 15)");
         ESP_LOGI(TAG, "  vad <100-15000> -> Set VAD RMS threshold (default 650)");
-        ESP_LOGI(TAG, "  mnthr <0.05-0.95> -> Set MultiNet wake threshold (default 0.32, lower=more sensitive)");
+        ESP_LOGI(TAG, "  mnthr <0.05-0.95> -> Set MultiNet wake threshold (default 0.48, higher=stricter)");
+        ESP_LOGI(TAG, "  wakerms <100-10000> -> Set min speech RMS gate for wake (default 400)");
         ESP_LOGI(TAG, "  ns <off|0|1|2>  -> WebRTC noise cancellation (off, 0=mild, 1=med default, 2=aggr)");
-        ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening after replies");
+        ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening (default off)");
         ESP_LOGI(TAG, "  disp idle|listen|think|speak|clear -> Preview TFT modes");
         return;
     }
@@ -295,9 +296,10 @@ static void handleSerialLine(const std::string& rawLine) {
         auto d = nasha::wake::getDiagnostics();
         auto c = nasha::wake::getConfig();
         auto md = nasha::audio_in::getDiagnostics();
-        ESP_LOGI(TAG, "Mic diag: shift=%d vad=%.0f ns=%d mnThr=%.2f rawRMS=%.0f liveRMS=%.0f peak=%d clip=%d floor=%.0f ref=%.0f",
+        ESP_LOGI(TAG, "Mic diag: shift=%d vad=%.0f ns=%d mnThr=%.2f wakeRMS=%.0f rawRMS=%.0f liveRMS=%.0f peak=%d clip=%d floor=%.0f ref=%.0f",
                  nasha::audio_in::getGainShift(), nasha::audio_in::getVadThreshold(),
                  nasha::audio_in::getNsMode(), nasha::wake::getDetThreshold(),
+                 nasha::wake::getMinWakeRms(),
                  md.lastFrameRawRms, md.lastFrameRms, md.lastFramePeak, md.lastFrameClipped ? 1 : 0,
                  d.noiseFloorRms, d.lastRefRms);
         ESP_LOGI(TAG, "Wake/Cont: state=%d triggers=%lu followUps=%lu echoSupp=%lu cont=%s | lastCmd=%lums rms=%.0f peak=%d gain=%.2fx",
@@ -346,6 +348,12 @@ static void handleSerialLine(const std::string& rawLine) {
     if (lower.rfind("mnthr ", 0) == 0) {
         float thr = static_cast<float>(std::atof(lower.c_str() + 6));
         nasha::wake::setDetThreshold(thr);
+        return;
+    }
+
+    if (lower.rfind("wakerms ", 0) == 0) {
+        float rms = static_cast<float>(std::atof(lower.c_str() + 8));
+        nasha::wake::setMinWakeRms(rms);
         return;
     }
 

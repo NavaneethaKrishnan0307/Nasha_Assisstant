@@ -15,8 +15,8 @@ enum class State {
 };
 
 struct Config {
-    float snrRatioTrigger    = 2.6f;    // Speech RMS must exceed noiseFloor * ratio
-    float minTriggerRms      = 650.0f;  // Lower floor for clear quiet-room pickup (1 m)
+    float snrRatioTrigger    = 3.0f;    // Speech RMS must exceed noiseFloor * ratio
+    float minTriggerRms      = 400.0f;  // Min speech RMS (post-NS) required to accept MultiNet "nasha" wake
     float maxTriggerRms      = 28000.0f;
     uint32_t minSpeechMs     = 240;     // Ignore brief pops / clicks
     uint32_t endSilenceMs    = 1300;    // Natural pause tolerance before audio_end
@@ -25,7 +25,7 @@ struct Config {
     uint32_t cooldownMs      = 1500;    // Prevent double triggers
     float echoRefSuppressRms = 400.0f;  // Suppress wake while speaker outputs sound
     bool autoTriggerOnVad    = false;   // Keep false — use ESP-SR MultiNet "nasha"
-    bool continuousListening = true;    // Auto-resume listening after each TTS reply (say "bye" or pause to exit)
+    bool continuousListening = false;   // Wake ONLY when "Nasha" is called (toggle via 'cont on')
 };
 
 struct Diagnostics {
@@ -60,6 +60,10 @@ bool isContinuousListening();
 // Runtime tuning for ESP-SR MultiNet wake-word threshold (0.05..0.95, lower = more sensitive).
 void setDetThreshold(float thr);
 float getDetThreshold();
+
+// Runtime tuning for minimum post-NS speech RMS required to accept a wake match.
+void setMinWakeRms(float rms);
+float getMinWakeRms();
 
 // Feed speaker playback reference RMS for single-mic echo gating / future ESP-SR AEC.
 void onSpeakerReference(const int16_t* pcm16, size_t samples, uint32_t sampleRateHz);
