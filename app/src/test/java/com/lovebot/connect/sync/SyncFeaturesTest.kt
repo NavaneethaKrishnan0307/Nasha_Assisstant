@@ -79,7 +79,8 @@ class SyncFeaturesTest {
 
     @Test
     fun protocol_containsAllSyncTypesAndMusicStream() {
-        assertEquals(36, NashaRelayProtocol.ALLOWED_CONTROL_TYPES.size)
+        assertEquals(37, NashaRelayProtocol.ALLOWED_CONTROL_TYPES.size)
+        assertTrue(NashaRelayProtocol.ALLOWED_CONTROL_TYPES.contains("anim_control"))
         assertTrue(NashaRelayProtocol.ALLOWED_CONTROL_TYPES.contains("reminders_sync"))
         assertTrue(NashaRelayProtocol.ALLOWED_CONTROL_TYPES.contains("chat_history_sync"))
         assertTrue(NashaRelayProtocol.ALLOWED_CONTROL_TYPES.contains("device_status"))

@@ -54,9 +54,9 @@ class AudioStreamManager {
     }
 
     /**
-     * Streams a 24 kHz mono s16le PCM buffer in 160 ms (7680-byte) single-frame NSHR packets.
-     * 7680 + 24 = 7704 bytes fits inside a single 8192-byte WebSocket/TLS frame (ZERO fragmentation).
-     * 45 ms pacing = ~22 pkt/s (3.5x real-time) -> ZERO relay rate-limit drops!
+     * Streams a 24 kHz mono s16le PCM buffer in 80 ms (3840-byte) single-frame NSHR packets.
+     * 55 ms pacing = ~18 pkt/s (~70 KB/s, 1.45x real-time) -> avoids mobile hotspot & Cloudflare
+     * bufferbloat/TCP stalls while ESP32 buffers the full utterance smoothly.
      */
     suspend fun streamDownlinkPcm24k(
         sessionId: String,
@@ -64,7 +64,7 @@ class AudioStreamManager {
         isLastChunkOfUtterance: Boolean,
         sendBinary: (ByteArray) -> Boolean
     ) {
-        val packetBytes = 7680 // 160 ms @ 24 kHz mono s16le (even, single WS/TLS frame)
+        val packetBytes = 3840 // 80 ms @ 24 kHz mono s16le (smooth small TLS/WS frame)
         var offset = 0
         val totalBytes = pcm24kLe.size and 1.inv()
         while (offset < totalBytes) {
@@ -84,7 +84,7 @@ class AudioStreamManager {
             )
             sendBinary(frame)
             offset = end
-            if (offset < totalBytes) delay(45L)
+            if (offset < totalBytes) delay(55L)
         }
     }
 

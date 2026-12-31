@@ -111,6 +111,7 @@ fun SpotifyScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val data = result.data
+        android.util.Log.i("SpotifyScreen", "MediaProjection result: code=${result.resultCode} hasData=${data != null}")
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             UniversalAudioCaptureManager.startStreamingWithProjection(
                 context = context,
@@ -145,7 +146,14 @@ fun SpotifyScreen(
             ).show()
             return
         }
-        mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            projectionManager.createScreenCaptureIntent(
+                android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+            )
+        } else {
+            projectionManager.createScreenCaptureIntent()
+        }
+        mediaProjectionLauncher.launch(captureIntent)
     }
 
     val notificationPermLauncher = rememberLauncherForActivityResult(

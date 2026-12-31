@@ -20,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -185,7 +186,9 @@ fun TftDisplayMockup(
                                     tech = DisplayTech.TFT_COLOR,
                                     driver = "ST7789",
                                     displayType = "TFT IPS",
-                                    colorMode = config.pixelFormat.label
+                                    colorMode = config.pixelFormat.label,
+                                    monoFgColor = if (isOled) config.phosphorColor.onColor.toArgb() else config.monoFgColor,
+                                    monoBgColor = if (isOled) 0xFF000000.toInt() else config.monoBgColor
                                 )
                             )
                         }
@@ -468,7 +471,9 @@ fun TftDisplayMockup(
                                             driver = "SSD1306",
                                             displayType = "OLED SSD1306",
                                             pixelFormat = StudioPixelFormat.MONOCHROME,
-                                            colorMode = "Monochrome"
+                                            colorMode = "Monochrome",
+                                            monoFgColor = phosphor.onColor.toArgb(),
+                                            monoBgColor = 0xFF000000.toInt()
                                         )
                                     )
                                 }

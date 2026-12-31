@@ -43,7 +43,7 @@ object NashaRelayProtocol {
 
     val ALLOWED_CONTROL_TYPES = setOf(
         "hello", "ready", "wake_detected", "audio_start", "audio_end",
-        "thinking", "transcript", "tts_start", "tts_end", "cancel",
+        "thinking", "transcript", "tts_start", "tts_ready", "tts_end", "cancel",
         "ping", "pong", "error", "disconnect",
         "reminders_request", "reminders_sync", "reminder_upsert",
         "reminder_delete", "reminder_complete", "reminder_fired",
@@ -141,6 +141,20 @@ object NashaRelayProtocol {
         )
     }
 
+    private fun toJsonValue(value: Any): Any = when (value) {
+        is Map<*, *> -> JSONObject().apply {
+            for ((mk, mv) in value) {
+                if (mk != null && mv != null) put(mk.toString(), toJsonValue(mv))
+            }
+        }
+        is Collection<*> -> org.json.JSONArray().apply {
+            for (item in value) {
+                if (item != null) put(toJsonValue(item))
+            }
+        }
+        else -> value
+    }
+
     fun buildControlJson(
         type: String,
         sessionId: String? = null,
@@ -153,7 +167,7 @@ object NashaRelayProtocol {
             obj.put("sessionId", sessionId)
         }
         for ((k, v) in extras) {
-            if (v != null) obj.put(k, v)
+            if (v != null) obj.put(k, toJsonValue(v))
         }
         return obj.toString()
     }

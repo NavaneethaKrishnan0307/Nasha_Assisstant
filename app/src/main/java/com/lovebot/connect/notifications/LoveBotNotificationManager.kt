@@ -10,6 +10,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
@@ -44,6 +45,8 @@ object LoveBotNotificationManager {
     private var activeToneGenerator: ToneGenerator? = null
     @Volatile
     private var activeRingtone: Ringtone? = null
+    @Volatile
+    private var activeAudioTrack: AudioTrack? = null
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -111,10 +114,35 @@ object LoveBotNotificationManager {
         category: NotificationCategory = NotificationCategory.GENERAL,
         notificationId: Int = (System.currentTimeMillis() and 0x7FFFFFFF).toInt(),
         urgent: Boolean = category == NotificationCategory.REMINDER,
-        bypassPolicy: Boolean = false
+        bypassPolicy: Boolean = false,
+        forwardToBot: Boolean = true
     ): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!bypassPolicy && !shouldDeliver(prefs, category, urgent = urgent)) return false
+        val allowed = bypassPolicy || shouldDeliver(prefs, category, urgent = urgent)
+        if (!allowed) return false
+
+        val catKey = categoryWireKey(category)
+        val (toneName, customToneId) = if (catKey.isNotEmpty()) {
+            getCategoryTone(prefs, catKey)
+        } else {
+            (prefs.getString("notification_tone_name", "LoveBot Chime") ?: "LoveBot Chime") to
+                (prefs.getString("notification_custom_tone_id", "") ?: "")
+        }
+        val toneUri = if (customToneId.isNotBlank()) "" else (prefs.getString("notification_tone_uri", "") ?: "")
+        val toneVolume = prefs.getFloat("notification_tone_volume", 0.85f).coerceIn(0f, 1f)
+        val isSilent = toneName.equals("Silent", ignoreCase = true) || toneVolume <= 0.01f
+
+        // Forward EVERY allowed notification to the ESP32-S3 bot speaker unless the caller
+        // already triggered the bot (e.g., ESP32-originated reminder_fired or Test button).
+        if (forwardToBot && !isSilent) {
+            com.lovebot.connect.service.NashaRelayService.sendNotificationAlert(
+                title = title,
+                body = body,
+                urgent = urgent,
+                category = catKey
+            )
+        }
+
         if (!hasPostNotificationPermission(context)) return false
 
         ensureChannels(context)
@@ -135,9 +163,7 @@ object LoveBotNotificationManager {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val toneName = prefs.getString("notification_tone_name", "LoveBot Chime") ?: "LoveBot Chime"
-        val toneUri = prefs.getString("notification_tone_uri", "") ?: ""
-        val toneVolume = prefs.getFloat("notification_tone_volume", 0.85f).coerceIn(0f, 1f)
+        val useCustomBuiltInSynth = !isSilent && (toneUri.isBlank() || customToneId.isNotBlank())
 
         val builder = NotificationCompat.Builder(context, category.channelId)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
@@ -147,26 +173,112 @@ object LoveBotNotificationManager {
             .setContentIntent(openIntent)
             .setAutoCancel(true)
             .setPriority(priority)
-            .setSilent(toneName.equals("Silent", ignoreCase = true) || toneVolume <= 0.01f)
+            // Silence the channel's default sound when we play the matching built-in chime directly
+            // so the user hears one crisp chime instead of two overlapping tones.
+            .setSilent(isSilent || useCustomBuiltInSynth)
 
-        if (toneUri.isNotBlank() && !toneName.equals("Silent", ignoreCase = true)) {
+        if (toneUri.isNotBlank() && !isSilent) {
             runCatching { builder.setSound(Uri.parse(toneUri)) }
         }
 
         nm.notify(notificationId, builder.build())
 
-        if (toneUri.isBlank() && !toneName.equals("Silent", ignoreCase = true) && toneVolume > 0.01f) {
-            playTone(context, toneName, "", toneVolume)
+        if (useCustomBuiltInSynth) {
+            playTone(context, toneName, "", toneVolume, customToneId = customToneId)
         }
         return true
     }
 
     @Synchronized
-    fun playTone(context: Context, presetName: String, uriStr: String, volume01: Float) {
+    fun playTone(
+        context: Context,
+        presetName: String,
+        uriStr: String,
+        volume01: Float,
+        customToneId: String = ""
+    ) {
         stopTone()
-        val vol = (volume01 * 100f).toInt().coerceIn(5, 100)
-        if (presetName.equals("Silent", ignoreCase = true)) return
+        val clampedVol = volume01.coerceIn(0f, 1f)
+        if (presetName.equals("Silent", ignoreCase = true) || clampedVol <= 0.01f) return
 
+        // If a custom SD tone is cached locally, play the exact 24 kHz clip on the phone too.
+        // Push unscaled PCM and control gain via AudioTrack.setVolume so slider drags adjust live!
+        val cachedPcm = if (customToneId.isNotBlank()) CustomToneManager.loadCachedPcm(context, customToneId) else null
+        if (cachedPcm != null && cachedPcm.size >= 2) {
+            val track = NotificationToneSynth.createNotificationAudioTrack(cachedPcm.size)
+            if (track != null) {
+                activeAudioTrack = track
+                runCatching { track.setVolume(clampedVol) }
+                val played = runCatching {
+                    track.write(cachedPcm, 0, cachedPcm.size)
+                    track.play()
+                    true
+                }.getOrDefault(false)
+                if (played) {
+                    val durationMs = (cachedPcm.size.toLong() * 1000L) / (NotificationToneSynth.SAMPLE_RATE_HZ * 2L)
+                    Thread {
+                        try {
+                            Thread.sleep(durationMs + 150L)
+                        } catch (_: InterruptedException) {
+                        } finally {
+                            synchronized(this) {
+                                if (activeAudioTrack === track) {
+                                    runCatching {
+                                        track.stop()
+                                        track.release()
+                                    }
+                                    activeAudioTrack = null
+                                }
+                            }
+                        }
+                    }.apply { isDaemon = true }.start()
+                    return
+                } else {
+                    runCatching { track.release() }
+                    activeAudioTrack = null
+                }
+            }
+        }
+
+        // Use the exact same synthesized 24 kHz chime played on the ESP32-S3 speaker.
+        if (uriStr.isBlank() && presetName in NotificationToneSynth.BUILT_IN_PRESETS) {
+            val pcm = NotificationToneSynth.synthesizePcm24kLe(presetName, clampedVol)
+            if (pcm.isEmpty()) return
+            val track = NotificationToneSynth.createNotificationAudioTrack(pcm.size)
+            if (track != null) {
+                activeAudioTrack = track
+                val played = runCatching {
+                    track.write(pcm, 0, pcm.size)
+                    track.play()
+                    true
+                }.getOrDefault(false)
+                if (played) {
+                    val durationMs = (pcm.size.toLong() * 1000L) / (NotificationToneSynth.SAMPLE_RATE_HZ * 2L)
+                    Thread {
+                        try {
+                            Thread.sleep(durationMs + 150L)
+                        } catch (_: InterruptedException) {
+                        } finally {
+                            synchronized(this) {
+                                if (activeAudioTrack === track) {
+                                    runCatching {
+                                        track.stop()
+                                        track.release()
+                                    }
+                                    activeAudioTrack = null
+                                }
+                            }
+                        }
+                    }.apply { isDaemon = true }.start()
+                    return
+                } else {
+                    runCatching { track.release() }
+                    activeAudioTrack = null
+                }
+            }
+        }
+
+        val vol = (clampedVol * 100f).toInt().coerceIn(5, 100)
         val toneType = presetToneCode(presetName)
         if (toneType != null && uriStr.isBlank()) {
             try {
@@ -194,9 +306,22 @@ object LoveBotNotificationManager {
     }
 
     @Synchronized
+    fun setActiveToneVolume(volume01: Float) {
+        val v = volume01.coerceIn(0f, 1f)
+        runCatching { activeAudioTrack?.setVolume(v) }
+    }
+
+    @Synchronized
     fun stopTone() {
         runCatching { activeRingtone?.stop() }
         activeRingtone = null
+        runCatching {
+            activeAudioTrack?.pause()
+            activeAudioTrack?.flush()
+            activeAudioTrack?.stop()
+            activeAudioTrack?.release()
+        }
+        activeAudioTrack = null
         runCatching {
             activeToneGenerator?.stopTone()
             activeToneGenerator?.release()
@@ -214,17 +339,86 @@ object LoveBotNotificationManager {
         else -> null
     }
 
-    fun buildEsp32SyncMap(prefs: SharedPreferences): Map<String, Any?> = mapOf(
-        "enabled" to prefs.getBoolean("notifications_enabled", true),
-        "tonePreset" to (prefs.getString("notification_tone_name", "LoveBot Chime") ?: "LoveBot Chime"),
-        "volume" to (prefs.getFloat("notification_tone_volume", 0.85f) * 100f).toInt().coerceIn(0, 100),
-        "greetingAlerts" to prefs.getBoolean("greeting_alerts", true),
-        "reminderAlerts" to prefs.getBoolean("reminder_alerts", true),
-        "loveNotesAlerts" to prefs.getBoolean("love_notes_alerts", true),
-        "batteryAlerts" to prefs.getBoolean("battery_alerts", true),
-        "headsUpPopup" to prefs.getBoolean("heads_up_popup", true),
-        "quietHoursEnabled" to prefs.getBoolean("quiet_hours_enabled", false),
-        "quietStartHour" to prefs.getInt("quiet_hours_start_hour", DEFAULT_QUIET_START_HOUR),
-        "quietEndHour" to prefs.getInt("quiet_hours_end_hour", DEFAULT_QUIET_END_HOUR)
-    )
+    const val CAT_REMINDER = "reminder"
+    const val CAT_WHATSAPP = "whatsapp"
+    const val CAT_MISSED_CALL = "missed_call"
+    const val CAT_BATTERY = "battery"
+
+    fun categoryWireKey(category: NotificationCategory): String = when (category) {
+        NotificationCategory.REMINDER -> CAT_REMINDER
+        NotificationCategory.BATTERY -> CAT_BATTERY
+        else -> ""
+    }
+
+    fun getCategoryTone(prefs: SharedPreferences, categoryKey: String): Pair<String, String> {
+        val globalName = prefs.getString("notification_tone_name", "LoveBot Chime") ?: "LoveBot Chime"
+        val globalCustom = prefs.getString("notification_custom_tone_id", "") ?: ""
+        if (categoryKey.isBlank()) return globalName to globalCustom
+        val nameKey = "tone_${categoryKey}_name"
+        val customKey = "tone_${categoryKey}_custom_id"
+        val name = prefs.getString(nameKey, null)
+        val custom = prefs.getString(customKey, null)
+        return if (!name.isNullOrBlank() || !custom.isNullOrBlank()) {
+            (name ?: globalName) to (custom ?: "")
+        } else {
+            globalName to globalCustom
+        }
+    }
+
+    fun setCategoryTone(
+        prefs: SharedPreferences,
+        categoryKey: String,
+        toneName: String,
+        customToneId: String
+    ) {
+        if (categoryKey.isBlank()) return
+        prefs.edit()
+            .putString("tone_${categoryKey}_name", toneName)
+            .putString("tone_${categoryKey}_custom_id", customToneId)
+            .apply()
+    }
+
+    fun clearCustomToneReferences(prefs: SharedPreferences, deletedId: String) {
+        if (deletedId.isBlank()) return
+        val ed = prefs.edit()
+        if (prefs.getString("notification_custom_tone_id", "") == deletedId) {
+            ed.putString("notification_tone_name", "LoveBot Chime")
+                .putString("notification_tone_uri", "")
+                .putString("notification_custom_tone_id", "")
+        }
+        listOf(CAT_REMINDER, CAT_WHATSAPP, CAT_MISSED_CALL, CAT_BATTERY).forEach { cat ->
+            if (prefs.getString("tone_${cat}_custom_id", "") == deletedId) {
+                ed.putString("tone_${cat}_name", "LoveBot Chime")
+                    .putString("tone_${cat}_custom_id", "")
+            }
+        }
+        ed.apply()
+    }
+
+    fun buildEsp32SyncMap(prefs: SharedPreferences): Map<String, Any?> {
+        fun catMap(cat: String): Map<String, String> {
+            val (t, cid) = getCategoryTone(prefs, cat)
+            return mapOf("tonePreset" to t, "customToneId" to cid)
+        }
+        return mapOf(
+            "enabled" to prefs.getBoolean("notifications_enabled", true),
+            "tonePreset" to (prefs.getString("notification_tone_name", "LoveBot Chime") ?: "LoveBot Chime"),
+            "customToneId" to (prefs.getString("notification_custom_tone_id", "") ?: ""),
+            "volume" to (prefs.getFloat("notification_tone_volume", 0.85f) * 100f).toInt().coerceIn(0, 100),
+            "greetingAlerts" to prefs.getBoolean("greeting_alerts", true),
+            "reminderAlerts" to prefs.getBoolean("reminder_alerts", true),
+            "loveNotesAlerts" to prefs.getBoolean("love_notes_alerts", true),
+            "batteryAlerts" to prefs.getBoolean("battery_alerts", true),
+            "headsUpPopup" to prefs.getBoolean("heads_up_popup", true),
+            "quietHoursEnabled" to prefs.getBoolean("quiet_hours_enabled", false),
+            "quietStartHour" to prefs.getInt("quiet_hours_start_hour", DEFAULT_QUIET_START_HOUR),
+            "quietEndHour" to prefs.getInt("quiet_hours_end_hour", DEFAULT_QUIET_END_HOUR),
+            "categoryTones" to mapOf(
+                CAT_REMINDER to catMap(CAT_REMINDER),
+                CAT_WHATSAPP to catMap(CAT_WHATSAPP),
+                CAT_MISSED_CALL to catMap(CAT_MISSED_CALL),
+                CAT_BATTERY to catMap(CAT_BATTERY)
+            )
+        )
+    }
 }

@@ -94,6 +94,50 @@ fun formatDisplayTime(hour24: Int, minute: Int): String {
     return "%02d:%02d %s".format(Locale.US, h12, minute, amPm)
 }
 
+/**
+ * Normalizes `dd/MM/yyyy` or `yyyy-MM-dd` strings to canonical `dd/MM/yyyy`.
+ */
+fun normalizeReminderDate(dateStr: String): String {
+    val trimmed = dateStr.trim()
+    val dParts = trimmed.split("/")
+    if (dParts.size == 3) {
+        val day = dParts[0].toIntOrNull()
+        val month = dParts[1].toIntOrNull()
+        val year = dParts[2].toIntOrNull()
+        if (day != null && month != null && year != null) {
+            return "%02d/%02d/%04d".format(Locale.US, day.coerceIn(1, 31), month.coerceIn(1, 12), year)
+        }
+    }
+    val iso = trimmed.split("-")
+    if (iso.size == 3) {
+        val year = iso[0].toIntOrNull()
+        val month = iso[1].toIntOrNull()
+        val day = iso[2].toIntOrNull()
+        if (day != null && month != null && year != null) {
+            return "%02d/%02d/%04d".format(Locale.US, day.coerceIn(1, 31), month.coerceIn(1, 12), year)
+        }
+    }
+    return trimmed
+}
+
+/**
+ * Parses `HH:mm`, `h:mm AM/PM`, or `h AM/PM` into `(hour24, minute)`.
+ */
+fun parseTimeToHourMinute(timeStr: String): Pair<Int, Int>? {
+    val clean = timeStr.trim().uppercase(Locale.US)
+    val match = Regex("^(\\d{1,2})(?::(\\d{2}))?\\s*(AM|PM)?$").find(clean) ?: return null
+    val rawHour = match.groupValues[1].toIntOrNull() ?: return null
+    val minute = (match.groupValues[2].toIntOrNull() ?: 0).coerceIn(0, 59)
+    val amPm = match.groupValues[3]
+    val hour24 = when {
+        amPm == "PM" && rawHour in 1..11 -> rawHour + 12
+        amPm == "AM" && rawHour == 12 -> 0
+        rawHour in 0..23 -> rawHour
+        else -> return null
+    }
+    return hour24 to minute
+}
+
 fun computeTriggerAtEpochMs(dateStr: String, timeStr: String): Long {
     val cal = Calendar.getInstance()
     cal.set(Calendar.SECOND, 0)

@@ -48,6 +48,26 @@ data class WhatsAppBusinessApiConfig(
         get() = enabled && phoneNumberId.isNotBlank() && accessToken.isNotBlank()
 }
 
+enum class EspNotificationFilterMode(val raw: String, val label: String) {
+    ALL_USERS(
+        raw = "all_users",
+        label = "All Users"
+    ),
+    SELECTED_CONTACTS_ONLY(
+        raw = "selected_contacts_only",
+        label = "Selected Contacts Only"
+    );
+
+    companion object {
+        fun fromRaw(raw: String?): EspNotificationFilterMode = SELECTED_CONTACTS_ONLY
+    }
+}
+
+enum class EspAlertCategory(val wireValue: String, val label: String) {
+    MISSED_CALL("missed_call", "Missed Call"),
+    WHATSAPP("whatsapp", "WhatsApp")
+}
+
 @Immutable
 data class ControlManagerSettings(
     val whatsappMessagingEnabled: Boolean = false,
@@ -55,7 +75,11 @@ data class ControlManagerSettings(
     val authorizedContacts: List<AuthorizedContact> = emptyList(),
     val authorizedGroups: List<AuthorizedGroup> = emptyList(),
     val sendingMode: WhatsAppSendingMode = WhatsAppSendingMode.ANDROID_WHATSAPP_HANDOFF,
-    val businessApiConfig: WhatsAppBusinessApiConfig = WhatsAppBusinessApiConfig()
+    val businessApiConfig: WhatsAppBusinessApiConfig = WhatsAppBusinessApiConfig(),
+    val espAlertsEnabled: Boolean = true,
+    val espNotificationFilterMode: EspNotificationFilterMode = EspNotificationFilterMode.SELECTED_CONTACTS_ONLY,
+    val espMissedCallAlertsEnabled: Boolean = true,
+    val espWhatsappAlertsEnabled: Boolean = true
 ) {
     val activeIntegrationUsesCloudApi: Boolean
         get() = sendingMode == WhatsAppSendingMode.WHATSAPP_BUSINESS_CLOUD_API &&

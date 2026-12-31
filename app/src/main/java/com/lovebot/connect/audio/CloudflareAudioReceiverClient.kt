@@ -628,16 +628,23 @@ class CloudflareAudioReceiverClient(
                             packetsRx.incrementAndGet()
 
                             if (parsed.payload.isNotEmpty()) {
-                                jitterQueue.offer(
-                                    AudioStreamProtocol.PcmChunk(
-                                        pcmBytes = parsed.payload,
-                                        sampleRateHz = parsed.sampleRateHz,
-                                        channels = parsed.channels,
-                                        timestampMs = parsed.timestampMs,
-                                        isSilent = !parsed.isNonSilent,
-                                        isSyncMarker = parsed.isSync
+                                val pcmBytes = if (parsed.isNonSilent && parsed.codec == AudioStreamProtocol.RELAY_CODEC_IMA_ADPCM) {
+                                    AudioStreamProtocol.decodeImaAdpcm(parsed.payload)
+                                } else {
+                                    parsed.payload
+                                }
+                                if (pcmBytes.isNotEmpty()) {
+                                    jitterQueue.offer(
+                                        AudioStreamProtocol.PcmChunk(
+                                            pcmBytes = pcmBytes,
+                                            sampleRateHz = parsed.sampleRateHz,
+                                            channels = parsed.channels,
+                                            timestampMs = parsed.timestampMs,
+                                            isSilent = !parsed.isNonSilent,
+                                            isSyncMarker = parsed.isSync
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
 

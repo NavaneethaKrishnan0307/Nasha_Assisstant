@@ -60,10 +60,13 @@ import com.lovebot.connect.ChatHistoryScreen
 import com.lovebot.connect.CustomizationScreen
 import com.lovebot.connect.ReminderAlarmScreen
 import com.lovebot.connect.WiFiSetupScreen
-import com.lovebot.connect.accounts.ui.AccountConnectionsScreen
 import com.lovebot.connect.assistant.ui.VoiceAssistantScreen
 import com.lovebot.connect.audio.UniversalAudioCaptureManager
+import com.lovebot.connect.notifications.InAppNotificationCenter
+import com.lovebot.connect.reminders.ReminderRepository
 import com.lovebot.connect.studio.ui.AnimationStudioScreen
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 
 import kotlin.math.min
 
@@ -90,6 +93,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        // Auto-connect NashaRelayService whenever saved pairing credentials exist
+        runCatching {
+            val credPrefs = getSharedPreferences("nasha_v1_secure_creds", Context.MODE_PRIVATE)
+            if (credPrefs.contains("enc_device_id") && credPrefs.contains("enc_app_token")) {
+                com.lovebot.connect.service.NashaRelayService.start(applicationContext)
+            }
+        }
 
         setContent {
             LoveBotApp()
@@ -124,6 +135,9 @@ fun LoveBotApp() {
     var showCustomization by remember {
         mutableStateOf(false)
     }
+    var openControlManagerDirect by remember {
+        mutableStateOf(false)
+    }
     var showDashboard by remember {
         mutableStateOf(false)
     }
@@ -136,9 +150,15 @@ fun LoveBotApp() {
     var showVoiceAssistant by remember {
         mutableStateOf(false)
     }
-    var showAccountConnections by remember {
+    var showNotificationsSheet by remember {
         mutableStateOf(false)
     }
+
+    LaunchedEffect(context) {
+        InAppNotificationCenter.ensureLoaded(context)
+    }
+    val inAppNotifications by InAppNotificationCenter.items.collectAsStateWithLifecycle()
+    val unreadNotifCount by InAppNotificationCenter.unreadCount.collectAsStateWithLifecycle()
 
     var isDarkMode by remember {
         mutableStateOf(
@@ -150,20 +170,66 @@ fun LoveBotApp() {
         mutableStateOf(RobotExpression.IDLE)
     }
 
-    var sentPhotosCount by remember {
-        mutableIntStateOf(preferences.getInt("sent_photos_count", 0))
+    val reminderRepo = remember(context) { ReminderRepository.getInstance(context) }
+    val allReminders by reminderRepo.reminders.collectAsStateWithLifecycle()
+    val activeRemindersCount = remember(allReminders) { allReminders.count { !it.completed } }
+
+    // Clear any stale legacy photo counter so the Photos card never shows "(2)"
+    LaunchedEffect(Unit) {
+        preferences.edit().remove("sent_photos_count").apply()
     }
+
+    val photoScope = rememberCoroutineScope()
+    var isUploadingPhotos by remember { mutableStateOf(false) }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetMultipleContents()
     ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
-            val count = uris.size
-            val newTotal = sentPhotosCount + count
-            sentPhotosCount = newTotal
-            preferences.edit().putInt("sent_photos_count", newTotal).apply()
-            val message = if (count == 1) "1 photo sent to LoveBot! 📸" else "$count photos sent to LoveBot! 📸"
-            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        if (uris.isNotEmpty() && !isUploadingPhotos) {
+            isUploadingPhotos = true
+            Toast.makeText(context, "Sending ${uris.size} photo(s) to ESP32 SD card...", Toast.LENGTH_SHORT).show()
+            photoScope.launch {
+                val liveIp = com.lovebot.connect.service.NashaRelayService.uiState.value.telemetry.ip
+                    .takeIf { it.isNotBlank() && it != "0.0.0.0" }
+                    ?: preferences.getString("esp_ip_address", "")?.trim().orEmpty()
+                if (liveIp.isBlank() || liveIp == "0.0.0.0") {
+                    isUploadingPhotos = false
+                    Toast.makeText(context, "ESP32 IP not detected. Connect phone & LoveBot to the same Wi-Fi.", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                var uploaded = 0
+                for ((idx, uri) in uris.withIndex()) {
+                    val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            context.contentResolver.openInputStream(uri)?.use { stream ->
+                                android.graphics.BitmapFactory.decodeStream(stream)
+                            }
+                        }.getOrNull()
+                    } ?: continue
+                    val rawName = runCatching {
+                        context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) c.getString(0) else null
+                        }
+                    }.getOrNull().orEmpty().ifBlank { "photo_${System.currentTimeMillis() % 100000}_$idx" }
+                    val ok = com.lovebot.connect.service.LoveBotDashboardSync.uploadPhoto320x240(liveIp, rawName, bmp)
+                    if (!bmp.isRecycled) bmp.recycle()
+                    if (ok) uploaded++
+                }
+                isUploadingPhotos = false
+                if (uploaded > 0) {
+                    Toast.makeText(
+                        context,
+                        "$uploaded/${uris.size} photo(s) saved to ESP32 /sdcard/photos/",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        context,
+                        "Photo upload failed ($liveIp). Check ESP32 Wi-Fi & microSD card.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
     }
 
@@ -310,8 +376,10 @@ fun LoveBotApp() {
                 preferences = preferences,
                 expression = expression,
                 onExpressionChange = { expression = it },
+                openControlManager = openControlManagerDirect,
                 onBackClick = {
                     showCustomization = false
+                    openControlManagerDirect = false
                 }
             )
         }
@@ -331,23 +399,11 @@ fun LoveBotApp() {
                 }
             )
         }
-        else if (showAccountConnections) {
-            AccountConnectionsScreen(
-                isDarkMode = isDarkMode,
-                onBackClick = {
-                    showAccountConnections = false
-                }
-            )
-        }
         else if (showVoiceAssistant) {
             VoiceAssistantScreen(
                 isDarkMode = isDarkMode,
                 onBackClick = {
                     showVoiceAssistant = false
-                },
-                onOpenAccountsClick = {
-                    showVoiceAssistant = false
-                    showAccountConnections = true
                 }
             )
         }
@@ -415,28 +471,28 @@ fun LoveBotApp() {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
                             onClick = {
-                                try {
-                                    context.startActivity(
-                                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                                    )
-                                } catch (_: Exception) {
-                                    try {
-                                        context.startActivity(
-                                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                            }
-                                        )
-                                    } catch (_: Exception) {
-                                        Toast.makeText(context, "Notification settings opened", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
+                                showNotificationsSheet = true
+                                InAppNotificationCenter.markAllRead(context)
                             }
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Notifications,
-                                contentDescription = "Notifications",
-                                tint = primary
-                            )
+                            BadgedBox(
+                                badge = {
+                                    if (unreadNotifCount > 0) {
+                                        Badge {
+                                            Text(
+                                                text = if (unreadNotifCount > 9) "9+" else "$unreadNotifCount",
+                                                fontSize = 9.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Notifications,
+                                    contentDescription = "Notifications",
+                                    tint = primary
+                                )
+                            }
                         }
 
                         IconButton(
@@ -757,7 +813,7 @@ fun LoveBotApp() {
                 ) {
 
                     FeatureCard(
-                        title = if (sentPhotosCount > 0) "Photos ($sentPhotosCount)" else "Photos",
+                        title = "Photos",
                         icon = {
                             Icon(
                                 Icons.Filled.PhotoLibrary,
@@ -771,7 +827,7 @@ fun LoveBotApp() {
                     }
 
                     FeatureCard(
-                        title = "Reminders",
+                        title = if (activeRemindersCount > 0) "Reminders ($activeRemindersCount)" else "Reminders",
                         icon = {
                             Icon(
                                 imageVector = Icons.Filled.CalendarMonth,
@@ -787,17 +843,17 @@ fun LoveBotApp() {
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Notifications and Bluetooth
+                // Control Manager and Bluetooth
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     FeatureCard(
-                        title = "Notifications",
+                        title = "Control Manager",
                         icon = {
                             Icon(
-                                imageVector = Icons.Filled.Notifications,
-                                contentDescription = "Notifications",
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = "Control Manager",
                                 tint = if (isDarkMode) Color(0xFFD4B9FF)
                                 else Color(0xFF9065CF),
                                 modifier = Modifier.size(30.dp)
@@ -806,17 +862,8 @@ fun LoveBotApp() {
                         modifier = Modifier.weight(1f),
                         isDarkMode = isDarkMode
                     ) {
-                        try {
-                            context.startActivity(
-                                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                            )
-                        } catch (e: Exception) {
-                            Toast.makeText(
-                                context,
-                                "Unable to open notification settings",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
+                        openControlManagerDirect = true
+                        showCustomization = true
                     }
 
                     FeatureCard(
@@ -856,6 +903,7 @@ fun LoveBotApp() {
                         modifier = Modifier.weight(1f),
                         isDarkMode = isDarkMode
                     ) {
+                        openControlManagerDirect = false
                         showCustomization = true
                     }
 
@@ -914,22 +962,70 @@ fun LoveBotApp() {
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // Account Connections
-                FeatureCard(
-                    title = "Accounts",
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Filled.ManageAccounts,
-                            contentDescription = "Account Connections",
-                            modifier = Modifier.size(30.dp)
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    isDarkMode = isDarkMode
-                ) {
-                    showAccountConnections = true
+                if (showNotificationsSheet) {
+                    AlertDialog(
+                        onDismissRequest = { showNotificationsSheet = false },
+                        title = { Text("Notifications", fontWeight = FontWeight.Bold) },
+                        text = {
+                            if (inAppNotifications.isEmpty()) {
+                                Text("No notifications yet. Order alerts and updates appear here.")
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 320.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    inAppNotifications.forEach { n ->
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(10.dp)) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Text(n.title, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                                    Text(n.source, fontSize = 10.sp, color = primary)
+                                                }
+                                                if (n.message.isNotBlank()) {
+                                                    Spacer(Modifier.height(2.dp))
+                                                    Text(n.message, fontSize = 12.sp)
+                                                }
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(n.formattedTime(), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showNotificationsSheet = false }) {
+                                Text("Close")
+                            }
+                        },
+                        dismissButton = {
+                            Row {
+                                if (inAppNotifications.isNotEmpty()) {
+                                    TextButton(onClick = { InAppNotificationCenter.clearAll(context) }) {
+                                        Text("Clear")
+                                    }
+                                }
+                                TextButton(onClick = {
+                                    showNotificationsSheet = false
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                    }
+                                }) {
+                                    Text("Settings")
+                                }
+                            }
+                        }
+                    )
                 }
 
 // Footer

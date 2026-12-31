@@ -164,6 +164,15 @@ object UniversalAudioCaptureManager {
         val transportMode = AudioTransportMode.entries.firstOrNull { it.name == modeName }
             ?: AudioTransportMode.LOCAL_WIFI_UDP
 
+        // One-time migration to 16 kHz / 200 ms + 4:1 IMA-ADPCM (~64 kbps wire) so even
+        // 85 kbps mobile hotspots stream smoothly without draining the 5s PSRAM buffer!
+        if (!prefs.getBoolean("relay_audio_v3_16k_200ms", false)) {
+            prefs.edit()
+                .putInt(PREF_RELAY_SAMPLE_RATE, AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE)
+                .putInt(PREF_PACKET_DURATION_MS, AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS)
+                .putBoolean("relay_audio_v3_16k_200ms", true)
+                .apply()
+        }
         val savedRate = prefs.getInt(
             PREF_RELAY_SAMPLE_RATE,
             AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE
@@ -229,6 +238,118 @@ object UniversalAudioCaptureManager {
         _state.update { it.copy(transportMode = mode, errorMessage = null) }
         if (mode == AudioTransportMode.CLOUDFLARE_RELAY) {
             refreshPairedDevices(context, silent = true)
+        }
+    }
+
+    @Volatile
+    private var lastAutoProbeMs: Long = 0L
+
+    private val autoProbeInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun isPrivateIpv4(ip: String): Boolean {
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        return a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31)
+    }
+
+    /**
+     * Auto-detects whether the ESP32-S3 is reachable directly on the same LAN or phone hotspot
+     * (`GET http://<ip>/status`) vs only across networks, selects `LOCAL_WIFI_UDP` or
+     * `CLOUDFLARE_RELAY`, and hot-swaps the active streaming service without re-prompting.
+     */
+    suspend fun detectAndApplyBestTransport(
+        context: Context,
+        liveIp: String? = null
+    ): AudioTransportMode = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val prefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+        val candidateIp = liveIp?.trim()?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
+            ?: prefs.getString("esp_ip_address", null)?.trim()
+                ?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
+        val lanReachable = if (!candidateIp.isNullOrBlank()) {
+            fun probe(net: android.net.Network?): Boolean = try {
+                val url = java.net.URL("http://$candidateIp/status")
+                val conn = (if (net != null) net.openConnection(url) else url.openConnection())
+                    as java.net.HttpURLConnection
+                conn.connectTimeout = 1200
+                conn.readTimeout = 1200
+                conn.requestMethod = "GET"
+                val code = conn.responseCode
+                conn.disconnect()
+                code in 200..299
+            } catch (_: Exception) {
+                false
+            }
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as? android.net.ConnectivityManager
+            @Suppress("DEPRECATION")
+            val wifiNet = cm?.allNetworks?.firstOrNull { net ->
+                cm.getNetworkCapabilities(net)
+                    ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+            }
+            when {
+                wifiNet != null && probe(wifiNet) -> true
+                // Fallback for mobile-hotspot mode where the phone itself is the AP (no TRANSPORT_WIFI network).
+                isPrivateIpv4(candidateIp) && probe(null) -> true
+                else -> false
+            }
+        } else {
+            false
+        }
+        val prevMode = _state.value.transportMode
+        val mode = if (lanReachable) {
+            updateEspHost(context, candidateIp!!)
+            AudioTransportMode.LOCAL_WIFI_UDP
+        } else {
+            AudioTransportMode.CLOUDFLARE_RELAY
+        }
+        updateTransportMode(context, mode)
+        Log.i(TAG, "Auto transport -> ${mode.name} (prev=${prevMode.name}, ip=${candidateIp ?: "none"}, lan=$lanReachable)")
+        val cur = _state.value
+        val serviceActive = cur.streamingStatus == StreamingStatus.STARTING ||
+            cur.streamingStatus == StreamingStatus.STREAMING ||
+            cur.streamingStatus == StreamingStatus.RECONNECTING ||
+            cur.streamingStatus == StreamingStatus.UNSUPPORTED_APP
+        if (serviceActive && mode != prevMode) {
+            dispatchSwitchTransport(context.applicationContext, mode, candidateIp ?: cur.espHost)
+        }
+        mode
+    }
+
+    fun autoSwitchTransportIfNeeded(
+        context: Context,
+        liveIp: String? = null,
+        force: Boolean = false
+    ) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastAutoProbeMs) < 10_000L) return
+        if (!autoProbeInFlight.compareAndSet(false, true)) return
+        lastAutoProbeMs = now
+        val appCtx = context.applicationContext
+        managerScope.launch {
+            try {
+                detectAndApplyBestTransport(appCtx, liveIp)
+            } finally {
+                autoProbeInFlight.set(false)
+            }
+        }
+    }
+
+    private fun dispatchSwitchTransport(
+        context: Context,
+        mode: AudioTransportMode,
+        localHost: String
+    ) {
+        val intent = Intent(context, UniversalAudioCaptureService::class.java).apply {
+            action = UniversalAudioCaptureService.ACTION_SWITCH_TRANSPORT
+            putExtra(UniversalAudioCaptureService.EXTRA_TRANSPORT_MODE, mode.name)
+            putExtra(UniversalAudioCaptureService.EXTRA_HOST, localHost)
+        }
+        try {
+            context.startService(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Hot-switch transport dispatch failed: ${e.message}")
         }
     }
 
@@ -524,6 +645,7 @@ object UniversalAudioCaptureManager {
         }
         try {
             ContextCompat.startForegroundService(context, serviceIntent)
+            autoSwitchTransportIfNeeded(context, current.espHost, force = true)
         } catch (e: Exception) {
             // e.g. ForegroundServiceStartNotAllowedException on strict OEMs:
             // surface as a UI error instead of crashing from the consent callback.

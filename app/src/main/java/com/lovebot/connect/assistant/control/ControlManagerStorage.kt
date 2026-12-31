@@ -175,6 +175,23 @@ class ControlManagerRepository(
         it.copy(sendingMode = mode)
     }
 
+    fun setEspAlertsEnabled(enabled: Boolean): ControlManagerSettings = updateAndPersist {
+        it.copy(espAlertsEnabled = enabled)
+    }
+
+    fun setEspNotificationFilterMode(mode: EspNotificationFilterMode): ControlManagerSettings =
+        updateAndPersist {
+            it.copy(espNotificationFilterMode = mode)
+        }
+
+    fun setEspMissedCallAlertsEnabled(enabled: Boolean): ControlManagerSettings = updateAndPersist {
+        it.copy(espMissedCallAlertsEnabled = enabled)
+    }
+
+    fun setEspWhatsappAlertsEnabled(enabled: Boolean): ControlManagerSettings = updateAndPersist {
+        it.copy(espWhatsappAlertsEnabled = enabled)
+    }
+
     fun updateBusinessApiConfig(config: WhatsAppBusinessApiConfig): ControlManagerSettings =
         updateAndPersist {
             val clean = config.copy(
@@ -450,6 +467,7 @@ class ControlManagerRepository(
             val next = transform(_settings.value)
             _settings.value = next
             storage.writePayload(serializeToJson(next))
+            runCatching { com.lovebot.connect.service.NashaRelayService.syncPlannerNow() }
             return next
         }
     }
@@ -543,13 +561,17 @@ class ControlManagerRepository(
                 .put("accessToken", settings.businessApiConfig.accessToken)
 
             return JSONObject()
-                .put("version", 1)
+                .put("version", 2)
                 .put("whatsappMessagingEnabled", settings.whatsappMessagingEnabled)
                 .put("requireConfirmationBeforeSending", settings.requireConfirmationBeforeSending)
                 .put("sendingMode", settings.sendingMode.raw)
                 .put("businessApiConfig", apiObj)
                 .put("authorizedContacts", contactsArr)
                 .put("authorizedGroups", groupsArr)
+                .put("espAlertsEnabled", settings.espAlertsEnabled)
+                .put("espNotificationFilterMode", settings.espNotificationFilterMode.raw)
+                .put("espMissedCallAlertsEnabled", settings.espMissedCallAlertsEnabled)
+                .put("espWhatsappAlertsEnabled", settings.espWhatsappAlertsEnabled)
                 .toString()
         }
 
@@ -618,7 +640,13 @@ class ControlManagerRepository(
                     authorizedContacts = contacts,
                     authorizedGroups = groups,
                     sendingMode = WhatsAppSendingMode.fromRaw(obj.optString("sendingMode", "")),
-                    businessApiConfig = apiConfig
+                    businessApiConfig = apiConfig,
+                    espAlertsEnabled = obj.optBoolean("espAlertsEnabled", true),
+                    espNotificationFilterMode = EspNotificationFilterMode.fromRaw(
+                        obj.optString("espNotificationFilterMode", "")
+                    ),
+                    espMissedCallAlertsEnabled = obj.optBoolean("espMissedCallAlertsEnabled", true),
+                    espWhatsappAlertsEnabled = obj.optBoolean("espWhatsappAlertsEnabled", true)
                 )
             } catch (_: Exception) {
                 ControlManagerSettings()

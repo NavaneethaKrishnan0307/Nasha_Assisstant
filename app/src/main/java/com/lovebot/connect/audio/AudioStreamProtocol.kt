@@ -61,6 +61,7 @@ object AudioStreamProtocol {
     const val RELAY_VERSION: Int = 1
     const val RELAY_HEADER_SIZE: Int = 24
     const val RELAY_CODEC_PCM_S16LE: Int = 0
+    const val RELAY_CODEC_IMA_ADPCM: Int = 1
     const val RELAY_FLAG_NON_SILENT: Int = 0x01
     const val RELAY_FLAG_SYNC: Int = 0x02
 
@@ -69,10 +70,12 @@ object AudioStreamProtocol {
     const val RELAY_TYPE_STREAM_SYNC: Int = 3
     const val RELAY_TYPE_STREAM_STOP: Int = 4
 
-    const val DEFAULT_RELAY_SAMPLE_RATE = 48000
+    // 16 kHz mono 16-bit PCM + 4:1 IMA-ADPCM = ~64 kbps on the wire (headroom even on 85 kbps mobile hotspots!)
+    // Upsampled cleanly 16 kHz -> 24 kHz on ESP32-S3 MAX98357A speaker; allowed by Worker (16000..48000 Hz).
+    const val DEFAULT_RELAY_SAMPLE_RATE = 16000
     const val DEFAULT_RELAY_CHANNELS = 1
     const val DEFAULT_RELAY_BITS_PER_SAMPLE = 16
-    const val DEFAULT_RELAY_PACKET_MS = 100
+    const val DEFAULT_RELAY_PACKET_MS = 200
     const val MIN_RELAY_PACKET_MS = 100
     const val MAX_RELAY_PACKET_MS = 200
     const val MAX_RELAY_PACKET_BYTES = 32768
@@ -355,6 +358,7 @@ object AudioStreamProtocol {
         bitDepth: Int = DEFAULT_RELAY_BITS_PER_SAMPLE,
         pcmPayload: ByteArray,
         packetType: Int = RELAY_TYPE_AUDIO_PCM,
+        codec: Int = RELAY_CODEC_PCM_S16LE,
         isSilent: Boolean = false,
         isSyncMarker: Boolean = false
     ): ByteArray {
@@ -375,7 +379,7 @@ object AudioStreamProtocol {
         buf.putInt(sampleRateHz)
         buf.putInt(timestampMs.toInt())
         buf.putShort(payloadLen.toShort())
-        buf.put(RELAY_CODEC_PCM_S16LE.toByte())
+        buf.put(codec.toByte())
         buf.put(flags.toByte())
         if (payloadLen > 0) {
             buf.put(pcmPayload, 0, payloadLen)
@@ -467,16 +471,32 @@ object AudioStreamProtocol {
         }
 
         val outSamples = if (targetSampleRateHz > 0 && inputSampleRateHz > 0 && targetSampleRateHz != inputSampleRateHz && inFrameCount > 1) {
-            val outLen = ((inFrameCount.toDouble() * targetSampleRateHz) / inputSampleRateHz)
-                .roundToInt()
-                .coerceAtLeast(1)
-            ShortArray(outLen) { idx ->
-                val srcPos = if (outLen == 1) 0.0 else (idx.toDouble() * (inFrameCount - 1)) / (outLen - 1)
-                val i0 = srcPos.toInt().coerceIn(0, inFrameCount - 1)
-                val i1 = (i0 + 1).coerceIn(0, inFrameCount - 1)
-                val frac = srcPos - i0
-                val interpolated = monoIn[i0] + (monoIn[i1] - monoIn[i0]) * frac
-                interpolated.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            // Fast exact integer decimation for 48 kHz -> 16 kHz (3:1) and 48 kHz -> 24 kHz (2:1)
+            // — zero floating-point math, zero drop-outs inside AudioRecord capture loop!
+            if (inputSampleRateHz == 48000 && targetSampleRateHz == 16000) {
+                val outLen = inFrameCount / 3
+                ShortArray(outLen) { idx ->
+                    val b = idx * 3
+                    ((monoIn[b].toInt() + monoIn[b + 1].toInt() + monoIn[b + 2].toInt()) / 3).toShort()
+                }
+            } else if (inputSampleRateHz == 48000 && targetSampleRateHz == 24000) {
+                val outLen = inFrameCount / 2
+                ShortArray(outLen) { idx ->
+                    val b = idx * 2
+                    ((monoIn[b].toInt() + monoIn[b + 1].toInt()) / 2).toShort()
+                }
+            } else {
+                val outLen = ((inFrameCount.toDouble() * targetSampleRateHz) / inputSampleRateHz)
+                    .roundToInt()
+                    .coerceAtLeast(1)
+                ShortArray(outLen) { idx ->
+                    val srcPos = if (outLen == 1) 0.0 else (idx.toDouble() * (inFrameCount - 1)) / (outLen - 1)
+                    val i0 = srcPos.toInt().coerceIn(0, inFrameCount - 1)
+                    val i1 = (i0 + 1).coerceIn(0, inFrameCount - 1)
+                    val frac = srcPos - i0
+                    val interpolated = monoIn[i0] + (monoIn[i1] - monoIn[i0]) * frac
+                    interpolated.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
             }
         } else {
             monoIn
@@ -485,6 +505,121 @@ object AudioStreamProtocol {
         val outBuf = ByteBuffer.allocate(outSamples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
         for (s in outSamples) {
             outBuf.putShort(s)
+        }
+        return outBuf.array()
+    }
+
+    private val IMA_INDEX_TABLE = intArrayOf(
+        -1, -1, -1, -1, 2, 4, 6, 8,
+        -1, -1, -1, -1, 2, 4, 6, 8
+    )
+
+    private val IMA_STEP_TABLE = intArrayOf(
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+        19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+        130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+        337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+        876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+        2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+        5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+        15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    )
+
+    /**
+     * Self-contained 4:1 IMA-ADPCM encoder matching ESP32-S3 firmware (`ima_adpcm.h`):
+     *   [0..1] predictor (int16 LE, exact first sample)
+     *   [2]    stepIndex (uint8, 0..88)
+     *   [3]    flags (bit 0 = 1 if trailing high nibble is padding)
+     *   [4..]  packed 4-bit nibbles (low nibble first)
+     * Cuts 24 kHz mono PCM from 384 kbps down to ~96 kbps with zero drift across dropped packets.
+     */
+    fun encodeImaAdpcm(pcmBytes: ByteArray, initialStepIndex: Int = 0): ByteArray {
+        val sampleCount = pcmBytes.size / 2
+        if (sampleCount <= 0) return ByteArray(0)
+        val inBuf = ByteBuffer.wrap(pcmBytes, 0, sampleCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+        var predictor = inBuf.getShort(0).toInt()
+        var stepIndex = initialStepIndex.coerceIn(0, 88)
+        val remaining = sampleCount - 1
+        val hasPad = (remaining and 1) != 0
+        val dataBytes = (remaining + 1) / 2
+        val out = ByteArray(4 + dataBytes)
+        out[0] = (predictor and 0xFF).toByte()
+        out[1] = ((predictor shr 8) and 0xFF).toByte()
+        out[2] = stepIndex.toByte()
+        out[3] = if (hasPad) 1 else 0
+
+        for (i in 0 until remaining) {
+            val sample = inBuf.getShort((i + 1) * 2).toInt()
+            val step = IMA_STEP_TABLE[stepIndex]
+            var diff = sample - predictor
+            var nibble = 0
+            if (diff < 0) {
+                nibble = 8
+                diff = -diff
+            }
+            var vpdiff = step shr 3
+            if (diff >= step) {
+                nibble = nibble or 4
+                diff -= step
+                vpdiff += step
+            }
+            val stepHalf = step shr 1
+            if (diff >= stepHalf) {
+                nibble = nibble or 2
+                diff -= stepHalf
+                vpdiff += stepHalf
+            }
+            val stepQuarter = step shr 2
+            if (diff >= stepQuarter) {
+                nibble = nibble or 1
+                vpdiff += stepQuarter
+            }
+            if ((nibble and 8) != 0) predictor -= vpdiff else predictor += vpdiff
+            if (predictor > 32767) predictor = 32767
+            else if (predictor < -32768) predictor = -32768
+            stepIndex += IMA_INDEX_TABLE[nibble]
+            if (stepIndex < 0) stepIndex = 0
+            else if (stepIndex > 88) stepIndex = 88
+
+            val byteIdx = 4 + (i shr 1)
+            if ((i and 1) == 0) {
+                out[byteIdx] = (nibble and 0x0F).toByte()
+            } else {
+                out[byteIdx] = ((out[byteIdx].toInt() and 0x0F) or ((nibble and 0x0F) shl 4)).toByte()
+            }
+        }
+        return out
+    }
+
+    /**
+     * Self-contained 4:1 IMA-ADPCM decoder producing 16-bit LE mono PCM bytes.
+     */
+    fun decodeImaAdpcm(adpcmBytes: ByteArray): ByteArray {
+        if (adpcmBytes.size < 4) return ByteArray(0)
+        var predictor = ((adpcmBytes[0].toInt() and 0xFF) or (adpcmBytes[1].toInt() shl 8)).toShort().toInt()
+        var stepIndex = (adpcmBytes[2].toInt() and 0xFF).coerceAtMost(88)
+        val hasPad = (adpcmBytes[3].toInt() and 0x01) != 0
+        val dataBytes = adpcmBytes.size - 4
+        var totalNibbles = dataBytes * 2
+        if (hasPad && totalNibbles > 0) totalNibbles -= 1
+        val outBuf = ByteBuffer.allocate((1 + totalNibbles) * 2).order(ByteOrder.LITTLE_ENDIAN)
+        outBuf.putShort(predictor.toShort())
+        for (i in 0 until totalNibbles) {
+            val b = adpcmBytes[4 + (i shr 1)].toInt() and 0xFF
+            val nibble = if ((i and 1) != 0) (b ushr 4) and 0x0F else b and 0x0F
+            val step = IMA_STEP_TABLE[stepIndex]
+            var vpdiff = step shr 3
+            if ((nibble and 4) != 0) vpdiff += step
+            if ((nibble and 2) != 0) vpdiff += step shr 1
+            if ((nibble and 1) != 0) vpdiff += step shr 2
+            if ((nibble and 8) != 0) predictor -= vpdiff else predictor += vpdiff
+            if (predictor > 32767) predictor = 32767
+            else if (predictor < -32768) predictor = -32768
+            stepIndex += IMA_INDEX_TABLE[nibble]
+            if (stepIndex < 0) stepIndex = 0
+            else if (stepIndex > 88) stepIndex = 88
+            outBuf.putShort(predictor.toShort())
         }
         return outBuf.array()
     }

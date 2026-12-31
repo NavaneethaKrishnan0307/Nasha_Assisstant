@@ -91,15 +91,26 @@ fun ExportTransferView(
     }
 
     val relayState by com.lovebot.connect.service.NashaRelayService.uiState.collectAsState()
-    val defaultEspIp = relayState.telemetry.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
+    val liveTelemetryIp = relayState.telemetry.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
+    val initialEspIp = liveTelemetryIp
         ?: prefs.getString("esp_ip_address", "192.168.4.1")
         ?: "192.168.4.1"
-    var espIpAddress by remember(defaultEspIp) {
-        mutableStateOf(defaultEspIp)
+    var espIpAddress by remember {
+        mutableStateOf(initialEspIp)
+    }
+    var userEditedIp by remember { mutableStateOf(false) }
+    LaunchedEffect(liveTelemetryIp) {
+        if (!userEditedIp && !liveTelemetryIp.isNullOrBlank()) {
+            espIpAddress = liveTelemetryIp
+        }
+    }
+    var selectedTransport by remember {
+        mutableStateOf(TransferProtocol.TransferTransport.AUTO)
     }
     var isProbingDevice by remember { mutableStateOf(false) }
     var probeStatusText by remember { mutableStateOf("") }
     var probeSuccess by remember { mutableStateOf<Boolean?>(null) }
+    var animControlStatus by remember { mutableStateOf("") }
 
     // Transfer state (shared for Wi-Fi and BLE with immediate cancellation / retry)
     val transferController = remember { TransferProtocol.TransferController() }
@@ -221,7 +232,7 @@ fun ExportTransferView(
         Toast.makeText(context, "$cancelledMode transfer cancelled", Toast.LENGTH_SHORT).show()
     }
 
-    fun startWifiTransfer() {
+    fun startPrimaryTransfer(transport: TransferProtocol.TransferTransport = selectedTransport) {
         if (!hasFrames) {
             Toast.makeText(context, "Select at least one frame before transferring!", Toast.LENGTH_SHORT).show()
             return
@@ -230,24 +241,55 @@ fun ExportTransferView(
         activeTransferJob?.cancel()
         transferController.reset()
         val myToken = ++transferToken
-        lastTransferMode = "Wi-Fi"
+        lastTransferMode = when (transport) {
+            TransferProtocol.TransferTransport.AUTO -> "Auto"
+            TransferProtocol.TransferTransport.WIFI_LAN -> "Wi-Fi"
+            TransferProtocol.TransferTransport.CLOUD_RELAY -> "Cloud Relay"
+        }
         isTransferring = true
-        transferProgress = 0.05f
-        transferStatusText = "Connecting to $espIpAddress..."
+        transferProgress = 0.04f
+        transferStatusText = when (transport) {
+            TransferProtocol.TransferTransport.AUTO -> "Auto-detecting Wi-Fi LAN / Cloud Relay..."
+            TransferProtocol.TransferTransport.WIFI_LAN -> "Connecting to $espIpAddress..."
+            TransferProtocol.TransferTransport.CLOUD_RELAY -> "Connecting via Cloud Relay..."
+        }
         lastTransferResult = null
         activeTransferJob = coroutineScope.launch {
             try {
-                val res = TransferProtocol.transferOverWifiDetailed(
-                    espIp = espIpAddress,
-                    project = project,
-                    controller = transferController,
-                    onProgress = { p, status ->
-                        if (transferToken == myToken) {
-                            transferProgress = p
-                            transferStatusText = status
+                val res = when (transport) {
+                    TransferProtocol.TransferTransport.AUTO -> TransferProtocol.transferAutoDetailed(
+                        espIp = espIpAddress,
+                        project = project,
+                        controller = transferController,
+                        onProgress = { p, status ->
+                            if (transferToken == myToken) {
+                                transferProgress = p
+                                transferStatusText = status
+                            }
                         }
-                    }
-                )
+                    )
+                    TransferProtocol.TransferTransport.WIFI_LAN -> TransferProtocol.transferOverWifiDetailed(
+                        espIp = espIpAddress,
+                        project = project,
+                        controller = transferController,
+                        onProgress = { p, status ->
+                            if (transferToken == myToken) {
+                                transferProgress = p
+                                transferStatusText = status
+                            }
+                        }
+                    )
+                    TransferProtocol.TransferTransport.CLOUD_RELAY -> TransferProtocol.transferOverRelayDetailed(
+                        project = project,
+                        controller = transferController,
+                        onProgress = { p, status ->
+                            if (transferToken == myToken) {
+                                transferProgress = p
+                                transferStatusText = status
+                            }
+                        }
+                    )
+                }
                 if (transferToken == myToken) {
                     lastTransferResult = res
                     transferStatusText = res.message
@@ -255,13 +297,13 @@ fun ExportTransferView(
                         exportStatusLabel = "✓ Verified on ${project.config.displayLabel}"
                         Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
                     } else {
-                        exportStatusLabel = if (res.wasInterrupted) "⚠ Wi-Fi Cancelled" else "⚠ Wi-Fi Failed"
+                        exportStatusLabel = if (res.wasInterrupted) "⚠ $lastTransferMode Cancelled" else "⚠ $lastTransferMode Failed"
                     }
                 }
             } catch (_: CancellationException) {
                 if (transferToken == myToken) {
-                    transferStatusText = "Wi-Fi Transfer cancelled."
-                    exportStatusLabel = "⚠ Wi-Fi Cancelled"
+                    transferStatusText = "$lastTransferMode Transfer cancelled."
+                    exportStatusLabel = "⚠ $lastTransferMode Cancelled"
                 }
             } finally {
                 if (transferToken == myToken) {
@@ -269,6 +311,18 @@ fun ExportTransferView(
                     activeTransferJob = null
                 }
             }
+        }
+    }
+
+    fun sendPlaybackAction(action: String) {
+        animControlStatus = "Sending '$action'..."
+        coroutineScope.launch {
+            val res = TransferProtocol.sendAnimControl(
+                espIp = espIpAddress,
+                action = action,
+                transport = selectedTransport
+            )
+            animControlStatus = res.getOrElse { "Control failed: ${it.message}" }
         }
     }
 
@@ -552,14 +606,62 @@ fun ExportTransferView(
             Spacer(Modifier.height(14.dp))
 
             // ------------------------------------------------------------------
-            // 1. BEAM ANIMATION TO LOVEBOT (Wi-Fi / BLE)
+            // 1. BEAM ANIMATION TO LOVEBOT (LAN Wi-Fi / Cross-Network Relay / BLE)
             // ------------------------------------------------------------------
-            Text(
-                text = "1. Beam Animation to LoveBot (Wi-Fi / BLE)",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = primaryPurple
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "1. Beam Animation to LoveBot",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = primaryPurple
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (relayState.peerOnline) Color(0xFF173A2C) else Color(0xFF3A1D24),
+                    border = BorderStroke(1.dp, if (relayState.peerOnline) Color(0xFF4EFA9D) else Color(0xFFFF8A80).copy(alpha = 0.6f))
+                ) {
+                    Text(
+                        text = if (relayState.peerOnline) "● Relay Online" else "○ Relay Offline",
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (relayState.peerOnline) Color(0xFF4EFA9D) else Color(0xFFFF8A80),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+
+            // Transport mode selector: Auto / Wi-Fi LAN / Cloud Relay
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                TransferProtocol.TransferTransport.entries.forEach { mode ->
+                    val isSel = selectedTransport == mode
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSel) primaryPurple else (if (isDarkMode) Color(0xFF332746) else Color(0xFFEDE3FD)),
+                        border = if (isSel) null else BorderStroke(1.dp, borderColor),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(enabled = !isTransferring) { selectedTransport = mode }
+                    ) {
+                        Text(
+                            text = mode.label,
+                            fontSize = 11.sp,
+                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSel) Color.White else textColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(8.dp))
 
             Row(
@@ -570,6 +672,7 @@ fun ExportTransferView(
                 OutlinedTextField(
                     value = espIpAddress,
                     onValueChange = {
+                        userEditedIp = true
                         espIpAddress = it
                         prefs.edit().putString("esp_ip_address", it.trim()).apply()
                     },
@@ -599,6 +702,24 @@ fun ExportTransferView(
                     modifier = Modifier.height(52.dp)
                 ) {
                     Text(if (isProbingDevice) "..." else "Check", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = primaryPurple)
+                }
+            }
+            if (!liveTelemetryIp.isNullOrBlank() && liveTelemetryIp != espIpAddress.trim()) {
+                Spacer(Modifier.height(4.dp))
+                TextButton(
+                    onClick = {
+                        espIpAddress = liveTelemetryIp
+                        userEditedIp = false
+                        prefs.edit().putString("esp_ip_address", liveTelemetryIp).apply()
+                    },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        text = "Use live ESP32 IP: $liveTelemetryIp",
+                        fontSize = 11.sp,
+                        color = Color(0xFF4EFA9D),
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
             if (probeStatusText.isNotBlank()) {
@@ -665,7 +786,7 @@ fun ExportTransferView(
                     } else if (lastTransferResult?.success == false) {
                         TextButton(
                             onClick = {
-                                if (lastTransferMode == "BLE") startBleTransfer() else startWifiTransfer()
+                                if (lastTransferMode == "BLE") startBleTransfer() else startPrimaryTransfer(selectedTransport)
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
@@ -680,25 +801,30 @@ fun ExportTransferView(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val beamLabel = when (selectedTransport) {
+                    TransferProtocol.TransferTransport.AUTO -> "Beam (Auto)"
+                    TransferProtocol.TransferTransport.WIFI_LAN -> "Beam Wi-Fi"
+                    TransferProtocol.TransferTransport.CLOUD_RELAY -> "Beam Relay"
+                }
                 Button(
-                    onClick = { startWifiTransfer() },
+                    onClick = { startPrimaryTransfer(selectedTransport) },
                     enabled = !isTransferring && hasFrames,
                     modifier = Modifier
-                        .weight(1.2f)
+                        .weight(1.25f)
                         .height(44.dp),
                     shape = RoundedCornerShape(22.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = primaryPurple)
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Beam Wi-Fi", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(beamLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
 
                 OutlinedButton(
                     onClick = { startBleTransfer() },
                     enabled = !isTransferring && hasFrames,
                     modifier = Modifier
-                        .weight(1f)
+                        .weight(0.95f)
                         .height(44.dp),
                     shape = RoundedCornerShape(22.dp),
                     border = BorderStroke(1.5.dp, primaryPurple)
@@ -707,6 +833,43 @@ fun ExportTransferView(
                     Spacer(Modifier.width(4.dp))
                     Text("Beam BLE", fontSize = 12.sp, color = primaryPurple, fontWeight = FontWeight.Bold)
                 }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Auto uses LAN HTTP on the same Wi-Fi and falls back to Cloud Relay cross-network. BLE requires the Arduino receiver sketch (not nasha_idf).",
+                fontSize = 10.sp,
+                color = textColor.copy(alpha = 0.65f),
+                lineHeight = 13.sp
+            )
+
+            Spacer(Modifier.height(10.dp))
+            // Playback controls on ESP32-S3 (works on both LAN HTTP and Cloud Relay)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("play" to "Play", "pause" to "Pause", "stop" to "Stop", "clear" to "Clear").forEach { (act, lbl) ->
+                    OutlinedButton(
+                        onClick = { sendPlaybackAction(act) },
+                        enabled = !isTransferring,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, borderColor),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        Text(lbl, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = textColor, maxLines = 1)
+                    }
+                }
+            }
+            if (animControlStatus.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = animControlStatus,
+                    fontSize = 10.sp,
+                    color = primaryPurple
+                )
             }
 
             Spacer(Modifier.height(18.dp))

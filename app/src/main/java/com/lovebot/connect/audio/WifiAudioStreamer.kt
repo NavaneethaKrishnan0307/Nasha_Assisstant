@@ -271,34 +271,54 @@ class WifiAudioStreamer(
                     val connectedTargets = targets.filter { it.connected && it.address != null }
                     if (connectedTargets.isEmpty()) continue
 
-                    val seq = sequence.getAndIncrement()
-                    val relTs = (chunk.timestampMs - streamStartTimeMs).coerceAtLeast(0L)
+                    // Split payloads >1280 B so UDP packets never fragment or exceed ESP32's 4096 B buffer
+                    // (critical when hot-swapping mid-song from 200 ms Cloudflare Relay to Local Wi-Fi UDP).
+                    val frameAlign = (chunk.channels * 2).coerceAtLeast(2)
+                    val maxSubBytes = (1280 / frameAlign) * frameAlign
+                    val totalBytes = chunk.pcmBytes.size
+                    val baseRelTs = (chunk.timestampMs - streamStartTimeMs).coerceAtLeast(0L)
+                    var offset = 0
+                    var subIdx = 0
                     var delivered = false
                     var lastError: Exception? = null
-                    for (target in connectedTargets) {
-                        val packetBytes = AudioStreamProtocol.buildAudioPacket(
-                            sequenceNumber = seq,
-                            timestampMs = relTs,
-                            sampleRateHz = chunk.sampleRateHz,
-                            channels = chunk.channels,
-                            pcmPayload = chunk.pcmBytes,
-                            isSilent = chunk.isSilent,
-                            isSyncMarker = target.needSync || chunk.isSyncMarker
-                        )
-                        target.needSync = false
-                        try {
-                            val dgram = DatagramPacket(
-                                packetBytes, packetBytes.size,
-                                target.address, target.udpPort
-                            )
-                            sock.send(dgram)
-                            packetsSent.incrementAndGet()
-                            delivered = true
-                        } catch (e: Exception) {
-                            lastError = e
-                            target.connected = false
-                            target.needSync = true
+                    while (offset < totalBytes || (totalBytes == 0 && subIdx == 0)) {
+                        val end = if (totalBytes == 0) 0 else minOf(offset + maxSubBytes, totalBytes)
+                        val subPayload = if (offset == 0 && end == totalBytes) {
+                            chunk.pcmBytes
+                        } else {
+                            chunk.pcmBytes.copyOfRange(offset, end)
                         }
+                        val subTs = baseRelTs + (if (chunk.sampleRateHz > 0) (offset.toLong() * 1000L) / (chunk.sampleRateHz * frameAlign) else 0L)
+                        val seq = sequence.getAndIncrement()
+                        for (target in connectedTargets) {
+                            if (!target.connected || target.address == null) continue
+                            val packetBytes = AudioStreamProtocol.buildAudioPacket(
+                                sequenceNumber = seq,
+                                timestampMs = subTs,
+                                sampleRateHz = chunk.sampleRateHz,
+                                channels = chunk.channels,
+                                pcmPayload = subPayload,
+                                isSilent = chunk.isSilent,
+                                isSyncMarker = target.needSync || (chunk.isSyncMarker && subIdx == 0)
+                            )
+                            target.needSync = false
+                            try {
+                                val dgram = DatagramPacket(
+                                    packetBytes, packetBytes.size,
+                                    target.address, target.udpPort
+                                )
+                                sock.send(dgram)
+                                packetsSent.incrementAndGet()
+                                delivered = true
+                            } catch (e: Exception) {
+                                lastError = e
+                                target.connected = false
+                                target.needSync = true
+                            }
+                        }
+                        if (totalBytes == 0) break
+                        offset = end
+                        subIdx++
                     }
                     if (delivered) {
                         consecutiveSendErrors = 0

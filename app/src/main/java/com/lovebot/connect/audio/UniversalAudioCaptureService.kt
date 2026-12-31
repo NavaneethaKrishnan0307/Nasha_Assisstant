@@ -64,7 +64,7 @@ class UniversalAudioCaptureService : Service() {
         }
     )
     private val wifiStreamer = WifiAudioStreamer()
-    private val audioQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 16)
+    private val audioQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 40) // 8.0 s cushion @ 200 ms
     private val isCapturing = AtomicBoolean(false)
 
     private var relayClient: CloudflareAudioRelayClient? = null
@@ -74,6 +74,21 @@ class UniversalAudioCaptureService : Service() {
     private var captureJob: Job? = null
     private var audioManager: AudioManager? = null
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
+    private var connectivityManager: android.net.ConnectivityManager? = null
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private val networkCheckHandler = Handler(Looper.getMainLooper())
+    private var pendingNetworkCheck: Runnable? = null
+
+    @Volatile
+    private var activeTransportMode: AudioTransportMode = AudioTransportMode.CLOUDFLARE_RELAY
+    private var activeRelayUrl: String = CloudflareAudioRelayClient.DEFAULT_BASE_URL
+    private var activeProfileId: String = ""
+    private var activeDeviceSecret: String = ""
+    private var activeDeviceId: String = ""
+    private var activeDeviceIds: List<String> = emptyList()
+    private var activeLocalHost: String = ""
+    private var activeSampleRateHz: Int = AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE
+    private var activePacketMs: Int = AudioStreamProtocol.DEFAULT_RELAY_PACKET_MS
 
     @Volatile
     private var activePlaybackConfigDetected = false
@@ -88,6 +103,16 @@ class UniversalAudioCaptureService : Service() {
                     statusMessage = "Streaming stopped. Source app continues running.",
                     errorMessage = null
                 )
+                return START_NOT_STICKY
+            }
+
+            ACTION_SWITCH_TRANSPORT -> {
+                if (!isCapturing.get()) return START_NOT_STICKY
+                val modeName = intent.getStringExtra(EXTRA_TRANSPORT_MODE)
+                val targetMode = AudioTransportMode.entries.firstOrNull { it.name == modeName }
+                    ?: return START_NOT_STICKY
+                val hostOverride = intent.getStringExtra(EXTRA_HOST)?.trim().orEmpty()
+                switchTransport(targetMode, hostOverride)
                 return START_NOT_STICKY
             }
 
@@ -224,7 +249,7 @@ class UniversalAudioCaptureService : Service() {
         targetSampleRateHz: Int,
         packetMs: Int
     ) {
-        stopCaptureResourcesOnly()
+        stopCaptureResourcesOnly(notifyRelayStop = false)
 
         val projectionPair = UniversalAudioCaptureManager.consumePendingProjection()
         if (projectionPair == null) {
@@ -265,6 +290,7 @@ class UniversalAudioCaptureService : Service() {
         mediaProjection = projection
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
+                Log.w("UniversalAudioCaptureSvc", "MediaProjection.Callback.onStop() fired by OS")
                 stopAllAndFinish(
                     finalStatus = StreamingStatus.STOPPED,
                     statusMessage = "System audio capture ended.",
@@ -288,6 +314,7 @@ class UniversalAudioCaptureService : Service() {
 
         val initialized = createPlaybackAudioRecord(projection)
         if (initialized == null) {
+            Log.e("UniversalAudioCaptureSvc", "createPlaybackAudioRecord returned null")
             stopAllAndFinish(
                 finalStatus = StreamingStatus.ERROR,
                 statusMessage = "Device refused AudioPlaybackCapture initialization.",
@@ -301,105 +328,27 @@ class UniversalAudioCaptureService : Service() {
         audioQueue.clear()
         isCapturing.set(true)
 
+        activeTransportMode = transportMode
+        activeRelayUrl = relayUrl
+        activeProfileId = profileId
+        activeDeviceSecret = deviceSecret
+        activeDeviceId = deviceId
+        activeDeviceIds = deviceIds
+        activeLocalHost = localHost
+        activeSampleRateHz = targetSampleRateHz
+        activePacketMs = packetMs
+
+        Log.i(
+            "UniversalAudioCaptureSvc",
+            "Capture session starting: mode=${transportMode.name} rate=$targetSampleRateHz pktMs=$packetMs cap=${captureRateHz}x$captureChannels dev=$deviceId host=$localHost"
+        )
+        startTransportSender(transportMode)
+        registerNetworkAutoSwitchCallback()
+
         val effectiveChunkMs = if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
             packetMs
         } else {
             AudioStreamProtocol.DEFAULT_CHUNK_MS
-        }
-
-        if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
-            val client = CloudflareAudioRelayClient(baseUrl = relayUrl).also { relayClient = it }
-            client.startStreaming(
-                scope = serviceScope,
-                profileId = profileId,
-                deviceSecret = deviceSecret,
-                deviceId = deviceId,
-                deviceIds = deviceIds,
-                sampleRateHz = targetSampleRateHz,
-                packetMs = packetMs,
-                queue = audioQueue,
-                onTelemetry = { telemetry ->
-                    if (telemetry.quotaExceeded) {
-                        stopAllAndFinish(
-                            finalStatus = StreamingStatus.ERROR,
-                            statusMessage = telemetry.statusDetail,
-                            errorMessage = telemetry.errorMessage ?: telemetry.statusDetail
-                        )
-                        return@startStreaming
-                    }
-                    UniversalAudioCaptureManager.updateState { current ->
-                        val nextStatus = when {
-                            !isCapturing.get() -> current.streamingStatus
-                            telemetry.wifiStatus == WifiConnectionStatus.RECONNECTING -> StreamingStatus.RECONNECTING
-                            current.unsupportedWarning != null -> StreamingStatus.UNSUPPORTED_APP
-                            telemetry.wifiStatus == WifiConnectionStatus.CONNECTED -> StreamingStatus.STREAMING
-                            else -> current.streamingStatus
-                        }
-                        current.copy(
-                            wifiStatus = telemetry.wifiStatus,
-                            streamingStatus = nextStatus,
-                            relayConnected = telemetry.relayConnected,
-                            receiverConnected = telemetry.receiverConnected,
-                            activeSessionId = telemetry.sessionId,
-                            loveBotReceiving = telemetry.outputStatus.receiving,
-                            loveBotPlaying = telemetry.outputStatus.playing,
-                            bufferFillPct = telemetry.outputStatus.bufferFillPct,
-                            packetsSent = telemetry.packetsSent,
-                            packetsDropped = telemetry.packetsDropped + telemetry.outputStatus.packetsDropped,
-                            espUnderruns = telemetry.outputStatus.underruns,
-                            sessionElapsedSec = telemetry.sessionElapsedSec,
-                            maxDurationSec = telemetry.maxDurationSec,
-                            dailyRemainingSec = telemetry.dailyRemainingSec,
-                            reconnectAttempt = telemetry.reconnectAttempt,
-                            quotaExceeded = telemetry.quotaExceeded,
-                            errorMessage = telemetry.outputStatus.errorMessage ?: telemetry.errorMessage,
-                            statusMessage = if (current.unsupportedWarning != null) {
-                                current.unsupportedWarning
-                            } else {
-                                telemetry.statusDetail.ifBlank { current.statusMessage }
-                            }
-                        )
-                    }
-                }
-            )
-        } else {
-            wifiStreamer.start(
-                scope = serviceScope,
-                host = localHost,
-                httpPort = AudioStreamProtocol.DEFAULT_HTTP_PORT,
-                udpPort = AudioStreamProtocol.DEFAULT_UDP_PORT,
-                sampleRateHz = targetSampleRateHz,
-                channels = AudioStreamProtocol.DEFAULT_STREAM_CHANNELS,
-                bitsPerSample = AudioStreamProtocol.DEFAULT_BITS_PER_SAMPLE,
-                queue = audioQueue,
-                onTelemetry = { telemetry ->
-                    UniversalAudioCaptureManager.updateState { current ->
-                        val nextStatus = when {
-                            !isCapturing.get() -> current.streamingStatus
-                            telemetry.wifiStatus == WifiConnectionStatus.RECONNECTING -> StreamingStatus.RECONNECTING
-                            current.unsupportedWarning != null -> StreamingStatus.UNSUPPORTED_APP
-                            telemetry.wifiStatus == WifiConnectionStatus.CONNECTED -> StreamingStatus.STREAMING
-                            else -> current.streamingStatus
-                        }
-                        current.copy(
-                            wifiStatus = telemetry.wifiStatus,
-                            streamingStatus = nextStatus,
-                            loveBotReceiving = telemetry.outputStatus.receiving,
-                            loveBotPlaying = telemetry.outputStatus.playing,
-                            bufferFillPct = telemetry.outputStatus.bufferFillPct,
-                            packetsSent = telemetry.packetsSent,
-                            packetsDropped = telemetry.packetsDropped + telemetry.outputStatus.packetsDropped,
-                            espUnderruns = telemetry.outputStatus.underruns,
-                            errorMessage = telemetry.outputStatus.errorMessage,
-                            statusMessage = if (current.unsupportedWarning != null) {
-                                current.unsupportedWarning
-                            } else {
-                                telemetry.statusDetail.ifBlank { current.statusMessage }
-                            }
-                        )
-                    }
-                }
-            )
         }
 
         captureJob = serviceScope.launch(Dispatchers.IO) {
@@ -533,7 +482,7 @@ class UniversalAudioCaptureService : Service() {
                             streamingStatus = status,
                             unsupportedWarning = warningText,
                             statusMessage = warningText ?: if (cur.wifiStatus == WifiConnectionStatus.CONNECTED) {
-                                val modeTag = if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) "Cloudflare WSS" else "Local Wi-Fi"
+                                val modeTag = if (activeTransportMode == AudioTransportMode.CLOUDFLARE_RELAY) "Cloudflare WSS" else "Local Wi-Fi"
                                 "Streaming $sourceLabel → LoveBot ($modeTag · ${targetSampleRateHz / 1000} kHz)"
                             } else {
                                 cur.statusMessage
@@ -594,7 +543,7 @@ class UniversalAudioCaptureService : Service() {
             if (minBuf <= 0) continue
 
             val chunkBytes = ((rate * 20) / 1000) * chCount * 2
-            val bufferSize = maxOf(minBuf * 2, chunkBytes * 4)
+            val bufferSize = maxOf(minBuf * 2, chunkBytes * 12) // 240 ms AudioRecord cushion prevents GC/scheduler frame drops
 
             try {
                 val format = AudioFormat.Builder()
@@ -669,8 +618,189 @@ class UniversalAudioCaptureService : Service() {
         }
     }
 
-    private fun stopCaptureResourcesOnly() {
-        isCapturing.set(false)
+    private fun startTransportSender(mode: AudioTransportMode) {
+        if (mode == AudioTransportMode.CLOUDFLARE_RELAY) {
+            val client = CloudflareAudioRelayClient(baseUrl = activeRelayUrl).also { relayClient = it }
+            client.startStreaming(
+                scope = serviceScope,
+                profileId = activeProfileId,
+                deviceSecret = activeDeviceSecret,
+                deviceId = activeDeviceId,
+                deviceIds = activeDeviceIds,
+                sampleRateHz = activeSampleRateHz,
+                packetMs = activePacketMs,
+                queue = audioQueue,
+                onTelemetry = { telemetry ->
+                    if (activeTransportMode != AudioTransportMode.CLOUDFLARE_RELAY) return@startStreaming
+                    if (telemetry.quotaExceeded) {
+                        stopAllAndFinish(
+                            finalStatus = StreamingStatus.ERROR,
+                            statusMessage = telemetry.statusDetail,
+                            errorMessage = telemetry.errorMessage ?: telemetry.statusDetail
+                        )
+                        return@startStreaming
+                    }
+                    UniversalAudioCaptureManager.updateState { current ->
+                        val nextStatus = when {
+                            !isCapturing.get() -> current.streamingStatus
+                            telemetry.wifiStatus == WifiConnectionStatus.RECONNECTING -> StreamingStatus.RECONNECTING
+                            current.unsupportedWarning != null -> StreamingStatus.UNSUPPORTED_APP
+                            telemetry.wifiStatus == WifiConnectionStatus.CONNECTED -> StreamingStatus.STREAMING
+                            else -> current.streamingStatus
+                        }
+                        current.copy(
+                            wifiStatus = telemetry.wifiStatus,
+                            streamingStatus = nextStatus,
+                            relayConnected = telemetry.relayConnected,
+                            receiverConnected = telemetry.receiverConnected,
+                            activeSessionId = telemetry.sessionId,
+                            loveBotReceiving = telemetry.outputStatus.receiving,
+                            loveBotPlaying = telemetry.outputStatus.playing,
+                            bufferFillPct = telemetry.outputStatus.bufferFillPct,
+                            packetsSent = telemetry.packetsSent,
+                            packetsDropped = telemetry.packetsDropped + telemetry.outputStatus.packetsDropped,
+                            espUnderruns = telemetry.outputStatus.underruns,
+                            sessionElapsedSec = telemetry.sessionElapsedSec,
+                            maxDurationSec = telemetry.maxDurationSec,
+                            dailyRemainingSec = telemetry.dailyRemainingSec,
+                            reconnectAttempt = telemetry.reconnectAttempt,
+                            quotaExceeded = telemetry.quotaExceeded,
+                            errorMessage = telemetry.outputStatus.errorMessage ?: telemetry.errorMessage,
+                            statusMessage = if (current.unsupportedWarning != null) {
+                                current.unsupportedWarning
+                            } else {
+                                telemetry.statusDetail.ifBlank { current.statusMessage }
+                            }
+                        )
+                    }
+                }
+            )
+        } else {
+            wifiStreamer.start(
+                scope = serviceScope,
+                host = activeLocalHost,
+                httpPort = AudioStreamProtocol.DEFAULT_HTTP_PORT,
+                udpPort = AudioStreamProtocol.DEFAULT_UDP_PORT,
+                sampleRateHz = activeSampleRateHz,
+                channels = AudioStreamProtocol.DEFAULT_STREAM_CHANNELS,
+                bitsPerSample = AudioStreamProtocol.DEFAULT_BITS_PER_SAMPLE,
+                queue = audioQueue,
+                onTelemetry = { telemetry ->
+                    if (activeTransportMode != AudioTransportMode.LOCAL_WIFI_UDP) return@start
+                    UniversalAudioCaptureManager.updateState { current ->
+                        val nextStatus = when {
+                            !isCapturing.get() -> current.streamingStatus
+                            telemetry.wifiStatus == WifiConnectionStatus.RECONNECTING -> StreamingStatus.RECONNECTING
+                            current.unsupportedWarning != null -> StreamingStatus.UNSUPPORTED_APP
+                            telemetry.wifiStatus == WifiConnectionStatus.CONNECTED -> StreamingStatus.STREAMING
+                            else -> current.streamingStatus
+                        }
+                        current.copy(
+                            wifiStatus = telemetry.wifiStatus,
+                            streamingStatus = nextStatus,
+                            loveBotReceiving = telemetry.outputStatus.receiving,
+                            loveBotPlaying = telemetry.outputStatus.playing,
+                            bufferFillPct = telemetry.outputStatus.bufferFillPct,
+                            packetsSent = telemetry.packetsSent,
+                            packetsDropped = telemetry.packetsDropped + telemetry.outputStatus.packetsDropped,
+                            espUnderruns = telemetry.outputStatus.underruns,
+                            errorMessage = telemetry.outputStatus.errorMessage,
+                            statusMessage = if (current.unsupportedWarning != null) {
+                                current.unsupportedWarning
+                            } else {
+                                telemetry.statusDetail.ifBlank { current.statusMessage }
+                            }
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private fun switchTransport(newMode: AudioTransportMode, hostOverride: String) {
+        val hostChanged = newMode == AudioTransportMode.LOCAL_WIFI_UDP &&
+            hostOverride.isNotBlank() && hostOverride != activeLocalHost
+        if (newMode == activeTransportMode && !hostChanged) return
+        Log.i("UniversalAudioCaptureSvc", "Hot-switching transport ${activeTransportMode.name} -> ${newMode.name} (host=$hostOverride)")
+        try { relayClient?.stopStreaming(audioQueue) } catch (_: Exception) {}
+        relayClient = null
+        try { wifiStreamer.stop(audioQueue) } catch (_: Exception) {}
+        audioQueue.clear()
+        if (hostOverride.isNotBlank()) activeLocalHost = hostOverride
+        activeTransportMode = newMode
+        UniversalAudioCaptureManager.updateState { cur ->
+            cur.copy(
+                transportMode = newMode,
+                espHost = activeLocalHost,
+                relayConnected = false,
+                wifiStatus = WifiConnectionStatus.CONNECTING,
+                errorMessage = null,
+                statusMessage = if (newMode == AudioTransportMode.LOCAL_WIFI_UDP) {
+                    "Auto-switched to Local Wi-Fi (LAN) → $activeLocalHost"
+                } else {
+                    "Auto-switched to Cloudflare Relay..."
+                }
+            )
+        }
+        startTransportSender(newMode)
+    }
+
+    private fun registerNetworkAutoSwitchCallback() {
+        unregisterNetworkAutoSwitchCallback()
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+            connectivityManager = cm
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                private fun scheduleProbe() {
+                    pendingNetworkCheck?.let { networkCheckHandler.removeCallbacks(it) }
+                    val r = Runnable {
+                        pendingNetworkCheck = null
+                        if (isCapturing.get()) {
+                            UniversalAudioCaptureManager.autoSwitchTransportIfNeeded(
+                                applicationContext,
+                                activeLocalHost,
+                                force = true
+                            )
+                        }
+                    }
+                    pendingNetworkCheck = r
+                    networkCheckHandler.postDelayed(r, 1500L)
+                }
+
+                override fun onAvailable(network: android.net.Network) = scheduleProbe()
+                override fun onLost(network: android.net.Network) = scheduleProbe()
+                override fun onCapabilitiesChanged(
+                    network: android.net.Network,
+                    networkCapabilities: android.net.NetworkCapabilities
+                ) {
+                    if (networkCapabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                        scheduleProbe()
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (e: Exception) {
+            Log.w("UniversalAudioCaptureSvc", "Network callback unavailable: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkAutoSwitchCallback() {
+        pendingNetworkCheck?.let { networkCheckHandler.removeCallbacks(it) }
+        pendingNetworkCheck = null
+        try {
+            networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {}
+        networkCallback = null
+    }
+
+    private fun stopCaptureResourcesOnly(notifyRelayStop: Boolean = true) {
+        unregisterNetworkAutoSwitchCallback()
+        val hadActiveSession = isCapturing.getAndSet(false) ||
+            captureJob != null ||
+            audioRecord != null ||
+            mediaProjection != null ||
+            relayClient != null
         captureJob?.cancel()
         captureJob = null
 
@@ -700,21 +830,23 @@ class UniversalAudioCaptureService : Service() {
         } catch (_: Exception) {}
         mediaProjection = null
 
-        try {
-            if (com.lovebot.connect.service.NashaRelayService.uiState.value.peerOnline) {
-                com.lovebot.connect.service.NashaRelayService.sendMusicFrame(
-                    com.lovebot.connect.network.NashaRelayProtocol.encodeBinaryFrame(
-                        streamType = com.lovebot.connect.network.NashaRelayProtocol.STREAM_STOP,
-                        sequenceNumber = 0L,
-                        sampleRateHz = com.lovebot.connect.network.NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
-                        sessionId = "music-stop",
-                        payload = ByteArray(0),
-                        flags = 0
+        if (notifyRelayStop && hadActiveSession) {
+            try {
+                if (com.lovebot.connect.service.NashaRelayService.uiState.value.peerOnline) {
+                    com.lovebot.connect.service.NashaRelayService.sendMusicFrame(
+                        com.lovebot.connect.network.NashaRelayProtocol.encodeBinaryFrame(
+                            streamType = com.lovebot.connect.network.NashaRelayProtocol.STREAM_STOP,
+                            sequenceNumber = 0L,
+                            sampleRateHz = com.lovebot.connect.network.NashaRelayProtocol.TTS_SAMPLE_RATE_HZ,
+                            sessionId = "music-stop",
+                            payload = ByteArray(0),
+                            flags = 0
+                        )
                     )
-                )
-                com.lovebot.connect.service.NashaRelayService.sendMediaControl("stop")
+                    com.lovebot.connect.service.NashaRelayService.sendMediaControl("stop")
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
         try {
             relayClient?.stopStreaming(audioQueue)
@@ -733,7 +865,8 @@ class UniversalAudioCaptureService : Service() {
         statusMessage: String,
         errorMessage: String?
     ) {
-        stopCaptureResourcesOnly()
+        Log.w("UniversalAudioCaptureSvc", "stopAllAndFinish: status=$finalStatus msg=$statusMessage err=$errorMessage")
+        stopCaptureResourcesOnly(notifyRelayStop = true)
         UniversalAudioCaptureManager.updateState {
             it.copy(
                 projectionConsentGranted = false,
@@ -765,6 +898,7 @@ class UniversalAudioCaptureService : Service() {
     companion object {
         const val ACTION_START = "com.lovebot.connect.audio.ACTION_START"
         const val ACTION_STOP = "com.lovebot.connect.audio.ACTION_STOP"
+        const val ACTION_SWITCH_TRANSPORT = "com.lovebot.connect.audio.ACTION_SWITCH_TRANSPORT"
         const val EXTRA_TRANSPORT_MODE = "extra_transport_mode"
         const val EXTRA_RELAY_URL = "extra_relay_url"
         const val EXTRA_PROFILE_ID = "extra_profile_id"

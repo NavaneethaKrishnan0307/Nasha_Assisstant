@@ -93,10 +93,12 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                     body = body,
                     category = NotificationCategory.REMINDER,
                     notificationId = id.hashCode().let { if (it == 0) 5100 else it },
-                    urgent = true
+                    urgent = true,
+                    forwardToBot = false
                 )
                 if (id.isNotBlank()) {
-                    NashaRelayService.sendReminderFired(id, title, time)
+                    ReminderRepository.getInstance(context).setCompleted(id, true)
+                    NashaRelayService.announceReminderFired(context, id, title, time)
                 }
             }
         }

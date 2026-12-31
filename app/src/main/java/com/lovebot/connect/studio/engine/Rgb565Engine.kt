@@ -19,6 +19,7 @@ enum class ScaleFitMode(val label: String) {
 
 enum class ImportMatrixStyle(val label: String, val fgColor: Int, val bgColor: Int) {
     CYBER_CYAN("Cyber Cyan Matrix", 0xFF00E5FF.toInt(), 0xFF000000.toInt()),
+    TURQUOISE_MATRIX("Turquoise Glow", 0xFF00E5D0.toInt(), 0xFF000000.toInt()),
     FULL_COLOR("Full Color RGB565", 0, 0),
     MONOCHROME_OLED("Crisp White OLED", 0xFFFFFFFF.toInt(), 0xFF000000.toInt()),
     AMBER_OLED("Warm Amber OLED", 0xFFFFB300.toInt(), 0xFF000000.toInt()),
@@ -135,45 +136,41 @@ object Rgb565Engine {
         fitMode: ScaleFitMode = ScaleFitMode.FIT_CENTER,
         brightness: Float = 0f,   // -100 to 100
         contrast: Float = 1f,     // 0.5 to 2.0
-        saturation: Float = 1f    // 0.0 to 2.0
+        saturation: Float = 1f,   // 0.0 to 2.0
+        zoomScale: Float = 1.0f   // 0.5 to 3.0 centered zoom/enlarge
     ): Bitmap {
         val result = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(result)
         canvas.drawColor(android.graphics.Color.BLACK)
 
         // Scaling matrix
-        val srcW = source.width.toFloat()
-        val srcH = source.height.toFloat()
+        val srcW = source.width.toFloat().coerceAtLeast(1f)
+        val srcH = source.height.toFloat().coerceAtLeast(1f)
         val dstW = targetWidth.toFloat()
         val dstH = targetHeight.toFloat()
+        val safeZoom = zoomScale.coerceIn(0.5f, 3.0f)
 
         var drawW = dstW
         var drawH = dstH
-        var drawX = 0f
-        var drawY = 0f
 
         when (fitMode) {
             ScaleFitMode.FIT_CENTER -> {
-                val scale = min(dstW / srcW, dstH / srcH)
+                val scale = min(dstW / srcW, dstH / srcH) * safeZoom
                 drawW = srcW * scale
                 drawH = srcH * scale
-                drawX = (dstW - drawW) / 2f
-                drawY = (dstH - drawH) / 2f
             }
             ScaleFitMode.CENTER_CROP -> {
-                val scale = max(dstW / srcW, dstH / srcH)
+                val scale = max(dstW / srcW, dstH / srcH) * safeZoom
                 drawW = srcW * scale
                 drawH = srcH * scale
-                drawX = (dstW - drawW) / 2f
-                drawY = (dstH - drawH) / 2f
             }
             ScaleFitMode.STRETCH -> {
-                drawW = dstW
-                drawH = dstH
-                drawX = 0f
-                drawY = 0f
+                drawW = dstW * safeZoom
+                drawH = dstH * safeZoom
             }
         }
+        val drawX = (dstW - drawW) / 2f
+        val drawY = (dstH - drawH) / 2f
 
         // ColorMatrix for Brightness, Contrast, Saturation
         val cm = ColorMatrix()
@@ -200,6 +197,9 @@ object Rgb565Engine {
 
         val scaled = Bitmap.createScaledBitmap(source, max(1, drawW.toInt()), max(1, drawH.toInt()), true)
         canvas.drawBitmap(scaled, drawX, drawY, paint)
+        if (scaled !== source && !scaled.isRecycled) {
+            scaled.recycle()
+        }
         return result
     }
 

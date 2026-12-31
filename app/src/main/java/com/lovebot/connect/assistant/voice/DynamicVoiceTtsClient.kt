@@ -59,6 +59,10 @@ private class AndroidAudioTrackStreamingSink : StreamingAudioSink {
 
     override fun open(sampleRateHz: Int, channels: Int, pitch: Float, speed: Float) {
         stopAndRelease()
+        // Exclusive ESP32-S3 speaker output: keep Android phone speaker silent when bridge is active.
+        if (com.lovebot.connect.audio.NashaRelayBridgeService.isExclusiveEsp32RoutingActive()) {
+            return
+        }
         val channelConfig = if (channels <= 1) {
             AudioFormat.CHANNEL_OUT_MONO
         } else {
@@ -109,6 +113,9 @@ private class AndroidAudioTrackStreamingSink : StreamingAudioSink {
         length: Int,
         isCancelled: () -> Boolean
     ): Int {
+        if (com.lovebot.connect.audio.NashaRelayBridgeService.isExclusiveEsp32RoutingActive()) {
+            return length
+        }
         val t = track ?: return -1
         var writtenTotal = 0
         var pos = offset

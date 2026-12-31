@@ -42,10 +42,12 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Mood
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
@@ -56,6 +58,10 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.*
 import java.util.Locale
+import com.lovebot.connect.notifications.BotToneListResult
+import com.lovebot.connect.notifications.BotToneMeta
+import com.lovebot.connect.notifications.CustomToneManager
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -237,12 +243,19 @@ fun CustomizationScreen(
     preferences: SharedPreferences,
     expression: RobotExpression,
     onExpressionChange: (RobotExpression) -> Unit,
+    openControlManager: Boolean = false,
     onBackClick: () -> Unit
 ) {
-    var page by remember { mutableStateOf(CustomPage.DASHBOARD) }
+    var page by remember(openControlManager) {
+        mutableStateOf(if (openControlManager) CustomPage.CONTROL_MANAGER else CustomPage.DASHBOARD)
+    }
 
     BackHandler(enabled = page != CustomPage.DASHBOARD) {
-        page = CustomPage.DASHBOARD
+        if (openControlManager && page == CustomPage.CONTROL_MANAGER) {
+            onBackClick()
+        } else {
+            page = CustomPage.DASHBOARD
+        }
     }
 
     val purple = MaterialTheme.colorScheme.primary
@@ -267,7 +280,13 @@ fun CustomizationScreen(
                 contentAlignment = Alignment.Center
             ) {
                 IconButton(
-                    onClick = { page = CustomPage.DASHBOARD },
+                    onClick = {
+                        if (openControlManager && page == CustomPage.CONTROL_MANAGER) {
+                            onBackClick()
+                        } else {
+                            page = CustomPage.DASHBOARD
+                        }
+                    },
                     modifier = Modifier
                         .align(Alignment.CenterStart)
                         .size(42.dp)
@@ -420,94 +439,6 @@ fun CustomizationScreen(
                         }
                     }
                     Spacer(Modifier.height(12.dp))
-                }
-
-                // Rectangular feature card: Control Manager
-                val dashboardContext = LocalContext.current
-                val controlManager = remember(dashboardContext) {
-                    ControlManagerRepository.getInstance(dashboardContext)
-                }
-                val controlSettings by controlManager.settings.collectAsStateWithLifecycle()
-                val authorizedTotal = controlSettings.authorizedContacts.count { it.enabled } +
-                    controlSettings.authorizedGroups.count { it.enabled }
-
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { page = CustomPage.CONTROL_MANAGER },
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = surface
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        if (isDark) Color(0xFF483A5D) else Color(0xFFE2D6F5)
-                    ),
-                    elevation = CardDefaults.cardElevation(2.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 15.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(46.dp)
-                                .background(
-                                    color = if (isDark) Color(0xFF332746) else Color(0xFFEDE3FD),
-                                    shape = RoundedCornerShape(14.dp)
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Shield,
-                                contentDescription = null,
-                                tint = purple,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-
-                        Spacer(Modifier.width(14.dp))
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Control Manager",
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = text
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = "WhatsApp voice messaging & permissions · $authorizedTotal active",
-                                fontSize = 12.sp,
-                                color = text.copy(alpha = 0.68f)
-                            )
-                        }
-
-                        Spacer(Modifier.width(8.dp))
-
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (controlSettings.whatsappMessagingEnabled) {
-                                if (isDark) Color(0xFF1F3B2E) else Color(0xFFE7F6EE)
-                            } else {
-                                if (isDark) Color(0xFF3B2430) else Color(0xFFFCEEEF)
-                            }
-                        ) {
-                            Text(
-                                text = if (controlSettings.whatsappMessagingEnabled) "Enabled" else "Disabled",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (controlSettings.whatsappMessagingEnabled) {
-                                    if (isDark) Color(0xFF7DE2AD) else Color(0xFF1C7C4D)
-                                } else {
-                                    if (isDark) Color(0xFFF49FB2) else Color(0xFFA62847)
-                                },
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
                 }
             }
 
@@ -1285,8 +1216,61 @@ fun CustomizationScreen(
                 var selectedToneUri by remember {
                     mutableStateOf(preferences.getString("notification_tone_uri", "") ?: "")
                 }
+                var selectedCustomToneId by remember {
+                    mutableStateOf(preferences.getString("notification_custom_tone_id", "") ?: "")
+                }
                 var toneVolume by remember {
                     mutableFloatStateOf(preferences.getFloat("notification_tone_volume", 0.85f))
+                }
+                var sdToneState by remember { mutableStateOf(BotToneListResult()) }
+                var isLoadingSdTones by remember { mutableStateOf(false) }
+                var isUploadingTone by remember { mutableStateOf(false) }
+                var tonePendingDelete by remember { mutableStateOf<BotToneMeta?>(null) }
+                var catTonePickerKey by remember { mutableStateOf<String?>(null) }
+                var catReminderTone by remember {
+                    mutableStateOf(LoveBotNotificationManager.getCategoryTone(preferences, LoveBotNotificationManager.CAT_REMINDER))
+                }
+                var catWhatsappTone by remember {
+                    mutableStateOf(LoveBotNotificationManager.getCategoryTone(preferences, LoveBotNotificationManager.CAT_WHATSAPP))
+                }
+                var catMissedCallTone by remember {
+                    mutableStateOf(LoveBotNotificationManager.getCategoryTone(preferences, LoveBotNotificationManager.CAT_MISSED_CALL))
+                }
+                var catBatteryTone by remember {
+                    mutableStateOf(LoveBotNotificationManager.getCategoryTone(preferences, LoveBotNotificationManager.CAT_BATTERY))
+                }
+                val notifScope = rememberCoroutineScope()
+
+                fun refreshCategoryToneState() {
+                    catReminderTone = LoveBotNotificationManager.getCategoryTone(preferences, LoveBotNotificationManager.CAT_REMINDER)
+                    catWhatsappTone = LoveBotNotificationManager.getCategoryTone(preferences, LoveBotNotificationManager.CAT_WHATSAPP)
+                    catMissedCallTone = LoveBotNotificationManager.getCategoryTone(preferences, LoveBotNotificationManager.CAT_MISSED_CALL)
+                    catBatteryTone = LoveBotNotificationManager.getCategoryTone(preferences, LoveBotNotificationManager.CAT_BATTERY)
+                }
+
+                fun refreshSdTones() {
+                    val ip = CustomToneManager.resolveBotIp(context)
+                    notifScope.launch {
+                        isLoadingSdTones = true
+                        val res = CustomToneManager.listBotTones(ip)
+                        sdToneState = res
+                        isLoadingSdTones = false
+                        if (res.reachable && selectedCustomToneId.isNotBlank() && res.tones.none { it.id == selectedCustomToneId }) {
+                            selectedCustomToneId = ""
+                            selectedToneName = "LoveBot Chime"
+                            selectedToneUri = ""
+                            preferences.edit()
+                                .putString("notification_tone_name", "LoveBot Chime")
+                                .putString("notification_tone_uri", "")
+                                .putString("notification_custom_tone_id", "")
+                                .apply()
+                            NashaRelayService.pushNotificationPrefs()
+                        }
+                    }
+                }
+
+                LaunchedEffect(Unit) {
+                    refreshSdTones()
                 }
                 var greetingsAlerts by remember {
                     mutableStateOf(preferences.getBoolean("greeting_alerts", true))
@@ -1308,6 +1292,7 @@ fun CustomizationScreen(
                 }
 
                 var isPlayingTone by remember { mutableStateOf(false) }
+                var lastToneVolSendMs by remember { mutableLongStateOf(0L) }
 
                 var hasNotifPermission by remember {
                     mutableStateOf(LoveBotNotificationManager.hasPostNotificationPermission(context))
@@ -1329,22 +1314,98 @@ fun CustomizationScreen(
                     }
                 }
 
-                fun playPresetSound(name: String, uriStr: String) {
+                fun previewOnBotAsync(presetName: String, customId: String) {
+                    val volPct = (toneVolume * 100f).toInt().coerceIn(0, 100)
+                    val ip = CustomToneManager.resolveBotIp(context)
+                    notifScope.launch {
+                        val sentLan = CustomToneManager.previewToneOnBot(ip, presetName, customId, volPct)
+                        if (!sentLan) {
+                            NashaRelayService.sendDeviceCommand(
+                                "preview_tone",
+                                mapOf(
+                                    "tonePreset" to presetName,
+                                    "customToneId" to customId,
+                                    "volume" to volPct
+                                )
+                            )
+                        }
+                    }
+                }
+
+                fun playPresetSound(name: String, uriStr: String, customId: String = "") {
                     isPlayingTone = !name.equals("Silent", ignoreCase = true)
-                    LoveBotNotificationManager.playTone(context, name, uriStr, toneVolume)
+                    LoveBotNotificationManager.playTone(context, name, uriStr, toneVolume, customToneId = customId)
+                    if (!name.equals("Silent", ignoreCase = true)) {
+                        previewOnBotAsync(name, customId)
+                    }
                 }
 
                 fun playTonePreview(uriStr: String) {
-                    if (selectedToneUri.isBlank() && selectedToneName != "Phone Default Tone") {
-                        playPresetSound(selectedToneName, "")
+                    if (selectedCustomToneId.isNotBlank()) {
+                        playPresetSound(selectedToneName, "", selectedCustomToneId)
+                    } else if (selectedToneUri.isBlank() && selectedToneName != "Phone Default Tone") {
+                        playPresetSound(selectedToneName, "", "")
                     } else {
-                        playPresetSound(selectedToneName, uriStr)
+                        playPresetSound(selectedToneName, uriStr, "")
                     }
                 }
 
                 fun stopTonePreview() {
                     LoveBotNotificationManager.stopTone()
+                    NashaRelayService.sendDeviceCommand("stop_audio")
                     isPlayingTone = false
+                }
+
+                fun uploadCustomToneUri(uri: Uri, title: String) {
+                    if (isUploadingTone) return
+                    val toneId = CustomToneManager.generateToneId(title)
+                    isUploadingTone = true
+                    Toast.makeText(context, "Converting '$title' (up to 10s) for bot SD card…", Toast.LENGTH_SHORT).show()
+                    notifScope.launch {
+                        val decoded = CustomToneManager.decodeUriToPcm24kMono(context, uri)
+                        decoded.fold(
+                            onSuccess = { pcmBytes ->
+                                CustomToneManager.saveCachedPcm(context, toneId, pcmBytes)
+                                val ip = CustomToneManager.resolveBotIp(context)
+                                val uploaded = CustomToneManager.uploadToneToBot(ip, toneId, title, pcmBytes)
+                                uploaded.fold(
+                                    onSuccess = { meta ->
+                                        selectedCustomToneId = meta.id
+                                        selectedToneName = meta.name
+                                        preferences.edit()
+                                            .putString("notification_tone_name", meta.name)
+                                            .putString("notification_tone_uri", uri.toString())
+                                            .putString("notification_custom_tone_id", meta.id)
+                                            .apply()
+                                        NashaRelayService.pushNotificationPrefs()
+                                        refreshSdTones()
+                                        playPresetSound(meta.name, "", meta.id)
+                                        Toast.makeText(
+                                            context,
+                                            "Saved '${meta.name}' (${String.format(Locale.US, "%.1f", meta.durationMs / 1000f)}s) to bot SD card!",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    onFailure = { err ->
+                                        CustomToneManager.deleteCachedPcm(context, toneId)
+                                        Toast.makeText(
+                                            context,
+                                            "SD upload failed: ${err.message ?: "check bot Wi-Fi & SD card"}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                )
+                            },
+                            onFailure = { err ->
+                                Toast.makeText(
+                                    context,
+                                    "Could not decode tone: ${err.message ?: "unsupported format"}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        )
+                        isUploadingTone = false
+                    }
                 }
 
                 val ringtonePickerLauncher = rememberLauncherForActivityResult(
@@ -1362,20 +1423,25 @@ fun CustomizationScreen(
                             val title = ringtone?.getTitle(context) ?: "Custom Mobile Tone"
                             selectedToneName = title
                             selectedToneUri = uri.toString()
+                            selectedCustomToneId = ""
                             preferences.edit()
                                 .putString("notification_tone_name", title)
                                 .putString("notification_tone_uri", uri.toString())
+                                .putString("notification_custom_tone_id", "")
                                 .apply()
-                            playTonePreview(uri.toString())
-                            Toast.makeText(context, "Selected tone: $title", Toast.LENGTH_SHORT).show()
+                            NashaRelayService.pushNotificationPrefs()
+                            uploadCustomToneUri(uri, title)
                         } else {
                             selectedToneName = "Silent"
                             selectedToneUri = ""
+                            selectedCustomToneId = ""
                             preferences.edit()
                                 .putString("notification_tone_name", "Silent")
                                 .putString("notification_tone_uri", "")
+                                .putString("notification_custom_tone_id", "")
                                 .apply()
-                            Toast.makeText(context, "Tone set to Silent", Toast.LENGTH_SHORT).show()
+                            NashaRelayService.pushNotificationPrefs()
+                            Toast.makeText(context, "Tone set to Silent & synced", Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
@@ -1463,6 +1529,7 @@ fun CustomizationScreen(
                             onCheckedChange = {
                                 notificationsEnabled = it
                                 preferences.edit().putBoolean("notifications_enabled", it).apply()
+                                NashaRelayService.pushNotificationPrefs()
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = Color.White,
@@ -1529,10 +1596,27 @@ fun CustomizationScreen(
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = if (selectedToneUri.isNotBlank()) "Tone from mobile phone" else "LoveBot sound theme",
+                                    text = when {
+                                        selectedCustomToneId.isNotBlank() -> "Synced on bot SD card (exact tone)"
+                                        selectedToneUri.isNotBlank() -> "Phone tone (not uploaded to bot SD yet)"
+                                        else -> "LoveBot sound theme"
+                                    },
                                     fontSize = 12.sp,
                                     color = textColor.copy(alpha = 0.7f)
                                 )
+                                if (selectedToneUri.isNotBlank() && selectedCustomToneId.isBlank() && !isUploadingTone) {
+                                    Spacer(Modifier.height(6.dp))
+                                    TextButton(
+                                        onClick = {
+                                            runCatching { Uri.parse(selectedToneUri) }.getOrNull()?.let { u ->
+                                                uploadCustomToneUri(u, selectedToneName)
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Upload to Bot SD Card", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = primaryPurple)
+                                    }
+                                }
                             }
 
                             // Audition Play / Stop Button
@@ -1678,7 +1762,7 @@ fun CustomizationScreen(
                         )
 
                         presets.forEach { (name, uriStr) ->
-                            val isSelected = (selectedToneName == name)
+                            val isSelected = (selectedCustomToneId.isBlank() && selectedToneName == name)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1686,11 +1770,14 @@ fun CustomizationScreen(
                                     .clickable {
                                         selectedToneName = name
                                         selectedToneUri = uriStr
+                                        selectedCustomToneId = ""
                                         preferences.edit()
                                             .putString("notification_tone_name", name)
                                             .putString("notification_tone_uri", uriStr)
+                                            .putString("notification_custom_tone_id", "")
                                             .apply()
-                                        playPresetSound(name, uriStr)
+                                        NashaRelayService.pushNotificationPrefs()
+                                        playPresetSound(name, uriStr, "")
                                     }
                                     .background(
                                         color = if (isSelected) {
@@ -1762,9 +1849,21 @@ fun CustomizationScreen(
 
                         Slider(
                             value = toneVolume,
-                            onValueChange = {
-                                toneVolume = it
-                                preferences.edit().putFloat("notification_tone_volume", it).apply()
+                            onValueChange = { next ->
+                                toneVolume = next
+                                preferences.edit().putFloat("notification_tone_volume", next).apply()
+                                LoveBotNotificationManager.setActiveToneVolume(next)
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                if (now - lastToneVolSendMs >= 120L) {
+                                    lastToneVolSendMs = now
+                                    val pct = (next * 100f).toInt().coerceIn(0, 100)
+                                    NashaRelayService.sendDeviceCommand("set_tone_volume", mapOf("volume" to pct))
+                                }
+                            },
+                            onValueChangeFinished = {
+                                val pct = (toneVolume * 100f).toInt().coerceIn(0, 100)
+                                NashaRelayService.sendDeviceCommand("set_tone_volume", mapOf("volume" to pct))
+                                NashaRelayService.pushNotificationPrefs()
                             },
                             valueRange = 0f..1f,
                             colors = SliderDefaults.colors(
@@ -1774,6 +1873,180 @@ fun CustomizationScreen(
                             )
                         )
                     }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                // ------------------------------------------
+                // 3B. SAVED CUSTOM TONES ON BOT SD CARD
+                // ------------------------------------------
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = cardBg),
+                    border = BorderStroke(1.dp, borderColor)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Filled.MusicNote, contentDescription = null, tint = primaryPurple, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Saved on Bot SD Card",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = primaryPurple
+                                )
+                                val statusSub = when {
+                                    isUploadingTone -> "Uploading custom tone (max 10s)…"
+                                    isLoadingSdTones -> "Checking bot SD card…"
+                                    !sdToneState.reachable -> sdToneState.error ?: "Bot unreachable over LAN Wi-Fi"
+                                    !sdToneState.mounted -> "No SD card mounted on ESP32-S3"
+                                    else -> {
+                                        val freeMb = sdToneState.freeBytes / (1024L * 1024L)
+                                        "${sdToneState.tones.size} tone(s) · ${freeMb} MB free · max 10s"
+                                    }
+                                }
+                                Text(
+                                    text = statusSub,
+                                    fontSize = 11.sp,
+                                    color = textColor.copy(alpha = 0.7f)
+                                )
+                            }
+                            IconButton(
+                                enabled = !isLoadingSdTones && !isUploadingTone,
+                                onClick = { refreshSdTones() }
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = "Refresh SD tones", tint = primaryPurple)
+                            }
+                        }
+
+                        if (isUploadingTone) {
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = primaryPurple)
+                        }
+
+                        if (sdToneState.mounted && sdToneState.tones.isEmpty() && !isLoadingSdTones) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "No custom tones yet. Use 'Pick From Mobile' above to save up to a 10-second tone onto the bot's SD card.",
+                                fontSize = 12.sp,
+                                color = textColor.copy(alpha = 0.65f)
+                            )
+                        }
+
+                        sdToneState.tones.forEach { tone ->
+                            val isSelected = selectedCustomToneId == tone.id
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        color = if (isSelected) {
+                                            if (isDark) Color(0xFF382952) else Color(0xFFEDE3FD)
+                                        } else {
+                                            if (isDark) Color(0xFF1F182B) else Color(0xFFF6F1FD)
+                                        },
+                                        shape = RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable {
+                                        selectedCustomToneId = tone.id
+                                        selectedToneName = tone.name
+                                        selectedToneUri = ""
+                                        preferences.edit()
+                                            .putString("notification_tone_name", tone.name)
+                                            .putString("notification_tone_uri", "")
+                                            .putString("notification_custom_tone_id", tone.id)
+                                            .apply()
+                                        NashaRelayService.pushNotificationPrefs()
+                                        playPresetSound(tone.name, "", tone.id)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tone.name,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) primaryPurple else textColor
+                                    )
+                                    val sec = String.format(Locale.US, "%.1f", tone.durationMs / 1000f)
+                                    val kb = (tone.sizeBytes + 512) / 1024
+                                    Text(
+                                        text = "${sec}s · ${kb} KB${if (isSelected) " · Active" else ""}",
+                                        fontSize = 11.sp,
+                                        color = textColor.copy(alpha = 0.65f)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { playPresetSound(tone.name, "", tone.id) }
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = "Preview", tint = primaryPurple)
+                                }
+                                IconButton(
+                                    onClick = { tonePendingDelete = tone }
+                                ) {
+                                    Icon(Icons.Filled.Delete, contentDescription = "Delete tone", tint = Color(0xFFEF4444))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                tonePendingDelete?.let { target ->
+                    AlertDialog(
+                        onDismissRequest = { tonePendingDelete = null },
+                        title = { Text("Delete Custom Tone?") },
+                        text = { Text("Remove '${target.name}' from the bot SD card? If it's currently active, Nasha will switch back to LoveBot Chime.") },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val delId = target.id
+                                    tonePendingDelete = null
+                                    notifScope.launch {
+                                        val ip = CustomToneManager.resolveBotIp(context)
+                                        val res = CustomToneManager.deleteToneOnBot(ip, delId)
+                                        CustomToneManager.deleteCachedPcm(context, delId)
+                                        // Also notify over relay in case bot switched network
+                                        NashaRelayService.sendDeviceCommand("delete_tone", mapOf("id" to delId))
+                                        res.fold(
+                                            onSuccess = { updated ->
+                                                sdToneState = updated
+                                                LoveBotNotificationManager.clearCustomToneReferences(preferences, delId)
+                                                if (selectedCustomToneId == delId) {
+                                                    selectedCustomToneId = ""
+                                                    selectedToneName = "LoveBot Chime"
+                                                    selectedToneUri = ""
+                                                }
+                                                refreshCategoryToneState()
+                                                NashaRelayService.pushNotificationPrefs()
+                                                Toast.makeText(context, "Deleted '${target.name}' from SD card", Toast.LENGTH_SHORT).show()
+                                            },
+                                            onFailure = { err ->
+                                                Toast.makeText(context, err.message ?: "Delete failed", Toast.LENGTH_SHORT).show()
+                                                refreshSdTones()
+                                            }
+                                        )
+                                    }
+                                }
+                            ) {
+                                Text("Delete", color = Color(0xFFEF4444), fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { tonePendingDelete = null }) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
                 }
 
                 Spacer(Modifier.height(16.dp))
@@ -1793,44 +2066,254 @@ fun CustomizationScreen(
                             .padding(16.dp)
                     ) {
                         Text(
-                            text = "Notification Categories",
+                            text = "Notification Categories & Separate Tunes",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             color = primaryPurple
                         )
+                        Text(
+                            text = "Assign a different tune to each alert type — changes sync immediately to ESP32.",
+                            fontSize = 11.sp,
+                            color = textColor.copy(alpha = 0.65f)
+                        )
 
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(12.dp))
+
+                        @Composable
+                        fun CategoryTuneRow(
+                            title: String,
+                            subtitle: String,
+                            catKey: String,
+                            tonePair: Pair<String, String>,
+                            checked: Boolean? = null,
+                            onCheckedChange: ((Boolean) -> Unit)? = null
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = textColor)
+                                        Text(subtitle, fontSize = 11.sp, color = textColor.copy(alpha = 0.65f))
+                                    }
+                                    if (checked != null && onCheckedChange != null) {
+                                        Switch(
+                                            checked = checked,
+                                            onCheckedChange = onCheckedChange,
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = Color.White,
+                                                checkedTrackColor = primaryPurple
+                                            )
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            if (isDark) Color(0xFF332746) else Color(0xFFF3ECFD),
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { catTonePickerKey = catKey }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.MusicNote,
+                                        contentDescription = null,
+                                        tint = primaryPurple,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = tonePair.first.ifBlank { "LoveBot Chime" },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = primaryPurple
+                                        )
+                                        Text(
+                                            text = if (tonePair.second.isNotBlank()) "Custom SD tone · Tap to change" else "Tap to change tune",
+                                            fontSize = 10.sp,
+                                            color = textColor.copy(alpha = 0.65f)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { playPresetSound(tonePair.first, "", tonePair.second) },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.PlayArrow,
+                                            contentDescription = "Preview $title tune",
+                                            tint = primaryPurple,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = borderColor.copy(alpha = 0.45f))
+                        }
+
+                        CategoryTuneRow(
+                            title = "Reminders & Alarms",
+                            subtitle = "Loops like an alarm with STOP button on ESP32",
+                            catKey = LoveBotNotificationManager.CAT_REMINDER,
+                            tonePair = catReminderTone,
+                            checked = remindersAlerts,
+                            onCheckedChange = {
+                                remindersAlerts = it
+                                preferences.edit().putBoolean("reminder_alerts", it).apply()
+                                NashaRelayService.pushNotificationPrefs()
+                            }
+                        )
+
+                        CategoryTuneRow(
+                            title = "WhatsApp Notifications",
+                            subtitle = "Separate tune for allowed WhatsApp messages",
+                            catKey = LoveBotNotificationManager.CAT_WHATSAPP,
+                            tonePair = catWhatsappTone
+                        )
+
+                        CategoryTuneRow(
+                            title = "Missed Calls",
+                            subtitle = "Separate tune for allowed missed calls",
+                            catKey = LoveBotNotificationManager.CAT_MISSED_CALL,
+                            tonePair = catMissedCallTone
+                        )
+
+                        CategoryTuneRow(
+                            title = "Battery Low",
+                            subtitle = "Get notified when LoveBot battery is low",
+                            catKey = LoveBotNotificationManager.CAT_BATTERY,
+                            tonePair = catBatteryTone,
+                            checked = batteryAlerts,
+                            onCheckedChange = {
+                                batteryAlerts = it
+                                preferences.edit().putBoolean("battery_alerts", it).apply()
+                                NashaRelayService.pushNotificationPrefs()
+                            }
+                        )
+
+                        Spacer(Modifier.height(6.dp))
 
                         SettingSwitchRow("Greeting & Morning Alerts", "Wake up with LoveBot wishes", greetingsAlerts, textColor, primaryPurple) {
                             greetingsAlerts = it
                             preferences.edit().putBoolean("greeting_alerts", it).apply()
-                        }
-
-                        SettingSwitchRow("Reminders & Alarms", "Alerts for your scheduled tasks", remindersAlerts, textColor, primaryPurple) {
-                            remindersAlerts = it
-                            preferences.edit().putBoolean("reminder_alerts", it).apply()
+                            NashaRelayService.pushNotificationPrefs()
                         }
 
                         SettingSwitchRow("Love Notes & Daily Surprises", "Heartwarming messages from LoveBot", loveNotesAlerts, textColor, primaryPurple) {
                             loveNotesAlerts = it
                             preferences.edit().putBoolean("love_notes_alerts", it).apply()
-                        }
-
-                        SettingSwitchRow("Battery & Hardware Status", "Get notified when LoveBot battery is low", batteryAlerts, textColor, primaryPurple) {
-                            batteryAlerts = it
-                            preferences.edit().putBoolean("battery_alerts", it).apply()
+                            NashaRelayService.pushNotificationPrefs()
                         }
 
                         SettingSwitchRow("Heads-up Screen Popups", "Show floating banner when LoveBot speaks", headsUpPopup, textColor, primaryPurple) {
                             headsUpPopup = it
                             preferences.edit().putBoolean("heads_up_popup", it).apply()
+                            NashaRelayService.pushNotificationPrefs()
                         }
 
                         SettingSwitchRow("Quiet Hours (Do Not Disturb)", "Mute non-urgent alerts during sleep", quietHours, textColor, primaryPurple) {
                             quietHours = it
                             preferences.edit().putBoolean("quiet_hours_enabled", it).apply()
+                            NashaRelayService.pushNotificationPrefs()
                         }
                     }
+                }
+
+                // Per-category tune picker dialog
+                catTonePickerKey?.let { activeCatKey ->
+                    val catLabel = when (activeCatKey) {
+                        LoveBotNotificationManager.CAT_REMINDER -> "Reminders & Alarms"
+                        LoveBotNotificationManager.CAT_WHATSAPP -> "WhatsApp Notifications"
+                        LoveBotNotificationManager.CAT_MISSED_CALL -> "Missed Calls"
+                        LoveBotNotificationManager.CAT_BATTERY -> "Battery Low"
+                        else -> "Notification"
+                    }
+                    val currentPair = when (activeCatKey) {
+                        LoveBotNotificationManager.CAT_REMINDER -> catReminderTone
+                        LoveBotNotificationManager.CAT_WHATSAPP -> catWhatsappTone
+                        LoveBotNotificationManager.CAT_MISSED_CALL -> catMissedCallTone
+                        LoveBotNotificationManager.CAT_BATTERY -> catBatteryTone
+                        else -> selectedToneName to selectedCustomToneId
+                    }
+                    val builtInOptions = listOf(
+                        "LoveBot Chime" to "",
+                        "Sweet Bells" to "",
+                        "Cyber Bubble" to "",
+                        "Heartbeat Ping" to "",
+                        "Gentle Whistle" to "",
+                        "Cosmic Pulse" to "",
+                        "Silent" to ""
+                    )
+                    val sdOptions = sdToneState.tones.map { it.name to it.id }
+                    val allOptions = sdOptions + builtInOptions
+
+                    AlertDialog(
+                        onDismissRequest = { catTonePickerKey = null },
+                        containerColor = cardBg,
+                        titleContentColor = textColor,
+                        title = { Text("Tune for $catLabel", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 360.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                allOptions.forEach { (tName, tCustomId) ->
+                                    val isSel = (currentPair.first == tName && currentPair.second == tCustomId)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(
+                                                if (isSel) {
+                                                    if (isDark) Color(0xFF3A2A56) else Color(0xFFEDE3FD)
+                                                } else Color.Transparent,
+                                                RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable {
+                                                LoveBotNotificationManager.setCategoryTone(preferences, activeCatKey, tName, tCustomId)
+                                                refreshCategoryToneState()
+                                                NashaRelayService.pushNotificationPrefs()
+                                                if (!tName.equals("Silent", ignoreCase = true)) {
+                                                    playPresetSound(tName, "", tCustomId)
+                                                }
+                                                Toast.makeText(context, "$catLabel tune -> $tName (synced)", Toast.LENGTH_SHORT).show()
+                                                catTonePickerKey = null
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (tCustomId.isNotBlank()) "$tName (SD)" else tName,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isSel) primaryPurple else textColor,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (isSel) {
+                                            Icon(
+                                                imageVector = Icons.Filled.CheckCircle,
+                                                contentDescription = null,
+                                                tint = primaryPurple,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { catTonePickerKey = null }) {
+                                Text("Close", color = primaryPurple, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    )
                 }
 
                 Spacer(Modifier.height(24.dp))
@@ -1844,6 +2327,7 @@ fun CustomizationScreen(
                             .putBoolean("notifications_enabled", notificationsEnabled)
                             .putString("notification_tone_name", selectedToneName)
                             .putString("notification_tone_uri", selectedToneUri)
+                            .putString("notification_custom_tone_id", selectedCustomToneId)
                             .putFloat("notification_tone_volume", toneVolume)
                             .putBoolean("greeting_alerts", greetingsAlerts)
                             .putBoolean("reminder_alerts", remindersAlerts)
@@ -1853,6 +2337,13 @@ fun CustomizationScreen(
                             .putBoolean("quiet_hours_enabled", quietHours)
                             .apply()
                         val synced = NashaRelayService.pushNotificationPrefs()
+                        if (selectedToneUri.isNotBlank() && selectedCustomToneId.isBlank()) {
+                            val parsedUri = runCatching { Uri.parse(selectedToneUri) }.getOrNull()
+                            if (parsedUri != null) {
+                                uploadCustomToneUri(parsedUri, selectedToneName)
+                                return@Button
+                            }
+                        }
                         Toast.makeText(
                             context,
                             if (synced) "Notification preferences saved & synced to ESP32-S3! 🔔" else "Notification preferences saved! 🔔",
@@ -1889,7 +2380,8 @@ fun CustomizationScreen(
                             title = "LoveBot Test Alert",
                             body = "Notifications are working with tone: $selectedToneName",
                             category = NotificationCategory.GENERAL,
-                            bypassPolicy = true
+                            bypassPolicy = true,
+                            forwardToBot = false
                         )
                         val sentBot = NashaRelayService.sendNotificationAlert(
                             title = "Test Alert",

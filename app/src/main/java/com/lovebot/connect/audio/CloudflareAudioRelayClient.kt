@@ -223,7 +223,12 @@ class CloudflareAudioRelayClient(
             put("packetMs", clampedPacketMs)
         }
         return executePostJson("/audio/session/create", profileId, deviceSecret, bodyJson) { json ->
-            parseSessionInfo(json, deviceId, sampleRateHz, clampedPacketMs)
+            val info = parseSessionInfo(json, deviceId, sampleRateHz, clampedPacketMs)
+            android.util.Log.i(
+                "CloudflareAudioRelay",
+                "createSession OK: sid=${info.sessionId.take(8)} targets=$targetDeviceIds rxOnline=${info.receiverOnline} rate=${info.sampleRateHz} pktMs=${info.packetMs}"
+            )
+            info
         }
     }
 
@@ -423,6 +428,7 @@ class CloudflareAudioRelayClient(
                                 "peer_status" -> {
                                     val rxOnline = msg.optBoolean("receiverConnected", false)
                                     receiverReady.set(rxOnline)
+                                    android.util.Log.i("CloudflareAudioRelay", "peer_status: rxOnline=$rxOnline waiting=${msg.optBoolean("waiting", false)}")
                                     latestOutput = latestOutput.copy(
                                         connected = rxOnline,
                                         receiving = if (!rxOnline) false else latestOutput.receiving,
@@ -530,6 +536,9 @@ class CloudflareAudioRelayClient(
                     }
 
                     // 3. Binary packet send loop while socket stays open
+                    var lastTxLogAt = System.currentTimeMillis()
+                    var lastTxSent = packetsSent.get()
+                    var lastTxBytes = 0L
                     while (isActive && active.get() && !wsClosedOrFailed.get()) {
                         val now = System.currentTimeMillis()
                         if (now - lastPingAt >= 12_000L && wsOpen.get()) {
@@ -539,17 +548,28 @@ class CloudflareAudioRelayClient(
                                 put("ts", now)
                             }.toString())
                         }
+                        if (now - lastTxLogAt >= 5_000L) {
+                            val curSent = packetsSent.get()
+                            val dSent = curSent - lastTxSent
+                            val elapsed = (now - lastTxLogAt).coerceAtLeast(1L)
+                            val kbps = (lastTxBytes * 8L) / elapsed
+                            android.util.Log.i(
+                                "CloudflareAudioRelay",
+                                "TX stats: sent=$curSent (+$dSent in ${elapsed}ms, ${kbps} kbps) drop=${localDropped.get()} qDrop=${queue.droppedCount()} qFill=${queue.size()}/${queue.capacityChunks} wsQ=${socket.queueSize()} B"
+                            )
+                            lastTxLogAt = now
+                            lastTxSent = curSent
+                            lastTxBytes = 0L
+                        }
 
                         val chunk = queue.poll(timeoutMs = 50L) ?: continue
                         if (!wsOpen.get()) continue
 
-                        // Out-of-band stop signal, but only after ~300 ms of
-                        // SUSTAINED silence (3 packets at 100 ms): brief quiet
-                        // moments in music must not flush/clear the receiver
-                        // queue (that caused audible gaps/cracks).
+                        // Out-of-band stop signal only after ~1.0 s of SUSTAINED silence
+                        // (10 packets at 100 ms) so quiet song intros/bridges never cut playback.
                         if (chunk.isSilent) {
                             consecutiveSilentPackets++
-                            if (consecutiveSilentPackets >= 3 && !sourceSilenceControlSent) {
+                            if (consecutiveSilentPackets >= 10 && !sourceSilenceControlSent) {
                                 sourceSilenceControlSent = true
                                 socket.send(JSONObject().apply {
                                     put("type", "source_silence")
@@ -560,18 +580,30 @@ class CloudflareAudioRelayClient(
                             sourceSilenceControlSent = false
                         }
 
+                        val seq = sequence.getAndIncrement()
                         // Backpressure guard: prevent OkHttp WebSocket send queue from bloating
                         if (socket.queueSize() > MAX_WS_QUEUE_BYTES) {
                             localDropped.incrementAndGet()
+                            android.util.Log.w("CloudflareAudioRelay", "TX backpressure drop seq=$seq wsQ=${socket.queueSize()} B")
                             continue
                         }
 
-                        val seq = sequence.getAndIncrement()
                         val relTs = (chunk.timestampMs - sessionStartMs).coerceAtLeast(0L)
                         val packetType = when {
                             needSyncMarker || chunk.isSyncMarker -> AudioStreamProtocol.RELAY_TYPE_STREAM_SYNC
                             chunk.isSilent -> AudioStreamProtocol.RELAY_TYPE_SILENCE_FRAME
                             else -> AudioStreamProtocol.RELAY_TYPE_AUDIO_PCM
+                        }
+                        val useAdpcm = !chunk.isSilent && chunk.pcmBytes.size >= 4
+                        val encodedPayload = when {
+                            useAdpcm -> AudioStreamProtocol.encodeImaAdpcm(chunk.pcmBytes)
+                            chunk.isSilent -> ByteArray(2) // Tiny silence frame instead of 6,400 zero bytes (256 kbps -> ~1 kbps!)
+                            else -> chunk.pcmBytes
+                        }
+                        val packetCodec = if (useAdpcm) {
+                            AudioStreamProtocol.RELAY_CODEC_IMA_ADPCM
+                        } else {
+                            AudioStreamProtocol.RELAY_CODEC_PCM_S16LE
                         }
                         val packetBytes = AudioStreamProtocol.buildRelayPacket(
                             sequenceNumber = seq,
@@ -579,8 +611,9 @@ class CloudflareAudioRelayClient(
                             sampleRateHz = chunk.sampleRateHz,
                             channels = chunk.channels,
                             bitDepth = AudioStreamProtocol.DEFAULT_RELAY_BITS_PER_SAMPLE,
-                            pcmPayload = chunk.pcmBytes,
+                            pcmPayload = encodedPayload,
                             packetType = packetType,
+                            codec = packetCodec,
                             isSilent = chunk.isSilent,
                             isSyncMarker = needSyncMarker || chunk.isSyncMarker
                         )
@@ -589,8 +622,10 @@ class CloudflareAudioRelayClient(
                         val sentOk = socket.send(ByteString.of(*packetBytes))
                         if (sentOk) {
                             packetsSent.incrementAndGet()
+                            lastTxBytes += packetBytes.size
                         } else {
                             localDropped.incrementAndGet()
+                            android.util.Log.w("CloudflareAudioRelay", "TX socket.send returned false seq=$seq")
                         }
                     }
 
@@ -797,7 +832,7 @@ class CloudflareAudioRelayClient(
             }
         }
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private const val MAX_WS_QUEUE_BYTES = 128 * 1024L
+        private const val MAX_WS_QUEUE_BYTES = 256 * 1024L
 
         fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)

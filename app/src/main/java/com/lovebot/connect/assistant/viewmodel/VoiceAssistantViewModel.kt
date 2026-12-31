@@ -58,6 +58,9 @@ import com.lovebot.connect.assistant.control.WhatsAppTurnOutcome
 import com.lovebot.connect.assistant.control.WhatsAppVoiceCoordinator
 import com.lovebot.connect.assistant.voice.TtsClient
 import com.lovebot.connect.assistant.voice.VoiceSettingsProvider
+import com.lovebot.connect.reminders.ParsedReminderIntent
+import com.lovebot.connect.reminders.ReminderCommandParser
+import com.lovebot.connect.reminders.ReminderRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -87,7 +90,8 @@ class VoiceAssistantViewModel(
     private val whatsAppSender: WhatsAppMessageSender = NoOpWhatsAppMessageSender,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val chatPromptHistoryStore: ChatPromptHistoryStore = ChatPromptHistoryStore(),
-    private val esp32DisplayClient: Esp32DisplayClient? = null
+    private val esp32DisplayClient: Esp32DisplayClient? = null,
+    private val reminderRepository: ReminderRepository = ReminderRepository()
 ) : ViewModel() {
 
     /**
@@ -262,7 +266,7 @@ class VoiceAssistantViewModel(
 
                 override fun onFinalResult(text: String) {
                     if (turnId != activeTurnId) return
-                    onTranscriptRecognized(text, turnId)
+                    onTranscriptRecognized(text, turnId, fromVoice = true)
                 }
 
                 override fun onError(message: String, isRecoverableNoSpeech: Boolean) {
@@ -419,7 +423,11 @@ class VoiceAssistantViewModel(
         ttsClient.stop()
     }
 
-    internal fun onTranscriptRecognized(rawText: String, turnId: Long = activeTurnId) {
+    internal fun onTranscriptRecognized(
+        rawText: String,
+        turnId: Long = activeTurnId,
+        fromVoice: Boolean = false
+    ) {
         val text = rawText.trim()
         if (text.isEmpty()) {
             _uiState.update {
@@ -462,8 +470,9 @@ class VoiceAssistantViewModel(
             )
         }
 
-        val localVoiceReply = tryHandleLocalVoiceCommand(text, previousMessages)
+        val localVoiceReply = tryHandleLocalVoiceCommand(text, previousMessages, fromVoice)
         if (localVoiceReply != null) {
+            chatPromptHistoryStore.attachReplyToLatestPrompt(text, localVoiceReply.text)
             handleAiReplySuccess(
                 reply = localVoiceReply.text,
                 turnId = turnId,
@@ -916,7 +925,8 @@ class VoiceAssistantViewModel(
 
     private fun tryHandleLocalVoiceCommand(
         text: String,
-        previousMessages: List<AssistantMessage>
+        previousMessages: List<AssistantMessage>,
+        fromVoice: Boolean = false
     ): LocalVoiceResult? {
         val lower = text.lowercase().trim()
 
@@ -975,6 +985,35 @@ class VoiceAssistantViewModel(
                 text = textToRepeat,
                 oneShotSpeedFactor = if (wantsSlowly) 0.72f else 1.0f
             )
+        }
+
+        when (val reminderIntent = ReminderCommandParser.parse(text)) {
+            is ParsedReminderIntent.Create -> {
+                val saved = reminderRepository.addReminder(
+                    title = reminderIntent.title,
+                    date = reminderIntent.date,
+                    time = reminderIntent.time,
+                    source = if (fromVoice) "voice" else "phone",
+                    triggerAtEpochMs = reminderIntent.triggerAtEpochMs
+                )
+                val activeCount = reminderRepository.getAllVisible().count { !it.completed }
+                return LocalVoiceResult(
+                    "Reminder saved (${activeCount} active): \"${saved.title}\" for ${saved.date} at ${saved.time}. It's now in your Reminders section."
+                )
+            }
+            ParsedReminderIntent.ListOrCount -> {
+                val active = reminderRepository.getAllVisible().filterNot { it.completed }
+                return if (active.isEmpty()) {
+                    LocalVoiceResult("You have 0 active reminders right now.")
+                } else {
+                    val preview = active.take(5).joinToString("; ") { "${it.title} (${it.date} at ${it.time})" }
+                    val suffix = if (active.size > 5) ", and ${active.size - 5} more." else "."
+                    LocalVoiceResult(
+                        "You have ${active.size} active ${if (active.size == 1) "reminder" else "reminders"}: $preview$suffix"
+                    )
+                }
+            }
+            null -> Unit
         }
 
         return null
@@ -1110,6 +1149,7 @@ class VoiceAssistantViewModel(
                     val contactLookup = AndroidDeviceContactLookup(appContext)
                     val whatsAppSender = AndroidWhatsAppMessageSender(appContext)
                     val chatPromptHistoryStore = ChatPromptHistoryStore.getInstance(appContext)
+                    val reminderRepository = ReminderRepository.getInstance(appContext)
                     val deviceActionExecutor = AndroidDeviceActionExecutor(
                         context = appContext,
                         controlManager = controlManager,
@@ -1138,7 +1178,8 @@ class VoiceAssistantViewModel(
                         deviceContactLookup = contactLookup,
                         whatsAppSender = whatsAppSender,
                         chatPromptHistoryStore = chatPromptHistoryStore,
-                        esp32DisplayClient = esp32DisplayClient
+                        esp32DisplayClient = esp32DisplayClient,
+                        reminderRepository = reminderRepository
                     ) as T
                 }
             }

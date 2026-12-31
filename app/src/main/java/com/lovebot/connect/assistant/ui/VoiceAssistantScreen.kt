@@ -50,7 +50,6 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.ManageAccounts
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Stop
@@ -100,7 +99,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lovebot.connect.LoveBot
-import com.lovebot.connect.accounts.ui.openOfficialCustomTab
 import com.lovebot.connect.assistant.model.AssistantMessage
 import com.lovebot.connect.assistant.model.AssistantPhase
 import com.lovebot.connect.assistant.model.MessageRole
@@ -113,8 +111,7 @@ import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
 @Composable
 fun VoiceAssistantScreen(
     isDarkMode: Boolean,
-    onBackClick: () -> Unit,
-    onOpenAccountsClick: (() -> Unit)? = null
+    onBackClick: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -269,8 +266,7 @@ fun VoiceAssistantScreen(
         },
         onSendPrompt = { prompt -> viewModel.submitUserPrompt(prompt) },
         onOpenProviderUrl = openProviderAction,
-        onConfirmProviderBooking = { completed -> viewModel.confirmOrDismissProviderReturn(completed) },
-        onOpenAccountsClick = onOpenAccountsClick
+        onConfirmProviderBooking = { completed -> viewModel.confirmOrDismissProviderReturn(completed) }
     )
 }
 
@@ -287,8 +283,7 @@ private fun VoiceAssistantContent(
     onRequestPermission: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onOpenProviderUrl: (ProviderActionLink) -> Unit,
-    onConfirmProviderBooking: (Boolean) -> Unit,
-    onOpenAccountsClick: (() -> Unit)? = null
+    onConfirmProviderBooking: (Boolean) -> Unit
 ) {
     val backgroundColor = if (isDarkMode) Color(0xFF171321) else Color(0xFFF5F0FF)
     val surfaceColor = if (isDarkMode) Color(0xFF292337) else Color.White
@@ -350,15 +345,6 @@ private fun VoiceAssistantContent(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (onOpenAccountsClick != null) {
-                    IconButton(onClick = onOpenAccountsClick) {
-                        Icon(
-                            imageVector = Icons.Filled.ManageAccounts,
-                            contentDescription = "Account Connections",
-                            tint = primaryColor
-                        )
-                    }
-                }
                 if (uiState.messages.isNotEmpty()) {
                     IconButton(onClick = onClearConversation) {
                         Icon(
@@ -1004,8 +990,27 @@ private fun openAppSettings(context: Context) {
     }
 }
 
+private fun openOfficialCustomTabLocal(context: Context, rawUrl: String): Boolean {
+    val uri = try {
+        Uri.parse(rawUrl.trim())
+    } catch (_: Exception) {
+        return false
+    }
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "https" && scheme != "http") return false
+    return try {
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
 private fun openProviderUrl(context: Context, rawUrl: String): Boolean {
-    return openOfficialCustomTab(context, rawUrl)
+    return openOfficialCustomTabLocal(context, rawUrl)
 }
 
 /**

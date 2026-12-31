@@ -172,6 +172,49 @@ class NashaConnectionManager(
 
     fun sendAudioFrame(frame: ByteArray): Boolean = wsClient.sendBinary(frame)
 
+    fun sendRawBinary(bytes: ByteArray): Boolean = wsClient.sendBinary(bytes)
+
+    /**
+     * Uploads a complete 24 kHz mono s16le PCM TTS clip to the ephemeral Worker endpoint
+     * (`PUT /v1/tts/{deviceId}/{clipId}`) so the ESP32 can download it in one reliable HTTPS GET
+     * across different networks instead of streaming dozens of fragile WSS binary frames.
+     * Returns the fetch URL on success, or null to fall back to WSS binary frames.
+     */
+    suspend fun uploadTtsClip(sessionId: String, pcm24kLe: ByteArray): String? = withContext(Dispatchers.IO) {
+        if (pcm24kLe.isEmpty() || pcm24kLe.size > 3_000_000) return@withContext null
+        val devId = decryptOrNull(KEY_DEVICE_ID) ?: return@withContext null
+        val tok = decryptOrNull(KEY_APP_TOKEN) ?: return@withContext null
+        val safeClip = (sessionId.ifBlank { "tts-${System.currentTimeMillis()}" })
+            .replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            .take(40)
+            .let { "${it}_${System.currentTimeMillis() % 100000}" }
+            .take(64)
+        val url = "$relayBaseUrl/v1/tts/$devId/$safeClip"
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $tok")
+                .put(pcm24kLe.toRequestBody("application/octet-stream".toMediaType()))
+                .build()
+            val t0 = System.currentTimeMillis()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    android.util.Log.i(
+                        "NashaConnMgr",
+                        "Uploaded TTS clip $safeClip (${pcm24kLe.size} B) in ${System.currentTimeMillis() - t0} ms"
+                    )
+                    url
+                } else {
+                    android.util.Log.w("NashaConnMgr", "PUT /v1/tts HTTP ${resp.code} — will fall back to WSS")
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("NashaConnMgr", "PUT /v1/tts failed: ${e.message}")
+            null
+        }
+    }
+
     private fun connectInternal() {
         val devId = decryptOrNull(KEY_DEVICE_ID)
         val tok = decryptOrNull(KEY_APP_TOKEN)

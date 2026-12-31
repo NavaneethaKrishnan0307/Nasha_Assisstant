@@ -479,7 +479,7 @@ class UniversalAudioStreamTest {
         val packet = AudioStreamProtocol.buildRelayPacket(
             sequenceNumber = 19L,
             timestampMs = 1900L,
-            sampleRateHz = AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE,
+            sampleRateHz = 48000,
             channels = AudioStreamProtocol.DEFAULT_RELAY_CHANNELS,
             bitDepth = AudioStreamProtocol.DEFAULT_RELAY_BITS_PER_SAMPLE,
             pcmPayload = pcm100ms,
@@ -607,7 +607,7 @@ class UniversalAudioStreamTest {
 
         val client = CloudflareAudioRelayClient(baseUrl = server.url("/").toString().trimEnd('/'))
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val queue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 8)
+        val queue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 16)
         val telemetryUpdates = CopyOnWriteArrayList<RelayTelemetry>()
         val playingLatch = CountDownLatch(1)
 
@@ -671,10 +671,10 @@ class UniversalAudioStreamTest {
                 serverControlMessages.any { it.contains("format_negotiation") && it.contains("48000") }
             )
 
-            // Sustained silence (~300 ms = 3 packets) must emit the out-of-band
+            // Sustained silence (~1.0 s = 10 packets at 100 ms) must emit the out-of-band
             // source_silence control frame so the receiver can flush promptly,
             // while brief quiet moments must not.
-            repeat(3) {
+            repeat(10) {
                 queue.offer(
                     AudioStreamProtocol.PcmChunk(
                         pcmBytes = ByteArray(9600),

@@ -49,6 +49,10 @@ class ReminderRepository(
     private val _reminders = MutableStateFlow(visibleSnapshot(allItems))
     val reminders: StateFlow<List<ReminderItem>> = _reminders.asStateFlow()
 
+    init {
+        markOverdueCompleted()
+    }
+
     @Volatile
     var onLocalChange: ((action: String, item: ReminderItem) -> Unit)? = null
 
@@ -85,6 +89,33 @@ class ReminderRepository(
         )
         upsertInternal(item, notifyRemote = true, action = "upsert")
         return item
+    }
+
+    fun markOverdueCompleted(nowMs: Long = nowMillis()): Int {
+        val expired = synchronized(lock) {
+            val changedList = mutableListOf<ReminderItem>()
+            for (i in allItems.indices) {
+                val item = allItems[i]
+                if (!item.deleted && !item.completed && item.triggerAtEpochMs > 0L && nowMs >= item.triggerAtEpochMs) {
+                    val next = item.copy(
+                        completed = true,
+                        updatedAtMs = nowMs,
+                        syncedToBot = false
+                    )
+                    allItems[i] = next
+                    changedList.add(next)
+                }
+            }
+            if (changedList.isNotEmpty()) {
+                persistAndEmit()
+            }
+            changedList
+        }
+        expired.forEach { updated ->
+            onScheduleChanged?.invoke(updated, false)
+            onLocalChange?.invoke("complete", updated)
+        }
+        return expired.size
     }
 
     fun setCompleted(id: String, completed: Boolean): ReminderItem? {

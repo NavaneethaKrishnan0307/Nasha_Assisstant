@@ -986,6 +986,9 @@ class LoveBotLogicTest {
                                     abortEndpointHit.countDown()
                                     sock.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".toByteArray())
                                     sock.close()
+                                } else if (firstLine.contains("/status")) {
+                                    sock.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".toByteArray())
+                                    sock.close()
                                 } else {
                                     uploadConnected.countDown()
                                     // Hold socket open without responding so client blocks on responseCode until cancelled
@@ -1046,6 +1049,9 @@ class LoveBotLogicTest {
                                     val firstLine = sock.getInputStream().bufferedReader().readLine() ?: ""
                                     if (firstLine.contains("/upload/abort")) {
                                         jobAbortHit.countDown()
+                                        sock.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".toByteArray())
+                                        sock.close()
+                                    } else if (firstLine.contains("/status")) {
                                         sock.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".toByteArray())
                                         sock.close()
                                     } else {

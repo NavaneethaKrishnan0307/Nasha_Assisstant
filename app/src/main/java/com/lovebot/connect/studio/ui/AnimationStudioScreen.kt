@@ -881,6 +881,20 @@ fun AnimationStudioScreen(
                             syncProcessedAnimation(updated, selectForExport = true)
                             currentTab = StudioTab.ANIMATE
                         },
+                        onImportNamedWithSize = { importedTitle, importedFrames, newW, newH ->
+                            val updated = activeProject.copy(
+                                id = UUID.randomUUID().toString(),
+                                name = importedTitle,
+                                config = activeProject.config.copy(width = newW, height = newH),
+                                frames = importedFrames,
+                                updatedAt = System.currentTimeMillis(),
+                                category = "Imported Media"
+                            )
+                            updateActiveProject(updated, syncInputs = true, resetSelectionToAll = true)
+                            activeFrameIndex = 0
+                            syncProcessedAnimation(updated, selectForExport = true)
+                            currentTab = StudioTab.ANIMATE
+                        },
                         isDarkMode = isDarkMode
                     )
                 }

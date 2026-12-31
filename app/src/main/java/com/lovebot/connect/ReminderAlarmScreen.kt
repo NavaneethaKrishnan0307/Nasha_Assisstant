@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -29,6 +31,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -37,6 +41,7 @@ import com.lovebot.connect.reminders.ReminderItem
 import com.lovebot.connect.reminders.ReminderRepository
 import com.lovebot.connect.reminders.formatDisplayTime
 import com.lovebot.connect.reminders.formatTodayDate
+import com.lovebot.connect.reminders.normalizeReminderDate
 import com.lovebot.connect.service.NashaRelayService
 import java.util.Calendar
 
@@ -57,10 +62,38 @@ fun ReminderAlarmScreen(
     var selectedDate by remember { mutableStateOf(formatTodayDate()) }
     var selectedTime by remember { mutableStateOf("09:00 AM") }
 
-    val todayStr = remember { formatTodayDate() }
-    val todayReminders = reminders.filter { it.date == todayStr && !it.completed }
-    val upcomingReminders = reminders.filter { it.date != todayStr && !it.completed }
+    var todayStr by remember { mutableStateOf(formatTodayDate()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            repo.markOverdueCompleted()
+            todayStr = formatTodayDate()
+            kotlinx.coroutines.delay(15_000L)
+        }
+    }
+    val todayReminders = reminders.filter { normalizeReminderDate(it.date) == todayStr && !it.completed }
+    val upcomingReminders = reminders.filter { normalizeReminderDate(it.date) != todayStr && !it.completed }
     val completedReminders = reminders.filter { it.completed }
+    val activeCount = todayReminders.size + upcomingReminders.size
+
+    val submitReminder: () -> Unit = {
+        val title = reminderTitle.trim()
+        if (title.isEmpty()) {
+            Toast.makeText(context, "Enter a reminder title", Toast.LENGTH_SHORT).show()
+        } else {
+            repo.addReminder(
+                title = title,
+                date = selectedDate,
+                time = selectedTime,
+                source = "phone"
+            )
+            reminderTitle = ""
+            Toast.makeText(
+                context,
+                if (relayState.peerOnline) "Reminder saved & sent to LoveBot!" else "Reminder saved & scheduled!",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -86,12 +119,29 @@ fun ReminderAlarmScreen(
             }
 
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Reminders",
-                    fontSize = 23.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = colors.onBackground
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Reminders",
+                        fontSize = 23.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onBackground
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = LovePurple.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = "$activeCount active",
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            color = LovePurple,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
                 Text(
                     text = if (relayState.peerOnline) {
                         "Synced with ESP32-S3 bot"
@@ -146,9 +196,9 @@ fun ReminderAlarmScreen(
                 )
                 Text(
                     text = if (relayState.peerOnline) {
-                        "ESP32-S3 online · Bot has ${relayState.telemetry.reminderCount} reminder(s)"
+                        "ESP32-S3 online · Phone: $activeCount · Bot: ${relayState.telemetry.reminderCount}"
                     } else {
-                        "ESP32-S3 offline · Alarms still fire on your phone"
+                        "ESP32-S3 offline · $activeCount active reminder(s) on phone"
                     },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -185,6 +235,13 @@ fun ReminderAlarmScreen(
                     },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = { submitReminder() }
+                    ),
                     textStyle = TextStyle(color = colors.onSurface, fontSize = 15.sp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = colors.onSurface,
@@ -245,25 +302,7 @@ fun ReminderAlarmScreen(
                 }
 
                 Button(
-                    onClick = {
-                        val title = reminderTitle.trim()
-                        if (title.isEmpty()) {
-                            Toast.makeText(context, "Enter a reminder title", Toast.LENGTH_SHORT).show()
-                            return@Button
-                        }
-                        repo.addReminder(
-                            title = title,
-                            date = selectedDate,
-                            time = selectedTime,
-                            source = "phone"
-                        )
-                        reminderTitle = ""
-                        Toast.makeText(
-                            context,
-                            if (relayState.peerOnline) "Reminder saved & sent to LoveBot!" else "Reminder saved & scheduled!",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    },
+                    onClick = submitReminder,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
@@ -280,7 +319,20 @@ fun ReminderAlarmScreen(
         Spacer(modifier = Modifier.height(20.dp))
 
         // TODAY SECTION
-        Text("Today", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("Today", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+            Surface(shape = RoundedCornerShape(20.dp), color = colors.secondaryContainer) {
+                Text(
+                    text = "${todayReminders.size} today",
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    color = colors.onSecondaryContainer,
+                    fontSize = 11.sp
+                )
+            }
+        }
         Spacer(modifier = Modifier.height(10.dp))
         if (todayReminders.isEmpty()) {
             EmptyReminderCard("No upcoming reminders today.")
@@ -300,7 +352,20 @@ fun ReminderAlarmScreen(
 
         if (upcomingReminders.isNotEmpty()) {
             Spacer(modifier = Modifier.height(20.dp))
-            Text("Upcoming", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Upcoming", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+                Surface(shape = RoundedCornerShape(20.dp), color = colors.secondaryContainer) {
+                    Text(
+                        text = "${upcomingReminders.size} upcoming",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        color = colors.onSecondaryContainer,
+                        fontSize = 11.sp
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(10.dp))
             upcomingReminders.forEach { reminder ->
                 ReminderCard(

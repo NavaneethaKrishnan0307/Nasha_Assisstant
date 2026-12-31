@@ -27,6 +27,8 @@ import com.lovebot.connect.notifications.NotificationCategory
 import com.lovebot.connect.reminders.ReminderRepository
 import com.lovebot.connect.reminders.formatDisplayTime
 import com.lovebot.connect.reminders.formatTodayDate
+import com.lovebot.connect.reminders.normalizeReminderDate
+import com.lovebot.connect.reminders.parseTimeToHourMinute
 import com.lovebot.connect.service.NashaRelayService
 import com.lovebot.connect.assistant.control.AndroidWhatsAppMessageSender
 import com.lovebot.connect.assistant.control.ControlManagerRepository
@@ -68,9 +70,10 @@ class AndroidDeviceActionExecutor(
             "make_call" -> executeMakeCall(action)
             "send_sms" -> executeSendSms(action)
             "send_whatsapp" -> executeSendWhatsApp(action)
-            "create_reminder", "set_reminder" -> executeCreateReminder(action)
+            "create_reminder", "set_reminder", "add_reminder", "reminder" -> executeCreateReminder(action)
             "create_calendar_event" -> executeCreateCalendarEvent(action)
-            "play_spotify", "play_music", "play_song" -> executePlaySpotify(action)
+            "play_spotify" -> executePlaySpotify(action)
+            "play_youtube", "play_music", "play_song" -> executePlayYouTube(action)
             "media_control" -> executeMediaControl(action)
             "open_app" -> executeOpenApp(action)
             "toggle_flashlight" -> executeToggleFlashlight(action)
@@ -224,26 +227,60 @@ class AndroidDeviceActionExecutor(
     }
 
     private fun executeCreateReminder(action: DeviceActionCommand): DeviceActionExecutionResult {
-        val cal = Calendar.getInstance()
-        val parsedDate = action.date?.split("-")?.takeIf { it.size == 3 }?.mapNotNull { it.toIntOrNull() }
-        if (parsedDate != null && parsedDate.size == 3) {
-            cal.set(Calendar.YEAR, parsedDate[0])
-            cal.set(Calendar.MONTH, (parsedDate[1] - 1).coerceIn(0, 11))
-            cal.set(Calendar.DAY_OF_MONTH, parsedDate[2].coerceIn(1, 31))
+        val nowMs = System.currentTimeMillis()
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+        var hasExplicitDate = false
+
+        val rawDate = action.date?.trim().orEmpty()
+        if (rawDate.isNotEmpty()) {
+            val normalizedDate = normalizeReminderDate(rawDate)
+            val dParts = normalizedDate.split("/").takeIf { it.size == 3 }?.mapNotNull { it.toIntOrNull() }
+            if (dParts != null && dParts.size == 3) {
+                cal.set(Calendar.DAY_OF_MONTH, dParts[0].coerceIn(1, 31))
+                cal.set(Calendar.MONTH, (dParts[1] - 1).coerceIn(0, 11))
+                cal.set(Calendar.YEAR, dParts[2])
+                hasExplicitDate = true
+            }
         }
-        val parsedTime = action.time?.split(":")?.takeIf { it.size >= 2 }?.mapNotNull { it.toIntOrNull() }
-        if (parsedTime != null && parsedTime.size >= 2) {
-            cal.set(Calendar.HOUR_OF_DAY, parsedTime[0].coerceIn(0, 23))
-            cal.set(Calendar.MINUTE, parsedTime[1].coerceIn(0, 59))
-            cal.set(Calendar.SECOND, 0)
-            cal.set(Calendar.MILLISECOND, 0)
-        } else if (action.hour != null) {
-            cal.set(Calendar.HOUR_OF_DAY, action.hour.coerceIn(0, 23))
-            cal.set(Calendar.MINUTE, (action.minute ?: 0).coerceIn(0, 59))
-            cal.set(Calendar.SECOND, 0)
-            cal.set(Calendar.MILLISECOND, 0)
-        } else {
-            cal.add(Calendar.MINUTE, 15)
+
+        val parsedTime = action.time?.let(::parseTimeToHourMinute)
+        when {
+            parsedTime != null -> {
+                cal.set(Calendar.HOUR_OF_DAY, parsedTime.first)
+                cal.set(Calendar.MINUTE, parsedTime.second)
+                cal.set(Calendar.SECOND, 0)
+                cal.set(Calendar.MILLISECOND, 0)
+                if (!hasExplicitDate && cal.timeInMillis <= nowMs) {
+                    cal.add(Calendar.DAY_OF_YEAR, 1)
+                }
+            }
+            action.hour != null -> {
+                cal.set(Calendar.HOUR_OF_DAY, action.hour.coerceIn(0, 23))
+                cal.set(Calendar.MINUTE, (action.minute ?: 0).coerceIn(0, 59))
+                cal.set(Calendar.SECOND, 0)
+                cal.set(Calendar.MILLISECOND, 0)
+                if (!hasExplicitDate && cal.timeInMillis <= nowMs) {
+                    cal.add(Calendar.DAY_OF_YEAR, 1)
+                }
+            }
+            action.durationSeconds != null && action.durationSeconds > 0 -> {
+                cal.timeInMillis = nowMs + action.durationSeconds * 1000L
+                if (action.durationSeconds >= 60) {
+                    cal.set(Calendar.SECOND, 0)
+                    cal.set(Calendar.MILLISECOND, 0)
+                }
+            }
+            hasExplicitDate -> {
+                cal.set(Calendar.HOUR_OF_DAY, 9)
+                cal.set(Calendar.MINUTE, 0)
+                cal.set(Calendar.SECOND, 0)
+                cal.set(Calendar.MILLISECOND, 0)
+            }
+            else -> {
+                cal.add(Calendar.MINUTE, 15)
+                cal.set(Calendar.SECOND, 0)
+                cal.set(Calendar.MILLISECOND, 0)
+            }
         }
 
         val label = action.label?.trim().takeUnless { it.isNullOrEmpty() } ?: "Reminder"
@@ -257,8 +294,112 @@ class AndroidDeviceActionExecutor(
             source = "voice",
             triggerAtEpochMs = cal.timeInMillis
         )
+        val activeCount = repo.getAllVisible().count { !it.completed }
         return DeviceActionExecutionResult.Executed(
-            "Reminder saved for $dateStr at $timeStr: $label"
+            "Reminder saved ($activeCount active) for $dateStr at $timeStr: $label"
+        )
+    }
+
+    private fun executePlayYouTube(action: DeviceActionCommand): DeviceActionExecutionResult {
+        val rawQuery = action.query?.trim()
+            .takeUnless { it.isNullOrEmpty() }
+            ?: listOfNotNull(action.title, action.artist).joinToString(" ").trim()
+        if (rawQuery.isEmpty()) {
+            return DeviceActionExecutionResult.Executed(
+                "Sure! Which song, artist, or genre would you like me to play?"
+            )
+        }
+
+        val pm = context.packageManager
+        val youtubePkg = when {
+            pm.getLaunchIntentForPackage("com.google.android.youtube") != null -> "com.google.android.youtube"
+            pm.getLaunchIntentForPackage("com.google.android.apps.youtube.music") != null -> "com.google.android.apps.youtube.music"
+            else -> null
+        }
+
+        // action.label may carry a pre-resolved 11-char YouTube videoId from YouTubeVideoResolver
+        val resolvedVideoId = action.label?.trim()?.takeIf { it.matches(Regex("^[A-Za-z0-9_-]{11}$")) }
+        val playUrl = com.lovebot.connect.audio.YouTubeVideoResolver.buildPlayUrl(rawQuery, resolvedVideoId)
+        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(playUrl)).apply {
+            if (youtubePkg != null) setPackage(youtubePkg)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+
+        val streamState = UniversalAudioCaptureManager.state.value
+        val modeLabel = if (streamState.transportMode == com.lovebot.connect.audio.AudioTransportMode.LOCAL_WIFI_UDP) {
+            "Local Wi-Fi"
+        } else {
+            "Cloudflare Relay"
+        }
+
+        // Mirror track intent onto ESP32-S3 display
+        NashaRelayService.sendMediaControl(
+            action = "play",
+            track = action.title ?: rawQuery,
+            artist = action.artist ?: "YouTube"
+        )
+
+        if (streamState.isStreamingActive) {
+            val started = launchActivitySafely(viewIntent, "Unable to open YouTube.")
+            if (started is DeviceActionExecutionResult.Failed) {
+                return DeviceActionExecutionResult.Failed(
+                    "Please allow 'Display over other apps' to auto-open YouTube."
+                )
+            }
+            return DeviceActionExecutionResult.Executed(
+                "Playing $rawQuery on YouTube through your LoveBot speaker via $modeLabel."
+            )
+        }
+
+        // Audio streaming is stopped — launch our transparent one-tap MediaProjection prompt
+        // which starts streaming via the auto-selected transport and then auto-plays the video!
+        val promptIntent = com.lovebot.connect.audio.AudioStreamPromptActivity.createIntent(
+            context = context,
+            youtubeUrl = playUrl,
+            youtubePackage = youtubePkg
+        )
+        // Always post a direct tappable notification pointing straight to AudioStreamPromptActivity
+        // so Android 10–16 background launch restrictions never silently drop the prompt.
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            val chId = "lovebot_youtube_stream_prompt"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    android.app.NotificationChannel(
+                        chId,
+                        "YouTube Stream to LoveBot",
+                        android.app.NotificationManager.IMPORTANCE_HIGH
+                    )
+                )
+            }
+            val pi = android.app.PendingIntent.getActivity(
+                context,
+                9102,
+                promptIntent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = androidx.core.app.NotificationCompat.Builder(context, chId)
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentTitle("Play \"$rawQuery\" on LoveBot ($modeLabel)")
+                .setContentText("Tap to allow speaker streaming & auto-play on YouTube")
+                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .setFullScreenIntent(pi, true)
+                .build()
+            nm.notify(9102, notif)
+        }
+        val canDrawOverlays = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+        if (canDrawOverlays) {
+            launchActivitySafely(promptIntent, "Unable to open audio stream prompt.")
+            return DeviceActionExecutionResult.Executed(
+                "Tap Start now on your phone to play $rawQuery on your bot speaker via $modeLabel."
+            )
+        }
+        // Fallback: try launching prompt (succeeds if LoveBot is foreground) or let user tap notification
+        launchActivitySafely(promptIntent, "Unable to open audio stream prompt.")
+        return DeviceActionExecutionResult.Executed(
+            "Tap the notification on your phone to stream $rawQuery on YouTube via $modeLabel."
         )
     }
 

@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -87,13 +89,49 @@ fun WiFiSetupScreen(
     val secondaryText = if (isDarkMode) Color(0xFFD0C1E0) else Color(0xFF594B70)
     val fieldBorder = if (isDarkMode) Color(0xFF665477) else Color(0xFFD7C5EF)
 
-    val defaultHost = remember(relayState.telemetry.ip) {
-        relayState.telemetry.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
-            ?: prefs.getString("esp_ip_address", null)?.takeIf { it.isNotBlank() }
-            ?: WifiProvisioningClient.DEFAULT_SOFTAP_HOST
+    // Only auto-fill a LIVE verified IP from online telemetry — NEVER a stale cached LAN IP!
+    val liveTelemetryIp = relayState.telemetry.ip
+        .trim()
+        .takeIf { relayState.peerOnline && it.isNotBlank() && it != "0.0.0.0" }
+    val autoHost = liveTelemetryIp ?: WifiProvisioningClient.DEFAULT_SOFTAP_HOST
+
+    var userEditedHost by remember { mutableStateOf(false) }
+    var botHost by remember { mutableStateOf(autoHost) }
+    var hostStatusLabel by remember {
+        mutableStateOf(
+            if (liveTelemetryIp != null) "Live LAN: $liveTelemetryIp"
+            else "Setup AP: ${WifiProvisioningClient.DEFAULT_SOFTAP_HOST} (auto-connects if offline)"
+        )
     }
 
-    var botHost by remember(defaultHost) { mutableStateOf(defaultHost) }
+    LaunchedEffect(liveTelemetryIp) {
+        if (liveTelemetryIp != null) {
+            prefs.edit().putString("esp_ip_address", liveTelemetryIp).apply()
+            if (!userEditedHost) botHost = liveTelemetryIp
+            hostStatusLabel = "Live LAN: $liveTelemetryIp"
+        } else {
+            if (!userEditedHost) botHost = WifiProvisioningClient.DEFAULT_SOFTAP_HOST
+            hostStatusLabel = "Setup AP: ${WifiProvisioningClient.DEFAULT_SOFTAP_HOST} (bot offline — auto-joins ${WifiProvisioningClient.SOFTAP_SSID})"
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val probeHost = liveTelemetryIp ?: WifiProvisioningClient.DEFAULT_SOFTAP_HOST
+        val st = WifiProvisioningClient.getStatus(probeHost, context)
+        if (st.reachable && st.ip.isNotBlank() && st.ip != "0.0.0.0") {
+            prefs.edit().putString("esp_ip_address", st.ip).apply()
+            if (!userEditedHost) botHost = st.ip
+            hostStatusLabel = "Verified live: ${st.ip}${if (st.ssid.isNotBlank()) " (${st.ssid})" else ""}"
+        } else if (st.reachable) {
+            if (!userEditedHost) botHost = WifiProvisioningClient.DEFAULT_SOFTAP_HOST
+            hostStatusLabel = "Verified Setup AP: ${WifiProvisioningClient.DEFAULT_SOFTAP_HOST}"
+        } else if (liveTelemetryIp == null) {
+            // Clear stale cached LAN IP so nothing tries to hit an old address
+            prefs.edit().remove("esp_ip_address").apply()
+            if (!userEditedHost) botHost = WifiProvisioningClient.DEFAULT_SOFTAP_HOST
+            hostStatusLabel = "Offline — tap Connect LoveBot to auto-join ${WifiProvisioningClient.SOFTAP_SSID}"
+        }
+    }
     var networks by remember { mutableStateOf<List<WifiNetworkUi>>(emptyList()) }
     var selectedNetwork by remember { mutableStateOf<WifiNetworkUi?>(null) }
     var networkName by remember { mutableStateOf("") }
@@ -103,12 +141,17 @@ fun WiFiSetupScreen(
     var provisioning by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf("") }
     var scanSourceLabel by remember { mutableStateOf("") }
+    var isPhoneWifiOn by remember { mutableStateOf(runCatching { wifiManager.isWifiEnabled }.getOrDefault(false)) }
 
     fun readPhoneScanResults() {
         try {
             @Suppress("DEPRECATION")
             val realList = wifiManager.scanResults
-                .filter { it.SSID.isNotBlank() && it.SSID != "<unknown ssid>" }
+                .filter {
+                    it.SSID.isNotBlank() &&
+                        it.SSID != "<unknown ssid>" &&
+                        !it.SSID.equals(WifiProvisioningClient.SOFTAP_SSID, ignoreCase = true)
+                }
                 .distinctBy { it.SSID }
                 .map { result ->
                     val caps = result.capabilities.uppercase()
@@ -145,7 +188,7 @@ fun WiFiSetupScreen(
         statusMessage = if (preferBot) "Asking ESP32-S3 at $botHost to scan 2.4 GHz..." else "Scanning nearby Wi-Fi..."
         coroutineScope.launch {
             if (preferBot) {
-                val botRes = WifiProvisioningClient.scanNetworks(botHost)
+                val botRes = WifiProvisioningClient.scanNetworks(botHost, context)
                 if (botRes.isSuccess) {
                     val list = botRes.getOrDefault(emptyList()).map {
                         WifiNetworkUi(
@@ -174,7 +217,7 @@ fun WiFiSetupScreen(
                 statusMessage = "Allow Location permission to scan Wi-Fi, or type SSID manually."
                 return@launch
             }
-            if (!wifiManager.isWifiEnabled) {
+            if (!isPhoneWifiOn) {
                 scanning = false
                 statusMessage = "Turn on Wi-Fi on your phone to scan nearby networks."
                 return@launch
@@ -202,15 +245,23 @@ fun WiFiSetupScreen(
     DisposableEffect(wifiManager) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action == WifiManager.SCAN_RESULTS_AVAILABLE_ACTION) {
-                    readPhoneScanResults()
+                when (intent?.action) {
+                    WifiManager.SCAN_RESULTS_AVAILABLE_ACTION -> readPhoneScanResults()
+                    WifiManager.WIFI_STATE_CHANGED_ACTION -> {
+                        val st = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
+                        isPhoneWifiOn = (st == WifiManager.WIFI_STATE_ENABLED)
+                    }
                 }
             }
+        }
+        val filter = IntentFilter().apply {
+            addAction(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
         }
         ContextCompat.registerReceiver(
             context,
             receiver,
-            IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION),
+            filter,
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
@@ -236,6 +287,11 @@ fun WiFiSetupScreen(
             statusMessage = "Please enter a 2.4 GHz Wi-Fi network name (SSID)."
             return
         }
+        if (ssid.equals(WifiProvisioningClient.SOFTAP_SSID, ignoreCase = true)) {
+            statusMessage = "Select your home/hotspot Wi-Fi — not '${WifiProvisioningClient.SOFTAP_SSID}' (that's the ESP32 itself)."
+            Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+            return
+        }
         if (selectedNetwork?.is5Ghz == true) {
             statusMessage = "Warning: ESP32-S3 supports 2.4 GHz Wi-Fi only. Choose a 2.4 GHz network."
             Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
@@ -250,42 +306,64 @@ fun WiFiSetupScreen(
         provisioning = true
         statusMessage = "Sending Wi-Fi credentials to LoveBot..."
         coroutineScope.launch {
-            // 1) Try direct HTTP provisioning (SoftAP 192.168.4.1 or LAN IP)
-            val httpRes = WifiProvisioningClient.provision(botHost, ssid, password)
-            if (httpRes.isSuccess) {
-                statusMessage = "Credentials sent! Checking bot connection..."
-                var finalIp = ""
-                var connected = false
-                repeat(6) {
-                    delay(2000)
-                    val st = WifiProvisioningClient.getStatus(botHost)
-                    if (st.reachable && st.connected) {
-                        connected = true
-                        finalIp = st.ip
-                        return@repeat
+            // 1) Try direct HTTP provisioning bound to active Wi-Fi (botHost first, then SoftAP 192.168.4.1)
+            val candidateHosts = listOf(botHost, WifiProvisioningClient.DEFAULT_SOFTAP_HOST).distinct()
+            for (targetHost in candidateHosts) {
+                val httpRes = WifiProvisioningClient.provision(targetHost, ssid, password, context)
+                if (httpRes.isSuccess) {
+                    statusMessage = "Credentials sent! Checking bot connection..."
+                    var finalIp = ""
+                    var connected = false
+                    repeat(6) {
+                        delay(2000)
+                        val st = WifiProvisioningClient.getStatus(targetHost, context)
+                        if (st.reachable && st.connected) {
+                            connected = true
+                            finalIp = st.ip
+                            return@repeat
+                        }
                     }
-                }
-                if (connected) {
-                    if (finalIp.isNotBlank()) {
-                        prefs.edit().putString("esp_ip_address", finalIp).apply()
+                    if (connected) {
+                        if (finalIp.isNotBlank()) {
+                            prefs.edit().putString("esp_ip_address", finalIp).apply()
+                        }
+                        statusMessage = "Connected to $ssid${if (finalIp.isNotBlank()) " ($finalIp)" else ""}!"
+                    } else {
+                        statusMessage = "Saved on ESP32-S3. Bot is connecting to $ssid (check TFT/Dashboard)."
                     }
-                    statusMessage = "Connected to $ssid${if (finalIp.isNotBlank()) " ($finalIp)" else ""}!"
-                } else {
-                    statusMessage = "Saved on ESP32-S3. Bot is connecting to $ssid (check TFT/Dashboard)."
+                    Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+                    provisioning = false
+                    return@launch
                 }
+            }
+
+            // 2) Fallback: send over active Nasha v1 Relay if bot is online remotely
+            if (relayState.peerOnline &&
+                relayState.telemetry.wifiSsid.isNotBlank() &&
+                relayState.telemetry.wifiSsid == ssid.trim()
+            ) {
+                statusMessage = "ESP32-S3 is already connected to $ssid."
+                Toast.makeText(context, statusMessage, Toast.LENGTH_SHORT).show()
+                provisioning = false
+                return@launch
+            }
+            if (relayState.peerOnline && NashaRelayService.sendWifiProvision(ssid, password)) {
+                statusMessage = "Sent Wi-Fi update via Nasha Relay. Waiting for bot to switch to $ssid..."
                 Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
                 provisioning = false
                 return@launch
             }
 
-            // 2) Fallback: send over active Nasha v1 Relay if bot is online remotely
-            if (relayState.peerOnline && NashaRelayService.sendWifiProvision(ssid, password)) {
-                statusMessage = "Sent Wi-Fi update via Nasha Relay. Waiting for bot to switch to $ssid..."
-                Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+            // 3) Auto-connect directly to Nasha_Setup_AP from inside the app (no Chrome / Settings needed!)
+            statusMessage = "Connecting to '${WifiProvisioningClient.SOFTAP_SSID}' inside app — tap Connect if prompted..."
+            val apRes = WifiProvisioningClient.provisionViaSoftAp(context, ssid, password)
+            if (apRes.isSuccess) {
+                statusMessage = "Saved '$ssid' on ESP32-S3! Bot is connecting now."
             } else {
-                statusMessage = "Could not reach ESP32-S3 at $botHost. Join 'Nasha_Setup_AP' (192.168.4.1) or connect the Relay first."
-                Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+                statusMessage = apRes.exceptionOrNull()?.message
+                    ?: "Could not reach ESP32-S3. Keep '${WifiProvisioningClient.SOFTAP_SSID}' nearby and try again."
             }
+            Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
             provisioning = false
         }
     }
@@ -353,21 +431,41 @@ fun WiFiSetupScreen(
             border = BorderStroke(1.dp, fieldBorder)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Router, contentDescription = null, tint = LovePurple, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("ESP32-S3 Address (SoftAP or LAN)", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = primaryText)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Router, contentDescription = null, tint = LovePurple, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("ESP32-S3 Address (Auto)", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = primaryText)
+                    }
+                    if (userEditedHost) {
+                        TextButton(
+                            onClick = {
+                                userEditedHost = false
+                                botHost = autoHost
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text("Use Auto", fontSize = 11.sp, color = LovePurple, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
                 OutlinedTextField(
                     value = botHost,
-                    onValueChange = { botHost = it.trim() },
+                    onValueChange = {
+                        userEditedHost = true
+                        botHost = it.trim()
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     placeholder = { Text("192.168.4.1 (Nasha_Setup_AP)") },
                     shape = RoundedCornerShape(14.dp)
                 )
                 Text(
-                    text = "Tip: If bot isn't on Wi-Fi yet, connect your phone to 'Nasha_Setup_AP' and keep 192.168.4.1.",
+                    text = hostStatusLabel,
                     fontSize = 11.sp,
                     color = secondaryText
                 )
@@ -495,6 +593,21 @@ fun WiFiSetupScreen(
             )
         )
 
+        if (selectedNetwork?.isSecured == false && password.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "Selected network is OPEN — clear password to connect.",
+                    color = WarningAmber,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { password = "" }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                    Text("Clear", color = LovePurple, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
         Spacer(Modifier.height(20.dp))
 
         Button(
@@ -516,6 +629,27 @@ fun WiFiSetupScreen(
         if (statusMessage.isNotBlank()) {
             Spacer(Modifier.height(12.dp))
             Text(text = statusMessage, color = secondaryText, fontSize = 13.sp, modifier = Modifier.fillMaxWidth())
+        }
+
+        if (!isPhoneWifiOn) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        Intent(Settings.Panel.ACTION_WIFI)
+                    } else {
+                        Intent(Settings.ACTION_WIFI_SETTINGS)
+                    }
+                    runCatching { context.startActivity(intent) }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, LovePurple)
+            ) {
+                Icon(Icons.Filled.Wifi, contentDescription = null, tint = LovePurple, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Turn On Phone Wi-Fi", color = LovePurple, fontWeight = FontWeight.SemiBold)
+            }
         }
 
         if (!relayState.wifiProvisionStatus.isNullOrBlank()) {

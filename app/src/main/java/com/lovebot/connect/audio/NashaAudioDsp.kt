@@ -106,13 +106,13 @@ object NashaAudioDsp {
     private const val HPF_HZ = 100.0
     private const val HPF_Q = 0.7071
     private const val EQ_Q = 1.41
-    private const val TARGET_RMS = 5190.0       // ~ -16 dBFS
+    private const val TARGET_RMS = 4120.0       // ~ -18 dBFS (clean headroom on 5V MAX98357A speaker)
     private const val SILENCE_RMS = 150.0       // Skip normalization on near-silence
     private const val MIN_NORM_GAIN = 0.45
-    private const val MAX_NORM_GAIN = 2.8
-    private const val LIMITER_KNEE = 25000.0
-    private const val LIMITER_MAX = 31800.0
-    private const val FADE_SAMPLES = 64         // ~2.6 ms @ 24 kHz
+    private const val MAX_NORM_GAIN = 2.0
+    private const val LIMITER_KNEE = 22000.0
+    private const val LIMITER_MAX = 27500.0
+    private const val FADE_SAMPLES = 96         // 4 ms @ 24 kHz
 
     private class Biquad(
         private val b0: Double,

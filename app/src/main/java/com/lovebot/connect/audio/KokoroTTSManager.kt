@@ -6,10 +6,7 @@ import com.lovebot.connect.assistant.voice.KokoroModelManager
 import com.lovebot.connect.assistant.voice.KokoroModelState
 import com.lovebot.connect.assistant.voice.SharedPrefsVoiceSettingsProvider
 import com.lovebot.connect.assistant.voice.SherpaOnnxKokoroEngine
-import com.lovebot.connect.assistant.voice.SpeechChunker
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -17,7 +14,8 @@ import kotlin.math.roundToInt
 /**
  * Wraps the existing local on-device SherpaOnnxKokoroEngine + KokoroModelManager.
  * - Automatically downloads Kokoro-82M into app-private storage (filesDir/kokoro_tts).
- * - Uses pipelined SpeechChunker synthesis for low time-to-first-audio.
+ * - Splits only on natural sentence boundaries (no 44-char mid-sentence chopping) and synthesizes
+ *   sequentially so ONNX threads never thrash or introduce mid-sentence breaks.
  * - Zero external TTS API required.
  */
 class KokoroTTSManager(context: Context) {
@@ -38,8 +36,8 @@ class KokoroTTSManager(context: Context) {
     }
 
     /**
-     * Synthesizes `text` into pipelined sentence chunks of 24 kHz mono signed 16-bit LE PCM.
-     * Invokes `onChunkReady` as soon as each clause completes so the ESP32 starts speaking fast.
+     * Synthesizes `text` sequentially by full natural sentences into 24 kHz mono signed 16-bit LE PCM.
+     * Avoids mid-sentence splits and unbounded concurrent ONNX calls for gapless sample-video quality.
      */
     suspend fun synthesizeStreaming(
         text: String,
@@ -49,29 +47,49 @@ class KokoroTTSManager(context: Context) {
             throw IllegalStateException("Kokoro-82M model is still downloading into app-private storage.")
         }
         val settings = settingsProvider.getVoiceSettings()
-        val chunker = SpeechChunker()
-        val chunks = (chunker.append(text) + chunker.flush()).ifEmpty { listOf(text.trim()) }
+        val sentences = splitIntoNaturalSentences(text)
+        if (sentences.isEmpty()) return@withContext
 
-        coroutineScope {
-            val deferreds = chunks.map { piece ->
-                async(Dispatchers.IO) { engine.synthesize(piece, settings) }
+        for ((idx, sentence) in sentences.withIndex()) {
+            val res = engine.synthesize(sentence, settings)
+            if (res.isFailure) {
+                if (idx == 0) {
+                    throw res.exceptionOrNull() ?: IllegalStateException("Kokoro synthesis failed")
+                }
+                continue
             }
-            for ((idx, def) in deferreds.withIndex()) {
-                val res = def.await()
-                if (res.isFailure) {
-                    if (idx == 0) {
-                        deferreds.forEach { it.cancel() }
-                        throw res.exceptionOrNull() ?: IllegalStateException("Kokoro synthesis failed")
-                    }
-                    continue
-                }
-                val audio = res.getOrThrow()
-                val pcm24k = resampleTo24kMono(audio)
-                if (pcm24k.isNotEmpty()) {
-                    onChunkReady(pcm24k, idx, idx == chunks.lastIndex)
-                }
+            val audio = res.getOrThrow()
+            val pcm24k = resampleTo24kMono(audio)
+            if (pcm24k.isNotEmpty()) {
+                onChunkReady(pcm24k, idx, idx == sentences.lastIndex)
             }
         }
+    }
+
+    private fun splitIntoNaturalSentences(text: String): List<String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val rawParts = trimmed
+            .split(Regex("(?<=[.!?。！？।؟])\\s+|\\n+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val result = mutableListOf<String>()
+        for (part in rawParts) {
+            var remaining = part
+            while (remaining.length > MAX_SENTENCE_CHARS) {
+                val window = remaining.substring(0, MAX_SENTENCE_CHARS)
+                val splitAt = listOf(
+                    window.lastIndexOf("; "),
+                    window.lastIndexOf(", "),
+                    window.lastIndexOf(" ")
+                ).firstOrNull { it > MAX_SENTENCE_CHARS / 3 } ?: MAX_SENTENCE_CHARS
+                val head = remaining.substring(0, splitAt).trim()
+                if (head.isNotEmpty()) result.add(head)
+                remaining = remaining.substring(splitAt).trim().trimStart(',', ';')
+            }
+            if (remaining.isNotEmpty()) result.add(remaining)
+        }
+        return result.ifEmpty { listOf(trimmed) }
     }
 
     private fun resampleTo24kMono(audio: DecodedWavAudio): ByteArray {
@@ -123,5 +141,6 @@ class KokoroTTSManager(context: Context) {
     companion object {
         private const val PREFS_NAME = "lovebot_preferences"
         private const val TARGET_SAMPLE_RATE_HZ = 24000
+        private const val MAX_SENTENCE_CHARS = 220
     }
 }

@@ -67,9 +67,25 @@ fun LoveDashboardScreen(
     var batteryLevel by remember { mutableStateOf<Int?>(null) }
     var appStorage by remember { mutableStateOf<String?>(null) }
     var isReadingStorage by remember { mutableStateOf(true) }
-    var botVolume by remember(bot.volume) { mutableFloatStateOf(bot.volume.toFloat()) }
+    var botVolume by remember { mutableFloatStateOf(bot.volume.toFloat()) }
+    var isDraggingVolume by remember { mutableStateOf(false) }
+    var lastVolumeSendMs by remember { mutableLongStateOf(0L) }
     var botBrightness by remember(bot.brightness) { mutableFloatStateOf(bot.brightness.toFloat()) }
     var confirmReboot by remember { mutableStateOf(false) }
+    val savedEspIp = remember {
+        context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+            .getString("esp_ip_address", "")
+            .orEmpty()
+    }
+    val audioControlEnabled = relayState.peerOnline ||
+        (bot.ip.isNotBlank() && bot.ip != "0.0.0.0") ||
+        (savedEspIp.isNotBlank() && savedEspIp != "0.0.0.0")
+
+    LaunchedEffect(bot.volume, isDraggingVolume) {
+        if (!isDraggingVolume) {
+            botVolume = bot.volume.toFloat()
+        }
+    }
 
     val packageName = remember { context.packageName }
 
@@ -271,9 +287,9 @@ fun LoveDashboardScreen(
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Bot Volume: ${botVolume.toInt()}%", fontSize = 13.sp, color = subtitleColor, modifier = Modifier.weight(1f))
+                    Text("Bot Volume: ${kotlin.math.round(botVolume).toInt()}%", fontSize = 13.sp, color = subtitleColor, modifier = Modifier.weight(1f))
                     TextButton(
-                        enabled = relayState.peerOnline,
+                        enabled = audioControlEnabled,
                         onClick = { NashaRelayService.sendDeviceCommand("set_mute", mapOf("muted" to !bot.muted)) }
                     ) {
                         Text(if (bot.muted) "Unmute" else "Mute", color = purpleAccent)
@@ -281,12 +297,25 @@ fun LoveDashboardScreen(
                 }
                 Slider(
                     value = botVolume,
-                    onValueChange = { botVolume = it },
+                    onValueChange = { next ->
+                        isDraggingVolume = true
+                        botVolume = next
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastVolumeSendMs >= 120L) {
+                            lastVolumeSendMs = now
+                            NashaRelayService.sendDeviceCommand(
+                                "set_volume",
+                                mapOf("volume" to kotlin.math.round(next).toInt().coerceIn(0, 100))
+                            )
+                        }
+                    },
                     onValueChangeFinished = {
-                        NashaRelayService.sendDeviceCommand("set_volume", mapOf("volume" to botVolume.toInt()))
+                        isDraggingVolume = false
+                        val pct = kotlin.math.round(botVolume).toInt().coerceIn(0, 100)
+                        NashaRelayService.sendDeviceCommand("set_volume", mapOf("volume" to pct))
                     },
                     valueRange = 0f..100f,
-                    enabled = relayState.peerOnline
+                    enabled = audioControlEnabled
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -316,8 +345,11 @@ fun LoveDashboardScreen(
                         Text("Chime", fontSize = 12.sp)
                     }
                     OutlinedButton(
-                        enabled = relayState.peerOnline,
-                        onClick = { NashaRelayService.sendDeviceCommand("stop_audio") },
+                        enabled = audioControlEnabled,
+                        onClick = {
+                            com.lovebot.connect.notifications.LoveBotNotificationManager.stopTone()
+                            NashaRelayService.sendDeviceCommand("stop_audio")
+                        },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
