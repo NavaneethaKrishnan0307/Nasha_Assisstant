@@ -16,7 +16,7 @@ struct FrameStats {
 struct Config {
     uint32_t sampleRateHz = 16000;
     size_t frameSamples = 320;    // 20 ms @ 16 kHz (batched 5x = 100 ms / 10 pkt/sec over WSS)
-    int bitShift = 13;            // Clean INMP441 sensitivity (2x stronger than >>14, clipping-safe)
+    int bitShift = 15;            // Balanced INMP441 sensitivity (noise floor below VAD, clipping-safe; auto-gain boosts speech)
     float vadRmsThreshold = 650.0f;
 };
 

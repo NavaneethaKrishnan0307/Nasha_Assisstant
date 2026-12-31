@@ -47,7 +47,7 @@ static int s_mnChunkSize = 0;
 static int16_t s_mnAccumBuf[1024];
 static int s_mnAccumCount = 0;
 static bool s_mnReady = false;
-static float s_mnDetThreshold = 0.45f;
+static float s_mnDetThreshold = 0.32f;
 
 static void initMultiNetNasha() {
     s_models = esp_srmodel_init("model");
@@ -75,7 +75,7 @@ static void initMultiNetNasha() {
         ESP_LOGW(TAG, "Unexpected MultiNet chunksize: %d", s_mnChunkSize);
         return;
     }
-    // Higher threshold (0.45) drastically cuts false "NASHA" triggers from TV/room noise
+    // Balanced threshold (0.32) catches "NASHA" reliably while reducing false triggers from TV/room noise
     s_multinet->set_det_threshold(s_mnData, s_mnDetThreshold);
     esp_mn_commands_alloc(s_multinet, s_mnData);
     esp_mn_commands_clear();

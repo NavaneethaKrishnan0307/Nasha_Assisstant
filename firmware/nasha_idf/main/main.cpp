@@ -147,9 +147,9 @@ static void handleSerialLine(const std::string& rawLine) {
         ESP_LOGI(TAG, "  mic             -> Show mic gain, VAD, noise floor, continuous mode & last cmd stats");
         ESP_LOGI(TAG, "  listen / wake   -> Force voice capture now (bypass wake word -> Whisper STT)");
         ESP_LOGI(TAG, "  micmon [sec]    -> Stream live RMS/peak meter for N seconds (default 5, max 20)");
-        ESP_LOGI(TAG, "  gain <10-16>    -> Set INMP441 bit-shift gain (lower=louder, default 13)");
+        ESP_LOGI(TAG, "  gain <10-16>    -> Set INMP441 bit-shift gain (lower=louder, default 15)");
         ESP_LOGI(TAG, "  vad <100-15000> -> Set VAD RMS threshold (default 650)");
-        ESP_LOGI(TAG, "  mnthr <0.05-0.95> -> Set MultiNet wake threshold (lower=more sensitive)");
+        ESP_LOGI(TAG, "  mnthr <0.05-0.95> -> Set MultiNet wake threshold (default 0.32, lower=more sensitive)");
         ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening after replies");
         ESP_LOGI(TAG, "  disp idle|listen|think|speak|clear -> Preview TFT modes");
         return;
