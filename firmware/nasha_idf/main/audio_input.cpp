@@ -6,6 +6,7 @@
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_ns.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -25,6 +26,13 @@ static Diagnostics s_diag;
 static constexpr float kHpfAlpha = 0.965f;
 static float s_hpfPrevX = 0.0f;
 static float s_hpfPrevY = 0.0f;
+
+// WebRTC Noise Suppression (ns_pro, 10 ms frames = 160 samples @ 16 kHz).
+// Runs in-line before both MultiNet wake word and PSRAM Whisper STT capture.
+static constexpr size_t kNsFrameSamples = 160;
+static ns_handle_t s_nsHandle = nullptr;
+static SemaphoreHandle_t s_nsMtx = nullptr;
+static int16_t s_nsOut[kNsFrameSamples];
 
 static volatile bool s_uploadActive = false;
 static volatile bool s_uploadBusy = false;
@@ -213,10 +221,37 @@ static void uploadTask(void*) {
     }
 }
 
+static void recreateNsLocked(int mode) {
+    if (s_nsHandle) {
+        ns_destroy(s_nsHandle);
+        s_nsHandle = nullptr;
+    }
+    if (mode < -1) mode = -1;
+    if (mode > 2) mode = 2;
+    s_cfg.nsMode = mode;
+    s_diag.nsMode = mode;
+    if (mode >= 0) {
+        s_nsHandle = ns_pro_create(10, mode, static_cast<int>(s_cfg.sampleRateHz));
+        if (!s_nsHandle) {
+            ESP_LOGW(TAG, "WebRTC ns_pro_create(mode=%d) failed — continuing with HPF only", mode);
+            s_cfg.nsMode = -1;
+            s_diag.nsMode = -1;
+        }
+    }
+}
+
 esp_err_t init(const Config& cfg) {
     if (s_rxChan) return ESP_OK;
     s_cfg = cfg;
     if (s_cfg.frameSamples > 512) s_cfg.frameSamples = 512;
+
+    if (!s_nsMtx) {
+        s_nsMtx = xSemaphoreCreateMutex();
+    }
+    if (s_nsMtx && xSemaphoreTake(s_nsMtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        recreateNsLocked(s_cfg.nsMode);
+        xSemaphoreGive(s_nsMtx);
+    }
 
     if (!s_preRollBuf) {
         s_preRollBuf = static_cast<uint8_t*>(heap_caps_malloc(kPreRollBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -264,15 +299,26 @@ esp_err_t init(const Config& cfg) {
 
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_rxChan, &stdCfg));
     ESP_ERROR_CHECK(i2s_channel_enable(s_rxChan));
-    ESP_LOGI(TAG, "INMP441 ready: %lu Hz mono LEFT (WS=%d SCK=%d SD=%d shift=%d vad=%.0f HPF=91Hz preRoll=400ms cmdBuf=%u KB)",
+    ESP_LOGI(TAG, "INMP441 ready: %lu Hz mono LEFT (WS=%d SCK=%d SD=%d shift=%d vad=%.0f HPF=91Hz NS=%d preRoll=400ms cmdBuf=%u KB)",
              static_cast<unsigned long>(s_cfg.sampleRateHz),
              NASHA_MIC_WS_PIN, NASHA_MIC_SCK_PIN, NASHA_MIC_SD_PIN,
-             s_cfg.bitShift, s_cfg.vadRmsThreshold,
+             s_cfg.bitShift, s_cfg.vadRmsThreshold, s_cfg.nsMode,
              static_cast<unsigned>(kCmdBufCapacity / 1024));
     return ESP_OK;
 }
 
 void deinit() {
+    if (s_nsMtx && xSemaphoreTake(s_nsMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+        if (s_nsHandle) {
+            ns_destroy(s_nsHandle);
+            s_nsHandle = nullptr;
+        }
+        xSemaphoreGive(s_nsMtx);
+    }
+    if (s_nsMtx) {
+        vSemaphoreDelete(s_nsMtx);
+        s_nsMtx = nullptr;
+    }
     if (s_uploadTask) {
         vTaskDelete(s_uploadTask);
         s_uploadTask = nullptr;
@@ -306,8 +352,7 @@ esp_err_t readFrame(int16_t* outPcm16, size_t maxSamples, size_t& outSamples, Fr
     size_t n = bytesRead / sizeof(int32_t);
     if (n == 0) return ESP_OK;
 
-    double sumSq = 0.0;
-    int16_t peak = 0;
+    double rawSumSq = 0.0;
     bool clipped = false;
     const int shift = s_cfg.bitShift;
 
@@ -322,12 +367,30 @@ esp_err_t readFrame(int16_t* outPcm16, size_t maxSamples, size_t& outSamples, Fr
         if (clean > 32767) { clean = 32767; clipped = true; }
         else if (clean < -32768) { clean = -32768; clipped = true; }
 
-        int16_t sample16 = static_cast<int16_t>(clean);
-        outPcm16[i] = sample16;
+        outPcm16[i] = static_cast<int16_t>(clean);
+        rawSumSq += static_cast<double>(clean) * static_cast<double>(clean);
+    }
+    const float rawRms = std::sqrt(static_cast<float>(rawSumSq / static_cast<double>(n)));
 
+    // Apply WebRTC Noise Suppression (10 ms = 160-sample subframes) in-line
+    if (s_nsMtx && n >= kNsFrameSamples && (n % kNsFrameSamples) == 0 &&
+        xSemaphoreTake(s_nsMtx, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (s_nsHandle) {
+            for (size_t off = 0; off + kNsFrameSamples <= n; off += kNsFrameSamples) {
+                ns_process(s_nsHandle, outPcm16 + off, s_nsOut);
+                std::memcpy(outPcm16 + off, s_nsOut, kNsFrameSamples * sizeof(int16_t));
+            }
+        }
+        xSemaphoreGive(s_nsMtx);
+    }
+
+    double sumSq = 0.0;
+    int16_t peak = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int16_t sample16 = outPcm16[i];
         int16_t absS = (sample16 == -32768) ? 32767 : static_cast<int16_t>(std::abs(sample16));
         if (absS > peak) peak = absS;
-        sumSq += static_cast<double>(clean) * static_cast<double>(clean);
+        sumSq += static_cast<double>(sample16) * static_cast<double>(sample16);
     }
 
     float rms = std::sqrt(static_cast<float>(sumSq / static_cast<double>(n)));
@@ -337,6 +400,7 @@ esp_err_t readFrame(int16_t* outPcm16, size_t maxSamples, size_t& outSamples, Fr
     outStats.clipped = clipped;
     outStats.speechLikely = (rms >= s_cfg.vadRmsThreshold);
 
+    s_diag.lastFrameRawRms = rawRms;
     s_diag.lastFrameRms = rms;
     s_diag.lastFramePeak = peak;
     s_diag.lastFrameClipped = clipped;
@@ -369,8 +433,17 @@ void setVadThreshold(float rms) {
     s_cfg.vadRmsThreshold = rms;
 }
 
+void setNsMode(int mode) {
+    if (s_nsMtx && xSemaphoreTake(s_nsMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+        recreateNsLocked(mode);
+        xSemaphoreGive(s_nsMtx);
+    }
+    ESP_LOGI(TAG, "WebRTC NS mode -> %d (-1=off, 0=mild, 1=medium, 2=aggressive)", s_cfg.nsMode);
+}
+
 int getGainShift() { return s_cfg.bitShift; }
 float getVadThreshold() { return s_cfg.vadRmsThreshold; }
+int getNsMode() { return s_cfg.nsMode; }
 Diagnostics getDiagnostics() { return s_diag; }
 
 void setCloudUploadActive(bool active, const char* sessionId, bool includePreRoll, bool sendAudioEnd) {

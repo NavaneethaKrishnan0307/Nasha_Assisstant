@@ -150,6 +150,7 @@ static void handleSerialLine(const std::string& rawLine) {
         ESP_LOGI(TAG, "  gain <10-16>    -> Set INMP441 bit-shift gain (lower=louder, default 15)");
         ESP_LOGI(TAG, "  vad <100-15000> -> Set VAD RMS threshold (default 650)");
         ESP_LOGI(TAG, "  mnthr <0.05-0.95> -> Set MultiNet wake threshold (default 0.32, lower=more sensitive)");
+        ESP_LOGI(TAG, "  ns <off|0|1|2>  -> WebRTC noise cancellation (off, 0=mild, 1=med default, 2=aggr)");
         ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening after replies");
         ESP_LOGI(TAG, "  disp idle|listen|think|speak|clear -> Preview TFT modes");
         return;
@@ -294,10 +295,10 @@ static void handleSerialLine(const std::string& rawLine) {
         auto d = nasha::wake::getDiagnostics();
         auto c = nasha::wake::getConfig();
         auto md = nasha::audio_in::getDiagnostics();
-        ESP_LOGI(TAG, "Mic diag: shift=%d vad=%.0f mnThr=%.2f liveRMS=%.0f peak=%d clip=%d floor=%.0f ref=%.0f",
+        ESP_LOGI(TAG, "Mic diag: shift=%d vad=%.0f ns=%d mnThr=%.2f rawRMS=%.0f liveRMS=%.0f peak=%d clip=%d floor=%.0f ref=%.0f",
                  nasha::audio_in::getGainShift(), nasha::audio_in::getVadThreshold(),
-                 nasha::wake::getDetThreshold(),
-                 md.lastFrameRms, md.lastFramePeak, md.lastFrameClipped ? 1 : 0,
+                 nasha::audio_in::getNsMode(), nasha::wake::getDetThreshold(),
+                 md.lastFrameRawRms, md.lastFrameRms, md.lastFramePeak, md.lastFrameClipped ? 1 : 0,
                  d.noiseFloorRms, d.lastRefRms);
         ESP_LOGI(TAG, "Wake/Cont: state=%d triggers=%lu followUps=%lu echoSupp=%lu cont=%s | lastCmd=%lums rms=%.0f peak=%d gain=%.2fx",
                  static_cast<int>(nasha::wake::getState()),
@@ -334,8 +335,8 @@ static void handleSerialLine(const std::string& rawLine) {
             std::memset(bar, '#', static_cast<size_t>(bars));
             std::memset(bar + bars, ' ', static_cast<size_t>(24 - bars));
             bar[24] = '\0';
-            ESP_LOGI(TAG, "[MON] RMS=%5.0f Peak=%5d Floor=%5.0f %s |%s|",
-                     md.lastFrameRms, md.lastFramePeak, d.noiseFloorRms,
+            ESP_LOGI(TAG, "[MON] raw=%5.0f ns=%5.0f Peak=%5d Floor=%5.0f %s |%s|",
+                     md.lastFrameRawRms, md.lastFrameRms, md.lastFramePeak, d.noiseFloorRms,
                      md.lastFrameClipped ? "CLIP" : "    ", bar);
             vTaskDelay(pdMS_TO_TICKS(200));
         }
@@ -345,6 +346,18 @@ static void handleSerialLine(const std::string& rawLine) {
     if (lower.rfind("mnthr ", 0) == 0) {
         float thr = static_cast<float>(std::atof(lower.c_str() + 6));
         nasha::wake::setDetThreshold(thr);
+        return;
+    }
+
+    if (lower == "ns" || lower.rfind("ns ", 0) == 0) {
+        std::string arg = (lower.size() > 3) ? lower.substr(3) : "";
+        if (arg.empty()) {
+            ESP_LOGI(TAG, "WebRTC NS mode=%d (-1=off, 0=mild, 1=medium, 2=aggressive)", nasha::audio_in::getNsMode());
+        } else if (arg == "off" || arg == "-1") {
+            nasha::audio_in::setNsMode(-1);
+        } else {
+            nasha::audio_in::setNsMode(std::atoi(arg.c_str()));
+        }
         return;
     }
 

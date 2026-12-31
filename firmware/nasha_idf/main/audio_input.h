@@ -18,12 +18,15 @@ struct Config {
     size_t frameSamples = 320;    // 20 ms @ 16 kHz (batched 5x = 100 ms / 10 pkt/sec over WSS)
     int bitShift = 15;            // Balanced INMP441 sensitivity (noise floor below VAD, clipping-safe; auto-gain boosts speech)
     float vadRmsThreshold = 650.0f;
+    int nsMode = 1;               // WebRTC noise suppression: -1=off, 0=mild, 1=medium, 2=aggressive
 };
 
 struct Diagnostics {
     float lastFrameRms = 0.0f;
+    float lastFrameRawRms = 0.0f; // Before WebRTC NS (to verify dB reduction live)
     int16_t lastFramePeak = 0;
     bool lastFrameClipped = false;
+    int nsMode = 1;
     uint32_t lastCmdDurationMs = 0;
     float lastCmdRms = 0.0f;
     int16_t lastCmdPeak = 0;
@@ -40,8 +43,10 @@ esp_err_t readFrame(int16_t* outPcm16, size_t maxSamples, size_t& outSamples, Fr
 // Runtime tuning for 1 m quiet / TV / music calibration (no reflash needed).
 void setGainShift(int shift);
 void setVadThreshold(float rms);
+void setNsMode(int mode); // -1=off, 0=mild, 1=medium, 2=aggressive
 int getGainShift();
 float getVadThreshold();
+int getNsMode();
 Diagnostics getDiagnostics();
 
 // Strictly gate cloud upload: NEVER upload continuous mic audio when false.
