@@ -3,31 +3,33 @@ title: LoveBot Kokoro TTS
 emoji: 🎙️
 colorFrom: purple
 colorTo: indigo
-sdk: docker
-app_port: 7860
+sdk: gradio
+sdk_version: 5.23.0
+app_file: app.py
 pinned: false
 ---
 
-# LoveBot Kokoro-82M Cloud TTS Space (Option A)
+# LoveBot Kokoro-82M Cloud TTS Space (Free Gradio SDK)
 
-Free, laptop-free Kokoro-82M neural TTS microservice designed to run inside a **Private** Hugging Face Space (`cpu-basic`, 16 GB RAM, $0/month) behind your `nasha-ai` Cloudflare Worker.
+Free, laptop-free Kokoro-82M neural TTS microservice designed to run on a **Hugging Face Gradio Space** (free tier — no paid Docker SDK required) behind your `nasha-ai` Cloudflare Worker.
 
 ## Setup (5 minutes, 100% Free)
 
 1. Go to [huggingface.co/new-space](https://huggingface.co/new-space):
    - **Space name**: `lovebot-kokoro-tts`
-   - **SDK**: `Docker` (Blank)
-   - **Hardware**: `CPU basic · 2 vCPU · 16 GB RAM · FREE`
-   - **Visibility**: **Private** (recommended for security)
-2. Upload the 4 files from `huggingface-tts-space/`:
-   - `Dockerfile`
-   - `requirements.txt`
+   - **SDK**: `Gradio` (Blank)
+   - **Hardware**: `ZeroGPU · FREE` (or `CPU basic · FREE` if shown)
+   - **Visibility**: **Private** (recommended)
+2. Upload these **4 files** from `huggingface-tts-space/` (you do **not** need `Dockerfile`):
    - `app.py`
+   - `requirements.txt`
+   - `packages.txt`
    - `README.md`
 3. In your Space **Settings → Variables and secrets**, add a **Secret**:
-   - `LOVEBOT_TTS_API_KEY` = any strong random string (e.g. `lovebot_tts_sec_...`)
-4. Create a Hugging Face Read Access Token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`).
-5. In `cloudflare-worker/`, upload these 3 secrets to your Worker:
+   - Name: `LOVEBOT_TTS_API_KEY`
+   - Value: any strong random string (e.g. `lovebot_tts_sec_...`)
+4. Create a Hugging Face **Read** Access Token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`).
+5. In `cloudflare-worker/`, link your Space to `nasha-ai`:
    ```powershell
    npx wrangler secret put HF_TTS_SPACE_URL
    # Enter: https://<your-hf-username>-lovebot-kokoro-tts.hf.space
@@ -37,10 +39,11 @@ Free, laptop-free Kokoro-82M neural TTS microservice designed to run inside a **
 
    npx wrangler secret put LOVEBOT_TTS_API_KEY
    # Enter: the exact same LOVEBOT_TTS_API_KEY you set in the Space
-   ```
-6. Deploy the updated Cloudflare Worker:
-   ```powershell
+
    npx wrangler deploy
    ```
-
-Once deployed, your **Love Voice** AIbot in the Android app (and future tiny ESP32 hardware) works over 5G/Wi-Fi anywhere without your laptop turned on.
+6. Press **Reset** on your ESP32-S3—Serial Monitor will print:
+   ```text
+   [TTS] Cloud Kokoro configured: YES
+   ```
+   and Nasha will immediately speak in **Kokoro-82M**!

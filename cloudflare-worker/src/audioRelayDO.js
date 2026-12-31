@@ -4,9 +4,9 @@ export const AUDIO_RELAY_CONSTANTS = {
   PAIRING_CODE_LENGTH: 6,
   PAIRING_TTL_MS: 10 * 60 * 1000, // 10 minutes
   WS_TICKET_TTL_SEC: 120, // Short-lived 2-minute ticket for WebSocket upgrade
-  MAX_SESSION_DURATION_SEC: 30 * 60, // 30 minutes per session (Free-plan safe guard)
-  DAILY_SESSION_QUOTA_SEC: 4 * 60 * 60, // 4 hours/day per device/profile (Free-plan protection)
-  MAX_DAILY_SESSIONS: 40,
+  MAX_SESSION_DURATION_SEC: 2 * 60 * 60, // 2 hours per session
+  DAILY_SESSION_QUOTA_SEC: 24 * 60 * 60, // 24 hours/day per device/profile
+  MAX_DAILY_SESSIONS: 500,
   MAX_PACKET_BYTES: 32768, // 32 KB ceiling (48kHz 16-bit mono 200ms = 19,200 + 24 bytes)
   MAX_PACKETS_PER_SEC: 35, // Protects Durable Object message quota
   PAIR_ATTEMPTS_PER_MIN: 12,
@@ -216,6 +216,37 @@ export class AudioRelay {
     this.schemaReady = false;
     this.rateTracker = new Map(); // in-memory per-second packet burst guard
     this.lastWaitingNoticeAt = 0;
+    this.sessionCache = null;
+    this.pendingPackets = 0;
+    this.pendingBytes = 0;
+    this.lastStatsFlushAt = 0;
+  }
+
+  getCachedSession() {
+    if (!this.sessionCache) {
+      this.sessionCache = this.queryOne("SELECT * FROM sessions LIMIT 1");
+    }
+    return this.sessionCache;
+  }
+
+  flushPendingStats(now) {
+    if (this.pendingPackets <= 0 || !this.sessionCache) return;
+    const pkts = this.pendingPackets;
+    const bytes = this.pendingBytes;
+    const sid = this.sessionCache.session_id;
+    this.pendingPackets = 0;
+    this.pendingBytes = 0;
+    this.lastStatsFlushAt = now;
+    this.sql.exec(
+      "UPDATE sessions SET packets_forwarded = packets_forwarded + ?, bytes_forwarded = bytes_forwarded + ?, last_activity_at = ? WHERE session_id = ?",
+      pkts,
+      bytes,
+      now,
+      sid
+    );
+    this.sessionCache.packets_forwarded = Number(this.sessionCache.packets_forwarded || 0) + pkts;
+    this.sessionCache.bytes_forwarded = Number(this.sessionCache.bytes_forwarded || 0) + bytes;
+    this.sessionCache.last_activity_at = now;
   }
 
   ensureSchema() {
@@ -804,6 +835,11 @@ export class AudioRelay {
       now
     );
 
+    this.sessionCache = null;
+    this.pendingPackets = 0;
+    this.pendingBytes = 0;
+    this.lastStatsFlushAt = now;
+
     if (typeof this.ctx?.storage?.setAlarm === "function") {
       await this.ctx.storage.setAlarm(expiresAt);
     }
@@ -818,6 +854,7 @@ export class AudioRelay {
   }
 
   handleSessionStatus(now) {
+    this.flushPendingStats(now);
     const session = this.queryOne("SELECT * FROM sessions LIMIT 1");
     if (!session) {
       return Response.json({ ok: false, error: "SESSION_NOT_FOUND", message: "Relay session does not exist." }, { status: 404 });
@@ -848,6 +885,8 @@ export class AudioRelay {
 
   async handleSessionTerminate(body, now) {
     const reason = coerceOptionalString(body.reason) || "Session stopped by user";
+    this.flushPendingStats(now);
+    this.sessionCache = null;
     const session = this.queryOne("SELECT * FROM sessions LIMIT 1");
     if (!session) {
       return Response.json({ ok: true, terminated: true, durationSec: 0 });
@@ -1002,7 +1041,7 @@ export class AudioRelay {
     this.ensureSchema();
     const now = this.nowMs();
     const role = this.getSocketRole(ws);
-    const session = this.queryOne("SELECT * FROM sessions LIMIT 1");
+    const session = this.getCachedSession();
     if (!session) {
       this.safeSendJson(ws, { type: "error", error: "SESSION_NOT_FOUND" });
       try { ws.close(1008, "Session missing"); } catch {}
@@ -1015,7 +1054,10 @@ export class AudioRelay {
         error: "SESSION_EXPIRED",
         message: "Relay session duration limit reached. Start a new session."
       });
+      this.flushPendingStats(now);
       this.sql.exec("UPDATE sessions SET status = 'expired', ended_at = ? WHERE session_id = ?", now, session.session_id);
+      session.status = "expired";
+      this.sessionCache = null;
       for (const sock of this.getAttachedSockets()) {
         try { sock.close(1008, "Session duration limit reached"); } catch {}
       }
@@ -1090,12 +1132,13 @@ export class AudioRelay {
       }
 
       if (forwardedCount > 0) {
-        this.sql.exec(
-          "UPDATE sessions SET packets_forwarded = packets_forwarded + 1, bytes_forwarded = bytes_forwarded + ?, last_activity_at = ? WHERE session_id = ?",
-          bytes.byteLength,
-          now,
-          session.session_id
-        );
+        // Pure in-memory accounting on the hot audio path (flush to SQLite every 15 s
+        // to eliminate synchronous SQLite stalls & reduce DO row writes by 75x!).
+        this.pendingPackets += 1;
+        this.pendingBytes += bytes.byteLength;
+        if (now - this.lastStatsFlushAt >= 15_000) {
+          this.flushPendingStats(now);
+        }
       }
       return;
     }
@@ -1117,7 +1160,7 @@ export class AudioRelay {
         serverTs: now,
         transmitterConnected: this.getAttachedSockets("transmitter").length > 0,
         receiverConnected: this.getAttachedSockets("receiver").length > 0,
-        packetsForwarded: Number(session.packets_forwarded || 0),
+        packetsForwarded: Number(session.packets_forwarded || 0) + this.pendingPackets,
         remainingSec: Math.max(0, Math.floor((Number(session.expires_at) - now) / 1000))
       });
       return;
@@ -1178,16 +1221,98 @@ export class AudioRelay {
 
     if (role === "transmitter" && type === "stop") {
       const reason = coerceOptionalString(ctrl?.reason) || "Streaming stopped";
+      this.flushPendingStats(now);
       this.sql.exec(
         "UPDATE sessions SET status = 'stopped', ended_at = ?, last_activity_at = ? WHERE session_id = ?",
         now,
         now,
         session.session_id
       );
+      session.status = "stopped";
+      this.sessionCache = null;
       for (const rx of this.getAttachedSockets("receiver")) {
         this.safeSendJson(rx, { type: "stop", reason });
       }
       this.safeSendJson(ws, { type: "stopped", reason });
+      return;
+    }
+
+    // REMOTE KOKORO TTS CONTROL (ESP32 receiver -> Android transmitter)
+    // Allows ESP32-S3 to request on-device Kokoro synthesis from the paired phone
+    // across completely different networks (zero Spotify changes, binary LBRA unchanged).
+    if (role === "receiver" && (type === "tts_request" || type === "tts_cancel")) {
+      if (typeof message === "string" && message.length > 8192) {
+        this.safeSendJson(ws, { type: "error", error: "CONTROL_TOO_LARGE", message: "TTS control JSON exceeds 8 KB limit." });
+        return;
+      }
+      const payload =
+        type === "tts_request"
+          ? {
+              type: "tts_request",
+              sessionId: session.session_id,
+              requestId: coerceOptionalString(ctrl?.requestId) || crypto.randomUUID().slice(0, 12),
+              text: coerceOptionalString(ctrl?.text).slice(0, 2000),
+              voiceId: coerceOptionalString(ctrl?.voiceId) || "",
+              language: coerceOptionalString(ctrl?.language) || "en-US",
+              sampleRate: ALLOWED_SAMPLE_RATES.has(Number(ctrl?.sampleRate))
+                ? Number(ctrl.sampleRate)
+                : 24000,
+              ts: now
+            }
+          : {
+              type: "tts_cancel",
+              sessionId: session.session_id,
+              requestId: coerceOptionalString(ctrl?.requestId) || "",
+              reason: coerceOptionalString(ctrl?.reason) || "cancelled",
+              ts: now
+            };
+      if (type === "tts_request" && !payload.text) {
+        this.safeSendJson(ws, { type: "error", error: "EMPTY_TTS_TEXT", message: "tts_request requires non-empty text." });
+        return;
+      }
+      let forwarded = 0;
+      for (const tx of this.getAttachedSockets("transmitter")) {
+        this.safeSendJson(tx, payload);
+        forwarded++;
+      }
+      this.safeSendJson(ws, { type: `${type}_ack`, requestId: payload.requestId, forwarded, ts: now });
+      return;
+    }
+
+    // REMOTE KOKORO TTS STATUS & VOICE SYNC (Android transmitter -> ESP32 receiver)
+    if (
+      role === "transmitter" &&
+      (type === "voice_sync" || type === "tts_start" || type === "tts_end" || type === "tts_error")
+    ) {
+      let payload;
+      if (type === "voice_sync") {
+        payload = {
+          type: "voice_sync",
+          voiceId: coerceOptionalString(ctrl?.voiceId) || "",
+          voiceName: coerceOptionalString(ctrl?.voiceName) || "",
+          languageTag: coerceOptionalString(ctrl?.languageTag) || "en-US",
+          speed: Number.isFinite(Number(ctrl?.speed)) ? Number(ctrl.speed) : 1.0,
+          pitch: Number.isFinite(Number(ctrl?.pitch)) ? Number(ctrl.pitch) : 1.0,
+          ts: now
+        };
+      } else {
+        payload = {
+          type,
+          requestId: coerceOptionalString(ctrl?.requestId) || "",
+          voiceId: coerceOptionalString(ctrl?.voiceId) || "",
+          sampleRate: ALLOWED_SAMPLE_RATES.has(Number(ctrl?.sampleRate))
+            ? Number(ctrl.sampleRate)
+            : 24000,
+          error: coerceOptionalString(ctrl?.error) || null,
+          ts: now
+        };
+      }
+      let forwarded = 0;
+      for (const rx of this.getAttachedSockets("receiver")) {
+        this.safeSendJson(rx, payload);
+        forwarded++;
+      }
+      this.safeSendJson(ws, { type: `${type}_ack`, forwarded, ts: now });
       return;
     }
 
@@ -1220,8 +1345,9 @@ export class AudioRelay {
 
   handleSocketDisconnect(ws) {
     this.ensureSchema();
+    this.flushPendingStats(this.nowMs());
     const role = this.getSocketRole(ws);
-    const session = this.queryOne("SELECT * FROM sessions LIMIT 1");
+    const session = this.getCachedSession();
     if (!session) return;
 
     const txCount = this.getAttachedSockets("transmitter").filter((s) => s !== ws).length;
@@ -1260,6 +1386,7 @@ export class AudioRelay {
         now,
         session.session_id
       );
+      this.sessionCache = null;
       for (const ws of this.getAttachedSockets()) {
         this.safeSendJson(ws, {
           type: "quota_exceeded",

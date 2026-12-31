@@ -10,7 +10,7 @@ export { NashaRelay };
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Nasha-Token",
 };
 
@@ -128,6 +128,53 @@ export default {
 
       const data = await revokeRes.json();
       return jsonResponse(data, revokeRes.status);
+    }
+
+    // ------------------------------------------------------------------
+    // Ephemeral HTTPS TTS Clip Relay (single-shot cross-network delivery)
+    //   PUT /v1/tts/{deviceId}/{clipId}  (role: app)
+    //   GET /v1/tts/{deviceId}/{clipId}  (role: device)
+    // ------------------------------------------------------------------
+    const ttsMatch = pathname.match(/^\/v1\/tts\/([a-zA-Z0-9][a-zA-Z0-9_-]{3,63})\/([a-zA-Z0-9_-]{4,64})$/);
+    if (ttsMatch && (request.method === "PUT" || request.method === "GET")) {
+      const deviceId = ttsMatch[1];
+      const clipId = ttsMatch[2];
+      const role = request.method === "PUT" ? "app" : "device";
+      const token = extractHeaderToken(request);
+      if (!token) {
+        return jsonResponse({ ok: false, error: "MISSING_TOKEN" }, 401);
+      }
+
+      const registry = getRegistryStub(env);
+      const authRes = await registry.fetch("https://do.local/internal/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId, role, token }),
+      });
+      const authJson = (await authRes.json()) as AuthVerifyResponse;
+      if (!authRes.ok || !authJson.ok) {
+        return jsonResponse({ ok: false, error: authJson.error ?? "UNAUTHORIZED" }, 401);
+      }
+
+      const room = getRoomStub(env, deviceId);
+      const res = await room.fetch(`https://do.local/internal/tts/${clipId}`, {
+        method: request.method,
+        headers: request.method === "PUT" ? { "Content-Type": "application/octet-stream" } : undefined,
+        body: request.method === "PUT" ? request.body : undefined,
+      });
+      if (request.method === "GET" && res.ok) {
+        return new Response(res.body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": res.headers.get("Content-Length") ?? "",
+            "Cache-Control": "no-store",
+            ...CORS_HEADERS,
+          },
+        });
+      }
+      const data = await res.json();
+      return jsonResponse(data, res.status);
     }
 
     // ------------------------------------------------------------------

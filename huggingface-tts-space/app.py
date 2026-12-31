@@ -17,6 +17,10 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 import numpy as np
+try:
+    import spaces  # Required on Hugging Face ZeroGPU Spaces
+except Exception:
+    spaces = None
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -81,10 +85,14 @@ def _get_pipeline(lang_code: str) -> Any:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     if PRELOAD_ON_STARTUP:
-        try:
-            _get_pipeline("a")
-        except Exception as exc:
-            print(f"[Kokoro] Startup preload deferred: {exc}")
+        def _bg_preload():
+            try:
+                _get_pipeline("a")
+                print("[Kokoro] Background preload ready")
+            except Exception as exc:
+                print(f"[Kokoro] Startup preload deferred: {exc}")
+
+        threading.Thread(target=_bg_preload, daemon=True).start()
     yield
 
 
@@ -250,10 +258,10 @@ def _synthesize_pcm_bytes(
     return buf.getvalue(), out_sr
 
 
-@app.get("/")
-def root() -> Dict[str, Any]:
+@app.get("/api/info")
+def api_info() -> Dict[str, Any]:
     return {
-        "service": "LoveBot Kokoro-82M Cloud TTS",
+        "service": "LoveBot Kokoro-82M Cloud TTS (Gradio SDK)",
         "status": "ok",
         "voices": len(VOICE_CATALOG),
     }
@@ -388,3 +396,100 @@ def synthesize_speech(req: TtsSynthesizeRequest, request: Request) -> Response:
             "X-Audio-Bits-Per-Sample": "16",
         },
     )
+
+
+# -------- Free Gradio Browser Test UI + FastAPI Mount --------
+def _gradio_preview_impl(text: str, voice_id: str, speed: float):
+    clean = (text or "").strip()
+    if not clean:
+        return None
+    entry = _resolve_voice(voice_id)
+    wav_bytes, sr = _synthesize_pcm_bytes(
+        text=clean,
+        voice_entry=entry,
+        language_tag=entry["languageTag"],
+        effect="natural",
+        pitch=1.0,
+        speed=float(speed or 1.0),
+        normalize=True,
+        target_sample_rate=NATIVE_SAMPLE_RATE,
+        output_format="wav",
+    )
+    pcm = np.frombuffer(wav_bytes[44:], dtype=np.int16)
+    return (sr, pcm)
+
+
+if spaces is not None:
+    @spaces.GPU
+    def _gradio_preview(text: str, voice_id: str, speed: float):
+        return _gradio_preview_impl(text, voice_id, speed)
+else:
+    _gradio_preview = _gradio_preview_impl
+
+
+def _build_gradio_app():
+    import gradio as gr
+
+    voice_choices = [(v["name"], v["id"]) for v in VOICE_CATALOG]
+    with gr.Blocks(title="LoveBot Kokoro-82M Cloud TTS") as blocks:
+        gr.Markdown(
+            "### Nasha / LoveBot Kokoro-82M Cloud TTS\n"
+            "API routes active: `/health`, `/voices`, `/voices/{voice_id}/preview`, `/tts`."
+        )
+        with gr.Row():
+            text_in = gr.Textbox(
+                label="Test Phrase",
+                value="Hi! I am Nasha, your AI robot companion.",
+                lines=2,
+            )
+        with gr.Row():
+            voice_in = gr.Dropdown(
+                label="Voice",
+                choices=voice_choices,
+                value="kokoro_af_heart",
+            )
+            speed_in = gr.Slider(label="Speed", minimum=0.6, maximum=1.5, value=1.0, step=0.05)
+        btn = gr.Button("Generate Voice", variant="primary")
+        audio_out = gr.Audio(label="Preview", type="numpy")
+        btn.click(_gradio_preview, inputs=[text_in, voice_in, speed_in], outputs=audio_out)
+    return blocks
+
+
+try:
+    import gradio as gr
+
+    demo = _build_gradio_app()
+    app = gr.mount_gradio_app(app, demo, path="/")
+except Exception as exc:
+    demo = None
+    print(f"[Gradio] UI mount skipped: {exc}")
+
+
+if __name__ == "__main__":
+    # Preload Kokoro in background so HF's startup health probe passes immediately
+    if PRELOAD_ON_STARTUP:
+        threading.Thread(
+            target=lambda: _get_pipeline("a"),
+            daemon=True,
+        ).start()
+
+    if demo is not None:
+        # Attach API routes directly to Gradio's own server when launched by HF ZeroGPU
+        demo.queue()
+        demo.launch(
+            server_name="0.0.0.0",
+            server_port=int(os.environ.get("GRADIO_SERVER_PORT", "7860")),
+            ssr_mode=False,
+            prevent_thread_lock=True,
+        )
+        # Register our FastAPI routes (/health, /voices, /tts) onto demo.app
+        for route in app.routes:
+            path = getattr(route, "path", "")
+            if path in ("/health", "/voices", "/tts", "/api/info") or path.startswith("/voices/"):
+                demo.app.router.routes.insert(0, route)
+        demo.block_thread()
+    else:
+        import uvicorn
+
+        uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("GRADIO_SERVER_PORT", "7860")))
+

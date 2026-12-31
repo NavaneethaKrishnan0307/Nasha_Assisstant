@@ -39,7 +39,13 @@ export const FLAG_END_OF_UTTERANCE = 0x0002;
 
 export const DEFAULT_MAX_CONTROL_BYTES = 16_384;
 export const DEFAULT_MAX_AUDIO_FRAME_BYTES = 32_768;
+export const DEFAULT_MAX_ANIM_CHUNK_BYTES = 8_192;
+export const DEFAULT_MAX_ANIM_TOTAL_BYTES = 6 * 1024 * 1024;
 export const DEFAULT_RATE_LIMIT_PER_SEC = 120;
+
+export const ANIM_MAGIC_START = "LBST";
+export const ANIM_MAGIC_CHUNK = "LBDT";
+export const ANIM_MAGIC_END = "LBED";
 
 export const ALLOWED_CONTROL_TYPES = [
   "hello",
@@ -50,6 +56,7 @@ export const ALLOWED_CONTROL_TYPES = [
   "thinking",
   "transcript",
   "tts_start",
+  "tts_ready",
   "tts_end",
   "cancel",
   "ping",
@@ -73,6 +80,11 @@ export const ALLOWED_CONTROL_TYPES = [
   "device_status_request",
   "device_status",
   "device_command",
+  "find_phone",
+  "phone_status",
+  "env_sync",
+  "env_request",
+  "planner_sync",
   // Identity & notifications
   "identity_sync",
   "notification_prefs_sync",
@@ -326,6 +338,118 @@ export function encodeBinaryFrame(
   view.setUint16(22, flags, true);
   bytes.set(payload, BINARY_HEADER_SIZE);
   return out;
+}
+
+export interface ParsedAnimFrameInfo {
+  kind: "start" | "chunk" | "end";
+  payloadBytes: number;
+  chunkIndex?: number;
+  totalBytes?: number;
+}
+
+export function isBinaryAnimFrame(buffer: ArrayBuffer): boolean {
+  if (buffer.byteLength < 4) return false;
+  const view = new DataView(buffer);
+  const magic =
+    String.fromCharCode(view.getUint8(0)) +
+    String.fromCharCode(view.getUint8(1)) +
+    String.fromCharCode(view.getUint8(2)) +
+    String.fromCharCode(view.getUint8(3));
+  return magic === ANIM_MAGIC_START || magic === ANIM_MAGIC_CHUNK || magic === ANIM_MAGIC_END;
+}
+
+/**
+ * Validates raw Animation Studio binary frames (LBST / LBDT / LBED) so the
+ * relay can forward them across networks without touching NSHR audio rules.
+ */
+export function validateBinaryAnimFrame(
+  buffer: ArrayBuffer,
+  maxBytes: number = DEFAULT_MAX_AUDIO_FRAME_BYTES,
+  maxChunkPayloadBytes: number = DEFAULT_MAX_ANIM_CHUNK_BYTES,
+  maxTotalBytes: number = DEFAULT_MAX_ANIM_TOTAL_BYTES
+): { ok: true; info: ParsedAnimFrameInfo } | { ok: false; code: string; message: string } {
+  if (buffer.byteLength < 12) {
+    return {
+      ok: false,
+      code: "ANIM_FRAME_TOO_SHORT",
+      message: "Animation frame must be at least 12 bytes.",
+    };
+  }
+  if (buffer.byteLength > maxBytes) {
+    return {
+      ok: false,
+      code: "ANIM_FRAME_TOO_LARGE",
+      message: `Animation frame exceeds ${maxBytes} bytes.`,
+    };
+  }
+
+  const view = new DataView(buffer);
+  const magic =
+    String.fromCharCode(view.getUint8(0)) +
+    String.fromCharCode(view.getUint8(1)) +
+    String.fromCharCode(view.getUint8(2)) +
+    String.fromCharCode(view.getUint8(3));
+
+  if (magic === ANIM_MAGIC_START) {
+    if (buffer.byteLength < 24) {
+      return { ok: false, code: "INVALID_LBST_LENGTH", message: "LBST header must be 24 or 28 bytes." };
+    }
+    const flags = view.getUint8(23);
+    const expectedLen = (flags & 0x02) !== 0 ? 28 : 24;
+    if (buffer.byteLength !== expectedLen) {
+      return {
+        ok: false,
+        code: "INVALID_LBST_LENGTH",
+        message: `Expected ${expectedLen}-byte LBST packet, got ${buffer.byteLength}.`,
+      };
+    }
+    const width = view.getUint16(4, true);
+    const height = view.getUint16(6, true);
+    const totalBytes = view.getUint32(11, true);
+    if (width === 0 || height === 0 || width > 640 || height > 640) {
+      return { ok: false, code: "INVALID_ANIM_DIMENSIONS", message: `Invalid animation size ${width}x${height}.` };
+    }
+    if (totalBytes === 0 || totalBytes > maxTotalBytes) {
+      return {
+        ok: false,
+        code: "INVALID_ANIM_TOTAL_BYTES",
+        message: `Animation size (${totalBytes} B) exceeds relay limit (${maxTotalBytes} B).`,
+      };
+    }
+    return { ok: true, info: { kind: "start", payloadBytes: 0, totalBytes } };
+  }
+
+  if (magic === ANIM_MAGIC_CHUNK) {
+    if (buffer.byteLength < 16) {
+      return { ok: false, code: "INVALID_LBDT_LENGTH", message: "LBDT packet must be at least 16 bytes." };
+    }
+    const chunkIndex = view.getUint16(4, true);
+    const payloadBytes = view.getUint16(8, true);
+    if (payloadBytes === 0 || payloadBytes > maxChunkPayloadBytes) {
+      return {
+        ok: false,
+        code: "INVALID_LBDT_PAYLOAD",
+        message: `LBDT payloadBytes (${payloadBytes}) out of range (1..${maxChunkPayloadBytes}).`,
+      };
+    }
+    if (12 + payloadBytes + 4 !== buffer.byteLength) {
+      return {
+        ok: false,
+        code: "LBDT_LENGTH_MISMATCH",
+        message: `LBDT length mismatch: expected ${12 + payloadBytes + 4}, got ${buffer.byteLength}.`,
+      };
+    }
+    return { ok: true, info: { kind: "chunk", payloadBytes, chunkIndex } };
+  }
+
+  if (magic === ANIM_MAGIC_END) {
+    if (buffer.byteLength !== 12) {
+      return { ok: false, code: "INVALID_LBED_LENGTH", message: `LBED packet must be 12 bytes, got ${buffer.byteLength}.` };
+    }
+    return { ok: true, info: { kind: "end", payloadBytes: 0 } };
+  }
+
+  return { ok: false, code: "INVALID_ANIM_MAGIC", message: "Animation frame magic must be LBST, LBDT, or LBED." };
 }
 
 export function makeControlJson(msg: ControlMessage): string {

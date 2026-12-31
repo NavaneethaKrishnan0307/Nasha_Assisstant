@@ -22,7 +22,9 @@ import {
   DEFAULT_MAX_AUDIO_FRAME_BYTES,
   DEFAULT_MAX_CONTROL_BYTES,
   DEFAULT_RATE_LIMIT_PER_SEC,
+  isBinaryAnimFrame,
   makeControlJson,
+  validateBinaryAnimFrame,
   validateBinaryAudioFrame,
   validateControlMessage,
 } from "./protocol.ts";
@@ -50,6 +52,13 @@ interface LiveSocket {
 
 const REGISTRY_DEVICE_PREFIX = "dev:";
 const REGISTRY_CODE_PREFIX = "code:";
+const MAX_TTS_CLIP_BYTES = 3_000_000;
+const TTS_CLIP_TTL_MS = 60_000;
+
+interface TtsClipEntry {
+  data: ArrayBuffer;
+  expiresAt: number;
+}
 
 /**
  * Single Durable Object class serving two isolated roles:
@@ -62,6 +71,7 @@ const REGISTRY_CODE_PREFIX = "code:";
  */
 export class NashaRelay extends DurableObject<Env> {
   private sessions = new Map<ClientRole, LiveSocket>();
+  private ttsClips = new Map<string, TtsClipEntry>();
   private deviceId: string = "";
 
   private get maxControlBytes(): number {
@@ -120,6 +130,42 @@ export class NashaRelay extends DurableObject<Env> {
         deviceOnline: this.sessions.has("device"),
         appOnline: this.sessions.has("app"),
       });
+    }
+
+    const ttsMatch = path.match(/^\/internal\/tts\/([a-zA-Z0-9_-]{4,64})$/);
+    if (ttsMatch) {
+      this.pruneExpiredTtsClips();
+      const clipId = ttsMatch[1];
+      if (request.method === "PUT") {
+        const buf = await request.arrayBuffer();
+        if (buf.byteLength === 0 || buf.byteLength > MAX_TTS_CLIP_BYTES) {
+          return Response.json(
+            { ok: false, error: "INVALID_TTS_CLIP_SIZE", bytes: buf.byteLength },
+            { status: 400 }
+          );
+        }
+        this.ttsClips.set(clipId, {
+          data: buf,
+          expiresAt: Date.now() + TTS_CLIP_TTL_MS,
+        });
+        return Response.json({ ok: true, clipId, bytes: buf.byteLength });
+      }
+      if (request.method === "GET") {
+        const entry = this.ttsClips.get(clipId);
+        if (!entry) {
+          return Response.json({ ok: false, error: "TTS_CLIP_NOT_FOUND" }, { status: 404 });
+        }
+        // Keep briefly (10s) for one retry, then auto-expire; zero persistent storage.
+        entry.expiresAt = Math.min(entry.expiresAt, Date.now() + 10_000);
+        return new Response(entry.data, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(entry.data.byteLength),
+            "Cache-Control": "no-store",
+          },
+        });
+      }
     }
 
     if (path === "/internal/room/ws") {
@@ -448,6 +494,32 @@ export class NashaRelay extends DurableObject<Env> {
     }
 
     if (data instanceof ArrayBuffer) {
+      if (isBinaryAnimFrame(data)) {
+        const checkedAnim = validateBinaryAnimFrame(data, this.maxAudioFrameBytes);
+        if (!checkedAnim.ok) {
+          this.safeSend(
+            sender.ws,
+            makeControlJson({ type: "error", code: checkedAnim.code, message: checkedAnim.message })
+          );
+          return;
+        }
+        if (!peer) {
+          this.safeSend(
+            sender.ws,
+            makeControlJson({
+              type: "anim_control",
+              event: "error",
+              code: "PEER_OFFLINE",
+              message: `${peerRole} is currently offline.`,
+            })
+          );
+          return;
+        }
+        // Forward binary LBST/LBDT/LBED animation frame unchanged
+        this.safeSendBinary(peer.ws, data);
+        return;
+      }
+
       const checked = validateBinaryAudioFrame(data, this.maxAudioFrameBytes);
       if (!checked.ok) {
         this.safeSend(
@@ -521,6 +593,15 @@ export class NashaRelay extends DurableObject<Env> {
       ws.send(buf);
     } catch {
       // ignore send failure on closing socket
+    }
+  }
+
+  private pruneExpiredTtsClips(): void {
+    const now = Date.now();
+    for (const [id, entry] of this.ttsClips) {
+      if (entry.expiresAt <= now) {
+        this.ttsClips.delete(id);
+      }
     }
   }
 }

@@ -383,6 +383,8 @@ test("Pairing, device auth, session creation, WebSocket ticket security, and bin
   assert.ok(rxForwarded instanceof Uint8Array);
   assert.deepEqual(Array.from(rxForwarded), Array.from(lbraPacket));
 
+  // Flush batched in-memory stats before asserting SQLite snapshot
+  sessionDo.flushPendingStats(Date.now());
   // Verify NO audio bytes were written to Durable Object SQLite tables
   const sessionRow = sessionDo.__db.prepare("SELECT * FROM sessions WHERE session_id = ?").get(createJson.sessionId);
   assert.equal(sessionRow.packets_forwarded, 1);

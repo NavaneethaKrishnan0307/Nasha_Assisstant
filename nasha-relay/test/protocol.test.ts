@@ -16,15 +16,17 @@ import {
   FLAG_END_OF_UTTERANCE,
   FLAG_NON_SILENT,
   fnv1a32,
+  isBinaryAnimFrame,
   STREAM_MIC_UPLINK_16K,
   STREAM_MUSIC_DOWNLINK_24K,
   STREAM_TTS_DOWNLINK_24K,
+  validateBinaryAnimFrame,
   validateBinaryAudioFrame,
   validateControlMessage,
 } from "../src/protocol.ts";
 
-test("all 36 control message types validate cleanly", () => {
-  assert.equal(ALLOWED_CONTROL_TYPES.length, 36);
+test("all 42 control message types validate cleanly", () => {
+  assert.equal(ALLOWED_CONTROL_TYPES.length, 42);
   for (const type of ALLOWED_CONTROL_TYPES) {
     const res = validateControlMessage(JSON.stringify({ type, sessionId: "sess-1" }));
     assert.equal(res.ok, true, `expected ${type} to be valid`);
@@ -93,6 +95,59 @@ test("invalid binary frames are rejected", () => {
 
   const truncated = encodeBinaryFrame(STREAM_MIC_UPLINK_16K, 1, 16000, "s", new Uint8Array(32)).slice(0, 40);
   assert.equal(validateBinaryAudioFrame(truncated).ok, false);
+});
+
+test("binary animation LBST/LBDT/LBED frames validate and reject invalid packets", () => {
+  // 28-byte LBST with flags bit 1 (0x02) set for fg/bg RGB565
+  const lbst = new ArrayBuffer(28);
+  const v = new DataView(lbst);
+  new Uint8Array(lbst).set([0x4c, 0x42, 0x53, 0x54]); // "LBST"
+  v.setUint16(4, 160, true);  // width
+  v.setUint16(6, 120, true);  // height
+  v.setUint8(8, 10);          // fps
+  v.setUint16(9, 2, true);    // frameCount
+  v.setUint32(11, 76800, true); // totalBytes
+  v.setUint32(15, 0x12345678, true); // crc32
+  v.setUint16(19, 10, true);  // totalChunks
+  v.setUint8(21, 0);          // TFT
+  v.setUint8(22, 1);          // RGB565
+  v.setUint8(23, 0x03);       // loop + colors
+  assert.equal(isBinaryAnimFrame(lbst), true);
+  assert.equal(validateBinaryAnimFrame(lbst).ok, true);
+
+  // Reject truncated LBST when color flag is set
+  assert.equal(validateBinaryAnimFrame(lbst.slice(0, 24)).ok, false);
+
+  // Valid 4096-byte LBDT chunk
+  const lbdt = new ArrayBuffer(12 + 4096 + 4);
+  const dv = new DataView(lbdt);
+  new Uint8Array(lbdt).set([0x4c, 0x42, 0x44, 0x54]); // "LBDT"
+  dv.setUint16(4, 0, true);
+  dv.setUint16(6, 19, true);
+  dv.setUint16(8, 4096, true);
+  assert.equal(isBinaryAnimFrame(lbdt), true);
+  assert.equal(validateBinaryAnimFrame(lbdt).ok, true);
+
+  // Reject LBDT payload length mismatch
+  assert.equal(validateBinaryAnimFrame(lbdt.slice(0, 100)).ok, false);
+
+  // Reject LBDT payload > 8192 bytes
+  const tooBig = new ArrayBuffer(12 + 9000 + 4);
+  const tv = new DataView(tooBig);
+  new Uint8Array(tooBig).set([0x4c, 0x42, 0x44, 0x54]);
+  tv.setUint16(8, 9000, true);
+  assert.equal(validateBinaryAnimFrame(tooBig).ok, false);
+
+  // Valid 12-byte LBED
+  const lbed = new ArrayBuffer(12);
+  new Uint8Array(lbed).set([0x4c, 0x42, 0x45, 0x44]); // "LBED"
+  assert.equal(isBinaryAnimFrame(lbed), true);
+  assert.equal(validateBinaryAnimFrame(lbed).ok, true);
+  assert.equal(validateBinaryAnimFrame(lbed.slice(0, 8)).ok, false);
+
+  // Audio NSHR frame is NOT classified as anim
+  const nshr = encodeBinaryFrame(STREAM_MIC_UPLINK_16K, 1, 16000, "s", new Uint8Array(10));
+  assert.equal(isBinaryAnimFrame(nshr), false);
 });
 
 test("auth helpers reject URL credentials and verify SHA-256 hashes", async () => {

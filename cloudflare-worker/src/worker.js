@@ -137,7 +137,8 @@ export function createWorkerHandler({
         pathname.startsWith("/voices/") ||
         pathname === "/voice/preferences" ||
         pathname === "/tts" ||
-        pathname === "/esp32/talk"
+        pathname === "/esp32/talk" ||
+        pathname === "/esp32/stt"
       ) {
         const activeVoiceService = createVoiceService({
           kv: env?.USER_PREFERENCES_KV || null,
@@ -164,6 +165,116 @@ export function createWorkerHandler({
           request.headers.get("X-LoveBot-Profile-Id") ||
           "";
         const deviceSecret = request.headers.get("X-LoveBot-Device-Secret") || "";
+
+        if (pathname === "/esp32/stt" && request.method === "POST") {
+          const auth = await activeAccountStore.authenticateUser(rawProfileId, deviceSecret);
+          if (!auth.ok) {
+            return Response.json(
+              { ok: false, error: auth.error, detail: auth.message, message: auth.message },
+              { status: auth.status || 401, headers: CORS_HEADERS }
+            );
+          }
+          if (!env?.AI || typeof env.AI.run !== "function") {
+            return Response.json(
+              {
+                ok: false,
+                error: "AI_BINDING_MISSING",
+                detail: "Cloudflare Workers AI binding (env.AI) is required for /esp32/stt."
+              },
+              { status: 503, headers: CORS_HEADERS }
+            );
+          }
+          const audioBytes = new Uint8Array(await request.arrayBuffer());
+          if (audioBytes.byteLength < 100) {
+            return Response.json(
+              { ok: false, error: "AUDIO_TOO_SHORT", detail: "Captured audio is too short." },
+              { status: 400, headers: CORS_HEADERS }
+            );
+          }
+          if (audioBytes.byteLength > 1_500_000) {
+            return Response.json(
+              { ok: false, error: "AUDIO_TOO_LARGE", detail: "Audio payload exceeds 1.5 MB limit." },
+              { status: 413, headers: CORS_HEADERS }
+            );
+          }
+          // Use @cf/openai/whisper-large-v3-turbo for Google-Assistant/Alexa-class accuracy
+          // (supports base64 audio + Indian/noisy English far better than legacy @cf/openai/whisper).
+          const sttLang = url.searchParams.get("lang") || "en";
+          const isGarbageLoop = (s) => {
+            if (!s) return true;
+            const low = s.toLowerCase().trim();
+            const normalized = low.replace(/[.!?,;:\s]+$/g, "").trim();
+            if (
+              low.includes("castingwords") ||
+              low.includes("subtitles by") ||
+              low.includes("amara.org") ||
+              low.includes("thanks for watching") ||
+              low.includes("thank you for watching") ||
+              low.includes("thank you very much for watching") ||
+              normalized === "thank you" ||
+              normalized === "thank you very much" ||
+              normalized === "thanks" ||
+              normalized === "bye" ||
+              normalized === "bye-bye" ||
+              normalized === "you" ||
+              normalized === "okay" ||
+              normalized === "hmm" ||
+              normalized.length < 2
+            ) return true;
+            if (/(.)\1{5,}/.test(s)) return true; // repeated char loop e.g. वावावावा...
+            if (/(\S{2,10})(\s*\1){4,}/i.test(s)) return true; // repeated token loop
+            if (sttLang.toLowerCase().startsWith("en")) {
+              const letters = s.replace(/[^a-zA-Z]/g, "").length;
+              const nonAscii = s.replace(/[\x00-\x7F]/g, "").length;
+              if (nonAscii > 3 && nonAscii > letters) return true;
+            }
+            return false;
+          };
+          const toBase64 = (bytes) => {
+            let bin = "";
+            const chunk = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunk) {
+              bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+            }
+            return btoa(bin);
+          };
+
+          let sttModel = "@cf/openai/whisper-large-v3-turbo";
+          try {
+            let sttResult;
+            try {
+              sttResult = await env.AI.run(sttModel, {
+                audio: toBase64(audioBytes),
+                language: sttLang,
+                task: "transcribe",
+                initial_prompt: "English voice command for Nasha assistant."
+              });
+            } catch (_turboErr) {
+              sttModel = "@cf/openai/whisper";
+              sttResult = await env.AI.run(sttModel, {
+                audio: Array.from(audioBytes),
+                language: sttLang,
+                task: "transcribe",
+                initial_prompt: "English voice command for Nasha assistant."
+              });
+            }
+            const rawText = String(sttResult?.text || "").trim();
+            const text = isGarbageLoop(rawText) ? "" : rawText;
+            return Response.json(
+              { ok: true, text, model: sttModel, bytes: audioBytes.byteLength, filtered: rawText !== text },
+              { headers: CORS_HEADERS }
+            );
+          } catch (err) {
+            return Response.json(
+              {
+                ok: false,
+                error: "STT_FAILED",
+                detail: err?.message || "Speech-to-text transcription failed."
+              },
+              { status: 502, headers: CORS_HEADERS }
+            );
+          }
+        }
 
         let parsedBody = null;
         if (request.method === "POST") {
@@ -282,17 +393,27 @@ export function createWorkerHandler({
               "en-US"
           );
           const langInstruction = buildLanguageInstruction(langConfig);
+          const nowIst = nowProvider().toLocaleString("en-IN", {
+            timeZone: "Asia/Kolkata",
+            weekday: "long",
+            year: "numeric",
+            month: "long",
+            day: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
+            hour12: true
+          });
           const aiRunner = createAiRunner(env, fetchImpl);
           const aiResp = await aiRunner.run(DEFAULT_MODEL, {
             messages: [
               {
                 role: "system",
                 content:
-                  `You are LoveBot, a friendly tiny AI companion. ${langInstruction || "Reply concisely in plain spoken English"} (1-3 short sentences, no emojis or markdown).`
+                  `You are Nasha, a friendly tiny AI companion. Current live date and time (India, Asia/Kolkata): ${nowIst}. When asked for the time, date, or day, give that exact value directly. ${langInstruction || "Reply in plain spoken English"} in ONE short sentence under 15 words (no emojis or markdown).`
               },
               { role: "user", content: msgText }
             ],
-            max_tokens: 180,
+            max_tokens: 70,
             temperature: 0.6
           });
           const replyText = cleanReplyText(String(aiResp?.response || aiResp?.text || "").trim());
