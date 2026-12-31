@@ -47,6 +47,7 @@ static int s_mnChunkSize = 0;
 static int16_t s_mnAccumBuf[1024];
 static int s_mnAccumCount = 0;
 static bool s_mnReady = false;
+static float s_mnDetThreshold = 0.45f;
 
 static void initMultiNetNasha() {
     s_models = esp_srmodel_init("model");
@@ -75,7 +76,7 @@ static void initMultiNetNasha() {
         return;
     }
     // Higher threshold (0.45) drastically cuts false "NASHA" triggers from TV/room noise
-    s_multinet->set_det_threshold(s_mnData, 0.45f);
+    s_multinet->set_det_threshold(s_mnData, s_mnDetThreshold);
     esp_mn_commands_alloc(s_multinet, s_mnData);
     esp_mn_commands_clear();
     // Register ONLY the wake word "nasha" (ID 1)
@@ -222,6 +223,20 @@ void setContinuousListening(bool enabled) {
 
 bool isContinuousListening() {
     return s_cfg.continuousListening;
+}
+
+void setDetThreshold(float thr) {
+    if (thr < 0.05f) thr = 0.05f;
+    if (thr > 0.95f) thr = 0.95f;
+    s_mnDetThreshold = thr;
+    if (s_multinet && s_mnData) {
+        s_multinet->set_det_threshold(s_mnData, s_mnDetThreshold);
+    }
+    ESP_LOGI(TAG, "MultiNet det_threshold -> %.2f (lower = more sensitive)", s_mnDetThreshold);
+}
+
+float getDetThreshold() {
+    return s_mnDetThreshold;
 }
 
 bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in::FrameStats& stats) {

@@ -57,6 +57,10 @@ void requestExitAfterPlayback();
 void setContinuousListening(bool enabled);
 bool isContinuousListening();
 
+// Runtime tuning for ESP-SR MultiNet wake-word threshold (0.05..0.95, lower = more sensitive).
+void setDetThreshold(float thr);
+float getDetThreshold();
+
 // Feed speaker playback reference RMS for single-mic echo gating / future ESP-SR AEC.
 void onSpeakerReference(const int16_t* pcm16, size_t samples, uint32_t sampleRateHz);
 

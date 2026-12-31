@@ -145,8 +145,11 @@ static void handleSerialLine(const std::string& rawLine) {
         ESP_LOGI(TAG, "  mute / unmute   -> Toggle speaker mute");
         ESP_LOGI(TAG, "  stop / cancel   -> Cancel active reply / return to IDLE");
         ESP_LOGI(TAG, "  mic             -> Show mic gain, VAD, noise floor, continuous mode & last cmd stats");
+        ESP_LOGI(TAG, "  listen / wake   -> Force voice capture now (bypass wake word -> Whisper STT)");
+        ESP_LOGI(TAG, "  micmon [sec]    -> Stream live RMS/peak meter for N seconds (default 5, max 20)");
         ESP_LOGI(TAG, "  gain <10-16>    -> Set INMP441 bit-shift gain (lower=louder, default 13)");
         ESP_LOGI(TAG, "  vad <100-15000> -> Set VAD RMS threshold (default 650)");
+        ESP_LOGI(TAG, "  mnthr <0.05-0.95> -> Set MultiNet wake threshold (lower=more sensitive)");
         ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening after replies");
         ESP_LOGI(TAG, "  disp idle|listen|think|speak|clear -> Preview TFT modes");
         return;
@@ -291,8 +294,9 @@ static void handleSerialLine(const std::string& rawLine) {
         auto d = nasha::wake::getDiagnostics();
         auto c = nasha::wake::getConfig();
         auto md = nasha::audio_in::getDiagnostics();
-        ESP_LOGI(TAG, "Mic diag: shift=%d vad=%.0f liveRMS=%.0f peak=%d clip=%d floor=%.0f ref=%.0f",
+        ESP_LOGI(TAG, "Mic diag: shift=%d vad=%.0f mnThr=%.2f liveRMS=%.0f peak=%d clip=%d floor=%.0f ref=%.0f",
                  nasha::audio_in::getGainShift(), nasha::audio_in::getVadThreshold(),
+                 nasha::wake::getDetThreshold(),
                  md.lastFrameRms, md.lastFramePeak, md.lastFrameClipped ? 1 : 0,
                  d.noiseFloorRms, d.lastRefRms);
         ESP_LOGI(TAG, "Wake/Cont: state=%d triggers=%lu followUps=%lu echoSupp=%lu cont=%s | lastCmd=%lums rms=%.0f peak=%d gain=%.2fx",
@@ -303,6 +307,44 @@ static void handleSerialLine(const std::string& rawLine) {
                  c.continuousListening ? "ON" : "OFF",
                  static_cast<unsigned long>(md.lastCmdDurationMs),
                  md.lastCmdRms, md.lastCmdPeak, md.lastCmdGain);
+        return;
+    }
+
+    if (lower == "listen" || lower == "wake") {
+        ESP_LOGI(TAG, "Manual wake triggered via serial CLI — speak your command now!");
+        nasha::wake::triggerWake("serial_cli");
+        return;
+    }
+
+    if (lower == "micmon" || lower.rfind("micmon ", 0) == 0) {
+        int sec = (lower.size() > 7) ? std::atoi(lower.c_str() + 7) : 5;
+        if (sec < 1) sec = 1;
+        if (sec > 20) sec = 20;
+        const int steps = sec * 5; // 200 ms cadence
+        ESP_LOGI(TAG, "Live mic monitor (%ds, shift=%d, vad=%.0f, mnThr=%.2f)...",
+                 sec, nasha::audio_in::getGainShift(), nasha::audio_in::getVadThreshold(),
+                 nasha::wake::getDetThreshold());
+        for (int i = 0; i < steps; ++i) {
+            auto md = nasha::audio_in::getDiagnostics();
+            auto d = nasha::wake::getDiagnostics();
+            int bars = static_cast<int>(md.lastFrameRms / 200.0f);
+            if (bars < 0) bars = 0;
+            if (bars > 24) bars = 24;
+            char bar[25];
+            std::memset(bar, '#', static_cast<size_t>(bars));
+            std::memset(bar + bars, ' ', static_cast<size_t>(24 - bars));
+            bar[24] = '\0';
+            ESP_LOGI(TAG, "[MON] RMS=%5.0f Peak=%5d Floor=%5.0f %s |%s|",
+                     md.lastFrameRms, md.lastFramePeak, d.noiseFloorRms,
+                     md.lastFrameClipped ? "CLIP" : "    ", bar);
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        return;
+    }
+
+    if (lower.rfind("mnthr ", 0) == 0) {
+        float thr = static_cast<float>(std::atof(lower.c_str() + 6));
+        nasha::wake::setDetThreshold(thr);
         return;
     }
 
