@@ -15,15 +15,17 @@ enum class State {
 };
 
 struct Config {
-    float snrRatioTrigger    = 3.0f;    // Speech RMS must exceed noiseFloor * ratio
-    float minTriggerRms      = 850.0f;  // Absolute floor for quiet rooms (1 m)
+    float snrRatioTrigger    = 2.6f;    // Speech RMS must exceed noiseFloor * ratio
+    float minTriggerRms      = 650.0f;  // Lower floor for clear quiet-room pickup (1 m)
     float maxTriggerRms      = 28000.0f;
-    uint32_t minSpeechMs     = 260;     // Ignore brief pops / clicks
-    uint32_t endSilenceMs    = 900;     // Silence hangover before audio_end
-    uint32_t maxCommandMs    = 6000;    // Safety cap per command
-    uint32_t cooldownMs      = 1800;    // Prevent double triggers
+    uint32_t minSpeechMs     = 240;     // Ignore brief pops / clicks
+    uint32_t endSilenceMs    = 1300;    // Natural pause tolerance before audio_end
+    uint32_t followUpTimeoutMs = 5500;  // Wait window for follow-up question after TTS reply
+    uint32_t maxCommandMs    = 8000;    // Match Android 8.0 s command buffer cap
+    uint32_t cooldownMs      = 1500;    // Prevent double triggers
     float echoRefSuppressRms = 400.0f;  // Suppress wake while speaker outputs sound
-    bool autoTriggerOnVad    = false;   // Keep false until custom "Hello Nasha" model is loaded
+    bool autoTriggerOnVad    = false;   // Keep false — use ESP-SR MultiNet "nasha"
+    bool continuousListening = true;    // Auto-resume listening after each TTS reply (say "bye" or pause to exit)
 };
 
 struct Diagnostics {
@@ -31,6 +33,7 @@ struct Diagnostics {
     float lastSpeechRms = 0.0f;
     float lastRefRms = 0.0f;
     uint32_t triggerCount = 0;
+    uint32_t followUpCount = 0;
     uint32_t echoSuppressedCount = 0;
     uint32_t cooldownSuppressedCount = 0;
 };
@@ -46,6 +49,13 @@ void triggerWake(const char* reason);
 
 // Force immediate cancel/stop (TOUCH_ANGRY GPIO 2 or cloud "cancel" message).
 void cancelActiveSession(const char* reason);
+
+// Mark current turn to return to standby IDLE after Nasha finishes speaking (e.g. user said "bye").
+void requestExitAfterPlayback();
+
+// Runtime toggle for continuous follow-up listening after each reply.
+void setContinuousListening(bool enabled);
+bool isContinuousListening();
 
 // Feed speaker playback reference RMS for single-mic echo gating / future ESP-SR AEC.
 void onSpeakerReference(const int16_t* pcm16, size_t samples, uint32_t sampleRateHz);

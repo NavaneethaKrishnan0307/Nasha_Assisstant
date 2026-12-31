@@ -1,22 +1,28 @@
 #include "display_ili9341.h"
+#include "arcade_games.h"
+#include "lovebot_ui.h"
 #include "audio_output.h"
+#include "relay_client.h"
 #include "nasha_config.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 
 namespace nasha::display {
 
 static const char* TAG = "nasha_tft";
 
 // Native 320x240 landscape canvas (matches verified Nasha_Voice_Assistant.ino & Stage 2/3/4/5/6).
-// On this MV-inverted panel, MADCTL=0x48 (MV=0, MX=1, BGR=1) gives exact 320x240 landscape GRAM.
+// On this MV-inverted panel, MADCTL=0x40 (MV=0, MX=1, BGR=0) gives exact 320x240 landscape GRAM with true RGB order.
 static constexpr uint16_t kWidth  = 320;
 static constexpr uint16_t kHeight = 240;
 
@@ -35,9 +41,13 @@ static constexpr uint16_t kSubtle = 0x7BEF;
 static spi_device_handle_t s_spi = nullptr;
 static SemaphoreHandle_t s_mtx = nullptr;
 static uint16_t* s_fb = nullptr;     // Logical 320x240 big-endian RGB565 framebuffer in PSRAM (150 KB)
+static uint16_t* s_dmaBuf = nullptr; // Internal DMA bounce buffer (avoids 640B stack alloc & speeds flush)
+static uint16_t s_dmaRows = 0;
+static constexpr uint16_t kDmaChunkRows = 4;
 static TaskHandle_t s_animUiTask = nullptr;
 static volatile Mode s_mode = Mode::BOOT;
 static volatile bool s_animActive = false;
+static volatile bool s_videoActive = false;
 static volatile bool s_captionDirty = false;
 static char s_caption[48] = "STANDBY";
 static bool s_ready = false;
@@ -46,6 +56,23 @@ static char s_ip[20] = "0.0.0.0";
 static bool s_wifiOk = false;
 static bool s_relayOk = false;
 static bool s_appOk = false;
+
+// Spotify-style Now Playing state (inspired by spotifyesp32-screens 2-player-320x240.png & sample-actual-song.png)
+static char s_musicTrack[48] = "";
+static char s_musicArtist[36] = "";
+static char s_musicAlbum[36] = "";
+static bool s_musicPaused = false;
+static bool s_musicEnded = false;
+static uint32_t s_musicDurationSec = 0;
+static uint32_t s_musicBasePosSec = 0;
+static int64_t s_musicStartMs = 0;
+static int64_t s_musicLastTickMs = 0;
+static int64_t s_musicEndHoldUntilMs = 0;
+static int64_t s_lastArtReqMs = 0;
+static uint8_t s_artReqCount = 0;
+static volatile bool s_musicDirty = false;
+static volatile bool s_hasActiveMusic = false;
+static volatile bool s_uiDirty = true;
 
 static const uint8_t kFont5x7[64][5] = {
     {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00}, {0x14,0x7F,0x14,0x7F,0x14},
@@ -71,7 +98,7 @@ static void sendCmd(uint8_t cmd) {
     spi_transaction_t t = {};
     t.length = 8;
     t.tx_buffer = &cmd;
-    spi_device_polling_transmit(s_spi, &t);
+    spi_device_transmit(s_spi, &t);
 }
 
 static void sendData(const uint8_t* data, size_t len) {
@@ -80,7 +107,7 @@ static void sendData(const uint8_t* data, size_t len) {
     spi_transaction_t t = {};
     t.length = len * 8;
     t.tx_buffer = data;
-    spi_device_polling_transmit(s_spi, &t);
+    spi_device_transmit(s_spi, &t);
 }
 
 static void setPhysWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
@@ -96,17 +123,20 @@ static void setPhysWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
 
 // Direct native 320x240 row-major flush (matches Adafruit_ILI9341 setRotation(3) + MADCTL=0x48).
 static void flushFullLocked() {
-    if (!s_ready || !s_fb) return;
+    if (!s_ready || !s_fb || !s_dmaBuf || s_dmaRows == 0) return;
     setPhysWindow(0, 0, kWidth - 1, kHeight - 1);
     gpio_set_level(NASHA_TFT_DC_PIN, 1);
 
-    uint16_t rowBuf[kWidth];
-    for (uint16_t y = 0; y < kHeight; ++y) {
-        std::memcpy(rowBuf, s_fb + y * kWidth, kWidth * sizeof(uint16_t));
+    for (uint16_t y = 0; y < kHeight; y += s_dmaRows) {
+        uint16_t rows = kHeight - y;
+        if (rows > s_dmaRows) rows = s_dmaRows;
+        size_t bytes = static_cast<size_t>(rows) * kWidth * sizeof(uint16_t);
+        std::memcpy(s_dmaBuf, s_fb + y * kWidth, bytes);
         spi_transaction_t t = {};
-        t.length = kWidth * 16;
-        t.tx_buffer = rowBuf;
-        spi_device_polling_transmit(s_spi, &t);
+        t.length = bytes * 8;
+        t.tx_buffer = s_dmaBuf;
+        // Interrupt-driven DMA transfer frees Core 0 CPU for Wi-Fi / TLS / WSS RX during TTS!
+        spi_device_transmit(s_spi, &t);
     }
 }
 
@@ -169,6 +199,62 @@ static void fbDrawTextCentered(int y, const char* text, uint16_t fg, uint8_t sca
         fbDrawChar(x, y, text[i], fg, scale);
         x += 6 * scale;
     }
+}
+
+static int wrapTextLines(const char* text, int maxCols, int maxLines, char out[][32]) {
+    if (!text || maxCols <= 0 || maxLines <= 0) return 0;
+    if (maxCols > 30) maxCols = 30;
+    const char* p = text;
+    int count = 0;
+    while (*p && count < maxLines) {
+        while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+        if (!*p) break;
+        int len = 0;
+        int lastSpace = -1;
+        while (p[len] && p[len] != '\n' && len < maxCols) {
+            if (p[len] == ' ') lastSpace = len;
+            ++len;
+        }
+        bool hasMore = (p[len] != '\0');
+        int take = len;
+        if (hasMore && p[len] == '\n') {
+            take = len;
+        } else if (hasMore && p[len] != ' ' && lastSpace > 0 && count < maxLines - 1) {
+            take = lastSpace;
+        }
+        std::memcpy(out[count], p, static_cast<size_t>(take));
+        out[count][take] = '\0';
+        // Trim trailing spaces
+        while (take > 0 && out[count][take - 1] == ' ') {
+            out[count][--take] = '\0';
+        }
+        p += take;
+        if (*p == '\n') ++p;
+        ++count;
+    }
+    // Skip whitespace to check if text was truncated
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p && count > 0 && maxCols >= 3) {
+        char* last = out[count - 1];
+        int l = static_cast<int>(std::strlen(last));
+        if (l > maxCols - 3) l = maxCols - 3;
+        last[l] = '.'; last[l + 1] = '.'; last[l + 2] = '.'; last[l + 3] = '\0';
+    }
+    return count;
+}
+
+static int fbDrawTextWrappedCentered(int startY, const char* text, uint16_t fg,
+                                     uint8_t scale, int maxLines, int lineStep) {
+    if (!text || !text[0]) return 0;
+    int maxCols = (kWidth - 20) / (6 * scale);
+    if (maxCols < 4) maxCols = 4;
+    char lines[6][32];
+    if (maxLines > 6) maxLines = 6;
+    int n = wrapTextLines(text, maxCols, maxLines, lines);
+    for (int i = 0; i < n; ++i) {
+        fbDrawTextCentered(startY + i * lineStep, lines[i], fg, scale);
+    }
+    return n;
 }
 
 static void drawCaptionLocked(uint16_t accent, const char* text = nullptr) {
@@ -246,37 +332,379 @@ static void renderModeFrameLocked(Mode mode, unsigned long tick, int drift, int 
     }
 }
 
+static void fbDrawTextLeft(int x, int y, const char* text, uint16_t fg, uint8_t scale, int maxPx) {
+    if (!text) return;
+    int cx = x;
+    int step = 6 * scale;
+    for (size_t i = 0; text[i] != '\0' && (cx + step) <= (x + maxPx); ++i) {
+        fbDrawChar(cx, y, text[i], fg, scale);
+        cx += step;
+    }
+}
+
+static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+static void drawWrappedTitle(int x, int y, const char* text, uint16_t fg, uint8_t scale, int maxCharsPerLine) {
+    if (!text || !text[0]) return;
+    size_t len = std::strlen(text);
+    char line1[32] = {0};
+    char line2[32] = {0};
+    if (static_cast<int>(len) <= maxCharsPerLine) {
+        std::strncpy(line1, text, sizeof(line1) - 1);
+    } else {
+        int split = maxCharsPerLine;
+        for (int i = maxCharsPerLine; i > maxCharsPerLine / 2; --i) {
+            if (text[i] == ' ') { split = i; break; }
+        }
+        size_t n1 = static_cast<size_t>(split);
+        if (n1 >= sizeof(line1)) n1 = sizeof(line1) - 1;
+        std::memcpy(line1, text, n1);
+        line1[n1] = '\0';
+        const char* rest = text + split;
+        while (*rest == ' ') ++rest;
+        std::strncpy(line2, rest, sizeof(line2) - 1);
+        if (std::strlen(line2) > static_cast<size_t>(maxCharsPerLine)) {
+            int cap = maxCharsPerLine;
+            if (cap >= 3 && cap < static_cast<int>(sizeof(line2))) {
+                line2[cap - 2] = '.';
+                line2[cap - 1] = '.';
+                line2[cap] = '\0';
+            }
+        }
+    }
+    fbDrawTextLeft(x, y, line1, fg, scale, maxCharsPerLine * 6 * scale);
+    if (line2[0]) {
+        fbDrawTextLeft(x, y + 8 * scale + 3, line2, fg, scale, maxCharsPerLine * 6 * scale);
+    }
+}
+
+static uint32_t hashTrack(const char* s) {
+    uint32_t h = 2166136261U;
+    if (!s) return h;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+        h ^= *p;
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static void drawAlbumArtLocked(int x, int y, int size, int radius, const char* track) {
+    struct Palette { uint8_t r1, g1, b1; uint8_t r2, g2, b2; uint8_t sr, sg, sb; };
+    static const Palette kPalettes[4] = {
+        { 72,  14,  88, 255,  72,  76, 255, 224, 150}, // Purple -> Pink/Coral (exact 2-player mockup!)
+        {238, 108,  26,  42,  62, 126, 255, 218, 128}, // Sunset orange -> Blue + warm sun (sample-actual-song!)
+        { 18,  98, 126,  24, 186, 128, 210, 255, 220}, // Deep teal -> Spotify emerald
+        {178,  34,  92, 244, 148,  48, 255, 234, 168}, // Rose -> Warm gold
+    };
+    uint32_t h = hashTrack(track);
+    const Palette& p = kPalettes[h % 4];
+    const bool showSun = (h & 4U) != 0;
+    const int cx = x + size / 2;
+    const int cy = y + size / 2;
+    const int sunR = size * 24 / 100;
+    const int sunR2 = sunR * sunR;
+    const int r2 = radius * radius;
+    const uint16_t sunBe = be565(rgb565(p.sr, p.sg, p.sb));
+
+    // Outer subtle card rim (matches rounded dark border in 2-player-320x240.png)
+    fbFillRoundRect(x - 3, y - 3, size + 6, size + 6, radius + 2, rgb565(50, 50, 50));
+
+    for (int dy = 0; dy < size; ++dy) {
+        uint16_t* row = s_fb + (y + dy) * kWidth + x;
+        for (int dx = 0; dx < size; ++dx) {
+            // Rounded corner clip
+            int ox = 0;
+            int oy = 0;
+            if (dx < radius) ox = radius - dx;
+            else if (dx >= size - radius) ox = dx - (size - radius - 1);
+            if (dy < radius) oy = radius - dy;
+            else if (dy >= size - radius) oy = dy - (size - radius - 1);
+            if (ox > 0 && oy > 0 && (ox * ox + oy * oy) > r2) continue;
+
+            if (showSun) {
+                int sx = dx - (cx - x);
+                int sy = dy - (cy - y);
+                if (sx * sx + sy * sy <= sunR2) {
+                    row[dx] = sunBe;
+                    continue;
+                }
+            }
+            int t = ((dx + dy) * 255) / (2 * (size - 1));
+            uint8_t r = static_cast<uint8_t>(p.r1 + ((int(p.r2) - int(p.r1)) * t) / 255);
+            uint8_t g = static_cast<uint8_t>(p.g1 + ((int(p.g2) - int(p.g1)) * t) / 255);
+            uint8_t b = static_cast<uint8_t>(p.b1 + ((int(p.b2) - int(p.b1)) * t) / 255);
+            row[dx] = be565(rgb565(r, g, b));
+        }
+    }
+}
+
+[[maybe_unused]] static void renderSpotifyNowPlayingLocked(unsigned long tick) {
+    // Colors matching C:\Users\navan\Downloads\spotifyesp32-screens\2-player-320x240.png
+    const uint16_t kHeaderBg = 0x0000;
+    const uint16_t kBodyBg   = rgb565(22, 22, 22);
+    const uint16_t kMagenta  = rgb565(250, 42, 210);
+    const uint16_t kDateCyan = rgb565(40, 200, 255);
+    const uint16_t kArtistFg = rgb565(184, 184, 184);
+    const uint16_t kAlbumFg  = rgb565(132, 132, 132);
+    const uint16_t kTrackBg  = rgb565(64, 64, 64);
+    const uint16_t kSpotGrn  = rgb565(29, 185, 84);
+    const uint16_t kPauseAmb = rgb565(255, 165, 0);
+
+    fbFillRect(0, 0, kWidth, 24, kHeaderBg);
+    fbFillRect(0, 24, kWidth, kHeight - 24, kBodyBg);
+
+    // Top bar: left magenta title, right cyan date or source
+    char headerLeft[48];
+    snprintf(headerLeft, sizeof(headerLeft), "%s | v1.0", s_botName[0] ? s_botName : "NASHA");
+    fbDrawTextLeft(10, 8, headerLeft, kMagenta, 1, 180);
+
+    char headerRight[24] = "LIVE STREAM";
+    time_t now = 0;
+    time(&now);
+    if (now > 1700000000) {
+        struct tm ti = {};
+        localtime_r(&now, &ti);
+        static const char* kDays[7] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
+        static const char* kMons[12] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
+        snprintf(headerRight, sizeof(headerRight), "%s, %s %d", kDays[ti.tm_wday % 7], kMons[ti.tm_mon % 12], ti.tm_mday);
+    }
+    int rightW = static_cast<int>(std::strlen(headerRight)) * 6;
+    fbDrawTextLeft(kWidth - rightW - 10, 8, headerRight, kDateCyan, 1, rightW + 4);
+
+    // Left: rounded gradient album cover
+    drawAlbumArtLocked(14, 42, 136, 8, s_musicTrack);
+
+    // Right: track title (bold 2x), artist, album/source, status pill
+    drawWrappedTitle(168, 54, s_musicTrack, kWhite, 2, 11);
+    if (s_musicArtist[0]) {
+        fbDrawTextLeft(168, 96, s_musicArtist, kArtistFg, 1, 142);
+    }
+    if (s_musicAlbum[0]) {
+        fbDrawTextLeft(168, 112, s_musicAlbum, kAlbumFg, 1, 142);
+    }
+
+    // Status pill (amber "PAUSED" matching mockup, or Spotify green "PLAYING" + live mini bars)
+    const int pillX = 168;
+    const int pillY = 136;
+    const int pillW = 76;
+    const int pillH = 22;
+    if (s_musicPaused) {
+        fbFillRoundRect(pillX, pillY, pillW, pillH, 5, kPauseAmb);
+        fbDrawTextLeft(pillX + 20, pillY + 7, "PAUSED", 0x0000, 1, pillW - 20);
+    } else {
+        fbFillRoundRect(pillX, pillY, pillW, pillH, 5, kSpotGrn);
+        fbDrawTextLeft(pillX + 18, pillY + 7, "PLAYING", 0x0000, 1, pillW - 18);
+        // Animated 3-bar mini equalizer inside left side of green pill
+        for (int i = 0; i < 3; ++i) {
+            int bh = 4 + static_cast<int>(6.0f * (0.5f + 0.5f * std::sin(tick * 0.8f + i * 1.4f)));
+            fbFillRect(pillX + 6 + i * 3, pillY + 16 - bh, 2, bh, 0x0000);
+        }
+    }
+
+    // Bottom timestamps + rounded progress bar (matches 2-player-320x240.png & sample-actual-song.png)
+    uint32_t elapsed = s_musicBasePosSec;
+    if (!s_musicPaused && s_musicStartMs > 0) {
+        int64_t dtSec = (esp_timer_get_time() / 1000LL - s_musicStartMs) / 1000LL;
+        if (dtSec > 0) elapsed += static_cast<uint32_t>(dtSec);
+    }
+    uint32_t total = (s_musicDurationSec > 0) ? s_musicDurationSec : 210U; // 3:30 default visual bar for live streams
+    if (elapsed > total) elapsed = (s_musicDurationSec > 0) ? total : (elapsed % total);
+
+    char leftTs[12];
+    char rightTs[12];
+    snprintf(leftTs, sizeof(leftTs), "%lu:%02lu", static_cast<unsigned long>(elapsed / 60), static_cast<unsigned long>(elapsed % 60));
+    if (s_musicDurationSec > 0) {
+        snprintf(rightTs, sizeof(rightTs), "%lu:%02lu", static_cast<unsigned long>(total / 60), static_cast<unsigned long>(total % 60));
+    } else {
+        std::strcpy(rightTs, "LIVE");
+    }
+    fbDrawTextLeft(14, 198, leftTs, kArtistFg, 1, 60);
+    int rTsW = static_cast<int>(std::strlen(rightTs)) * 6;
+    fbDrawTextLeft(kWidth - 14 - rTsW, 198, rightTs, kArtistFg, 1, rTsW + 4);
+
+    constexpr int barX = 14;
+    constexpr int barY = 212;
+    constexpr int barW = kWidth - 28;
+    constexpr int barH = 6;
+    fbFillRoundRect(barX, barY, barW, barH, 3, kTrackBg);
+    int fillW = static_cast<int>((static_cast<uint64_t>(elapsed) * barW) / (total > 0 ? total : 1));
+    if (fillW < 6) fillW = 6;
+    if (fillW > barW) fillW = barW;
+    fbFillRoundRect(barX, barY, fillW, barH, 3, kWhite);
+}
+
+static void renderLoveBotUiLocked(Mode m, unsigned long tick, int drift, int blink) {
+    nasha::ui::RuntimeStatus st;
+    st.botName = s_botName;
+    st.wifiConnected = s_wifiOk;
+    st.relayConnected = s_relayOk;
+    st.appOnline = s_appOk;
+    st.ipStr = s_ip;
+    st.micMuted = nasha::audio_out::isMuted();
+    st.volumePct = static_cast<int>(nasha::audio_out::getVolume() * 100.0f + 0.5f);
+    st.caption = s_caption;
+    st.driftX = drift;
+    st.blink = blink;
+    st.tick = static_cast<uint32_t>(tick);
+    if (m == Mode::LISTENING) st.expr = nasha::ui::FaceExpr::LISTENING;
+    else if (m == Mode::THINKING) st.expr = nasha::ui::FaceExpr::THINKING;
+    else if (m == Mode::SPEAKING) st.expr = nasha::ui::FaceExpr::SPEAKING;
+    else st.expr = nasha::ui::FaceExpr::IDLE;
+
+    st.track = s_musicTrack;
+    st.artist = s_musicArtist;
+    st.album = s_musicAlbum;
+    st.musicPaused = s_musicPaused;
+    st.musicEnded = s_musicEnded;
+    uint32_t elapsed = s_musicBasePosSec;
+    int64_t nowMs = esp_timer_get_time() / 1000LL;
+    if (!s_musicPaused && !s_musicEnded && s_musicStartMs > 0) {
+        // Freeze the clock if no 'play' tick arrived for >12 s (stops runaway ticking forever!)
+        int64_t tickRefMs = (s_musicLastTickMs > 0 && (nowMs - s_musicLastTickMs) > 12000LL)
+            ? (s_musicLastTickMs + 12000LL)
+            : nowMs;
+        int64_t dtSec = (tickRefMs - s_musicStartMs) / 1000LL;
+        if (dtSec > 0) elapsed += static_cast<uint32_t>(dtSec);
+    }
+    // Option A: Keep full 10.0 s anti-break PSRAM cushion (kMusicWssPrebufBytes = 480000)
+    // and sync the TFT progress clock to the exact second heard from the speaker:
+    //   displayedPosSec = max(0, remotePosSec - ringBufferBytes / 48000 - 0.6)
+    if (!s_musicPaused && !s_musicEnded && !nasha::audio_out::isTtsBusy()) {
+        float bufSec = static_cast<float>(nasha::audio_out::getBufferedMs()) / 1000.0f;
+        float tailSec = nasha::audio_out::isMusicLanUdp() ? 0.2f : 0.6f;
+        float compensated = static_cast<float>(elapsed) - bufSec - tailSec;
+        elapsed = (compensated > 0.0f) ? static_cast<uint32_t>(compensated) : 0U;
+    }
+    if (s_musicDurationSec > 15U && elapsed >= s_musicDurationSec) {
+        elapsed = s_musicDurationSec;
+        // Hold screen + artwork intact during the extra drain tail (+10 s Relay / +5 s LAN if draining)
+        if (!s_musicPaused && !s_musicEnded) {
+            bool isLan = nasha::audio_out::isMusicLanUdp();
+            int64_t holdMs = isLan ? 5000LL : 10000LL;
+            if (s_musicEndHoldUntilMs == 0) {
+                s_musicEndHoldUntilMs = nowMs + holdMs;
+            } else if (nowMs >= s_musicEndHoldUntilMs || (isLan && !nasha::audio_out::isPlaying())) {
+                s_musicEnded = true;
+                nasha::ui::setMusicEndedLocal(true);
+            }
+        }
+    } else if (s_musicDurationSec > 15U && elapsed + 2U < s_musicDurationSec) {
+        s_musicEndHoldUntilMs = 0;
+        if (s_musicEnded) {
+            s_musicEnded = false;
+            nasha::ui::setMusicEndedLocal(false);
+        }
+    }
+    st.posSec = elapsed;
+    st.durSec = s_musicDurationSec;
+
+    nasha::ui::renderScreen(s_fb, kWidth, kHeight, st);
+}
+
 static void displayAnimTask(void*) {
     unsigned long tick = 0;
-    int lastDrift = 999;
-    int lastBlink = -1;
     Mode lastMode = Mode::BOOT;
+    nasha::ui::Screen lastScr = nasha::ui::Screen::HOME;
+    int64_t lastSpeakingMs = 0;
 
     while (true) {
-        if (s_ready && !s_animActive) {
+        uint32_t delayMs = 120;
+        if (s_ready && !s_animActive && !s_videoActive) {
+            if (nasha::ui::processPendingAlbumArt()) {
+                s_artReqCount = 0;
+                s_uiDirty = true;
+            }
+            // Auto-retry missing song thumbnail up to 3 times (every 4 s) if a packet was missed
+            if (s_hasActiveMusic && s_musicTrack[0] != '\0' && !nasha::ui::hasAlbumArt() && s_artReqCount < 3) {
+                int64_t nowArtMs = esp_timer_get_time() / 1000LL;
+                if (nowArtMs - s_lastArtReqMs >= 4000LL) {
+                    s_lastArtReqMs = nowArtMs;
+                    s_artReqCount++;
+                    char esc[96] = {0};
+                    size_t ei = 0;
+                    for (size_t i = 0; s_musicTrack[i] != '\0' && ei + 2 < sizeof(esc); ++i) {
+                        char c = s_musicTrack[i];
+                        if (c == '"' || c == '\\') esc[ei++] = '\\';
+                        esc[ei++] = (static_cast<unsigned char>(c) >= 32 && static_cast<unsigned char>(c) <= 126) ? c : ' ';
+                    }
+                    char req[160];
+                    snprintf(req, sizeof(req), "{\"type\":\"media_control\",\"action\":\"request_art\",\"track\":\"%s\"}", esc);
+                    nasha::relay::sendControlJson(req);
+                }
+            }
             Mode m = s_mode;
-            bool isAnimated = (m == Mode::IDLE || m == Mode::LISTENING || m == Mode::THINKING || m == Mode::SPEAKING);
+            // Auto-open YouTube Music player whenever LAN UDP / Cloudflare LBRA music stream starts!
+            static bool s_wasMusicPlaying = false;
+            bool musicNow = nasha::audio_out::isPlaying() && !nasha::audio_out::isTtsBusy() && !nasha::audio_out::isMusicPaused() && !nasha::audio_out::isToneGuardActive();
+            if (m != Mode::REMINDER && musicNow && !s_wasMusicPlaying && !nasha::arcade::isActive()) {
+                nasha::ui::setScreen(nasha::ui::Screen::SPOTIFY);
+                nasha::ui::setMusicPausedLocal(false);
+                s_uiDirty = true;
+            }
+            s_wasMusicPlaying = musicNow;
+            // Keep middle Play/Pause square/triangle strictly synced to live playback state
+            if (musicNow) {
+                nasha::ui::setMusicPausedLocal(false);
+            } else if (!s_musicPaused && nasha::audio_out::isMusicPaused()) {
+                nasha::ui::setMusicPausedLocal(true);
+            }
+            // Auto-clear SPEAKING once TTS/audio playback actually finishes (never get stuck on Home!)
+            if (m == Mode::SPEAKING) {
+                int64_t nowMs = esp_timer_get_time() / 1000LL;
+                if (nasha::audio_out::isTtsBusy() || nasha::audio_out::isPlaying()) {
+                    lastSpeakingMs = nowMs;
+                } else if (lastSpeakingMs > 0 && (nowMs - lastSpeakingMs) > 600LL) {
+                    s_mode = Mode::IDLE;
+                    m = Mode::IDLE;
+                    std::strcpy(s_caption, "STANDBY");
+                    s_captionDirty = true;
+                    lastSpeakingMs = 0;
+                } else if (lastSpeakingMs == 0) {
+                    lastSpeakingMs = nowMs;
+                }
+            } else {
+                lastSpeakingMs = 0;
+            }
+            bool isAnimated = (m == Mode::IDLE || m == Mode::LISTENING || m == Mode::THINKING || m == Mode::SPEAKING || m == Mode::MUSIC);
             if (isAnimated) {
-                bool needDraw = (m != lastMode) || s_captionDirty;
+                nasha::ui::Screen scr = nasha::ui::getScreen();
+                bool needDraw = (m != lastMode) || (scr != lastScr) || s_captionDirty || s_uiDirty || (m == Mode::MUSIC && s_musicDirty);
                 int drift = 0;
                 int blink = 0;
-                if (m == Mode::IDLE) {
+                if (nasha::arcade::isActive()) {
+                    needDraw = true;
+                    delayMs = 45; // Smooth ~22 fps Arcade games!
+                } else if (scr == nasha::ui::Screen::HOME && m == Mode::IDLE) {
                     int phase = static_cast<int>(tick % 60);
                     drift = (phase > 18 && phase < 32) ? 6 : ((phase > 36 && phase < 48) ? -6 : 0);
                     blink = (phase == 54 || phase == 57) ? 1 : ((phase == 55 || phase == 56) ? 2 : 0);
-                    if (drift != lastDrift || blink != lastBlink) needDraw = true;
+                    needDraw = true;
+                    delayMs = 120;
+                } else if (scr == nasha::ui::Screen::SPOTIFY) {
+                    needDraw = true;
+                    delayMs = 1000;
+                } else if (scr == nasha::ui::Screen::WALLPAPERS) {
+                    needDraw = true;
+                    delayMs = 180;
+                } else if (scr != nasha::ui::Screen::HOME) {
+                    needDraw = needDraw || ((tick % 5) == 0);
+                    delayMs = 150;
                 } else {
-                    needDraw = true; // LISTENING/THINKING/SPEAKING animate smoothly every tick
+                    needDraw = true;
+                    delayMs = (m == Mode::SPEAKING) ? 220 : 140;
                 }
 
                 if (needDraw && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-                    // Re-check inside lock so we never overwrite a freshly started Animation Studio frame
-                    if (!s_animActive && s_mode == m) {
+                    // Re-check inside lock so we never overwrite a freshly started Animation Studio / live video frame
+                    if (!s_animActive && !s_videoActive && s_mode == m) {
                         s_captionDirty = false;
+                        s_musicDirty = false;
+                        s_uiDirty = false;
                         lastMode = m;
-                        lastDrift = drift;
-                        lastBlink = blink;
-                        renderModeFrameLocked(m, tick, drift, blink);
+                        lastScr = scr;
+                        renderLoveBotUiLocked(m, tick, drift, blink);
                         flushFullLocked();
                     }
                     xSemaphoreGive(s_mtx);
@@ -286,7 +714,7 @@ static void displayAnimTask(void*) {
             }
         }
         tick++;
-        vTaskDelay(pdMS_TO_TICKS(80));
+        vTaskDelay(pdMS_TO_TICKS(delayMs));
     }
 }
 
@@ -296,6 +724,16 @@ esp_err_t init() {
     s_fb = static_cast<uint16_t*>(heap_caps_calloc(kWidth * kHeight, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!s_fb) {
         ESP_LOGE(TAG, "Failed to allocate 150 KB PSRAM framebuffer");
+        return ESP_ERR_NO_MEM;
+    }
+    s_dmaRows = kDmaChunkRows;
+    s_dmaBuf = static_cast<uint16_t*>(heap_caps_malloc(kWidth * s_dmaRows * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!s_dmaBuf) {
+        s_dmaRows = 1;
+        s_dmaBuf = static_cast<uint16_t*>(heap_caps_malloc(kWidth * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    }
+    if (!s_dmaBuf) {
+        ESP_LOGE(TAG, "Failed to allocate TFT DMA bounce buffer");
         return ESP_ERR_NO_MEM;
     }
 
@@ -352,7 +790,7 @@ esp_err_t init() {
     { const uint8_t d[] = {0x3E, 0x28}; sendCmd(0xC5); sendData(d, sizeof(d)); }
     { const uint8_t d[] = {0x86}; sendCmd(0xC7); sendData(d, sizeof(d)); }
 
-    uint8_t madctl = NASHA_TFT_MADCTL; // 0x48: verified native 320x240 landscape (MV=0, MX=1, BGR=1)
+    uint8_t madctl = NASHA_TFT_MADCTL; // 0x40: verified native 320x240 landscape (MV=0, MX=1, BGR=0 true RGB)
     sendCmd(0x36); sendData(&madctl, 1);
 
     { const uint8_t d[] = {0x55}; sendCmd(0x3A); sendData(d, sizeof(d)); }
@@ -366,10 +804,11 @@ esp_err_t init() {
     sendCmd(0x11); vTaskDelay(pdMS_TO_TICKS(150));
     sendCmd(0x29); vTaskDelay(pdMS_TO_TICKS(20));
 
-    // Re-apply MADCTL=0x48 right after display-on to match Adafruit_ILI9341 setRotation(3) + sendCommand(0x36, 0x48)
+    // Re-apply MADCTL=0x40 right after display-on for exact RGB color order (fixes cyan<->yellow / amber<->blue swap)
     sendCmd(0x36); sendData(&madctl, 1);
 
     s_ready = true;
+    nasha::ui::init();
     showMode(Mode::IDLE);
     if (!s_animUiTask) {
         xTaskCreatePinnedToCore(displayAnimTask, "nasha_ui", 4096, nullptr, 1, &s_animUiTask, 0);
@@ -380,8 +819,21 @@ esp_err_t init() {
 
 bool isReady() { return s_ready; }
 
+bool lockBus(uint32_t timeoutMs) {
+    if (!s_mtx) return true;
+    return xSemaphoreTake(s_mtx, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
+}
+
+void unlockBus() {
+    if (s_mtx) xSemaphoreGive(s_mtx);
+}
+
 void setAnimationActive(bool active) {
     s_animActive = active;
+}
+
+void setVideoActive(bool active) {
+    s_videoActive = active;
 }
 
 void clearFullScreen() {
@@ -410,9 +862,11 @@ void setStatusInfo(bool wifiConnected, bool relayConnected, bool appOnline, cons
     // Only redraw the status caption on live modes; keep PAIRING / REMINDER / NOTIFICATION / MUSIC / WIFI_SETUP clean
     Mode cur = s_mode;
     bool allowCaption = (cur == Mode::IDLE || cur == Mode::LISTENING || cur == Mode::THINKING || cur == Mode::SPEAKING);
-    if (s_ready && s_mtx && !s_animActive && allowCaption && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(150)) == pdTRUE) {
-        drawCaptionLocked(s_appOk ? kCyan : kSubtle);
-        flushFullLocked();
+    if (s_ready && s_mtx && !s_animActive && !s_videoActive && allowCaption && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(150)) == pdTRUE) {
+        if (!s_animActive && !s_videoActive) {
+            drawCaptionLocked(s_appOk ? kCyan : kSubtle);
+            flushFullLocked();
+        }
         xSemaphoreGive(s_mtx);
     }
 }
@@ -435,7 +889,7 @@ void showMode(Mode mode, const char* line1, const char*) {
     s_captionDirty = true;
 
     // Non-blocking once displayAnimTask is running so WebSocket callbacks never stall ws-client lock!
-    if (s_animActive || s_animUiTask != nullptr) return;
+    if (s_animActive || s_videoActive || s_animUiTask != nullptr) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     renderModeFrameLocked(mode, 0, 0, 0);
     s_captionDirty = false;
@@ -456,17 +910,45 @@ void showPairingCode(const char* code, const char* ipStr) {
     xSemaphoreGive(s_mtx);
 }
 
-void showReminder(const char* title, const char* timeStr) {
+void showReminder(const char* title, const char* timeStr, bool alarmPulse) {
     if (!s_ready || !s_mtx || !s_fb) return;
     s_mode = Mode::REMINDER;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
-    fbDrawTextCentered(48, "REMINDER", kAmber, 2);
-    if (title) fbDrawTextCentered(100, title, kWhite, 2);
-    if (timeStr) fbDrawTextCentered(148, timeStr, kCyan, 2);
-    drawCaptionLocked(kAmber, "TAP TO DISMISS");
+
+    const uint16_t accent = alarmPulse ? static_cast<uint16_t>(0xFA2A) : kAmber;
+    // Glowing outer alarm frame
+    fbFillRect(0, 0, kWidth, 3, accent);
+    fbFillRect(0, kHeight - 3, kWidth, 3, accent);
+    fbFillRect(0, 0, 3, kHeight, accent);
+    fbFillRect(kWidth - 3, 0, 3, kHeight, accent);
+
+    fbDrawTextCentered(22, "REMINDER ALARM", accent, 2);
+    fbFillRect(24, 46, kWidth - 48, 1, accent);
+
+    int titleLines = 0;
+    if (title && title[0]) {
+        titleLines = fbDrawTextWrappedCentered(58, title, kWhite, 2, 2, 22);
+    }
+    if (timeStr && timeStr[0]) {
+        int timeY = (titleLines >= 2) ? 114 : 98;
+        fbDrawTextCentered(timeY, timeStr, kCyan, 2);
+    }
+
+    // Prominent STOP button (tap target: x=44..276, y=152..228)
+    const uint16_t btnFill = alarmPulse ? static_cast<uint16_t>(0xE127) : static_cast<uint16_t>(0xB0C5);
+    const uint16_t btnRim = alarmPulse ? kWhite : static_cast<uint16_t>(0xFBB0);
+    fbFillRoundRect(68, 160, 184, 48, 12, btnRim);
+    fbFillRoundRect(71, 163, 178, 42, 10, btnFill);
+    fbDrawTextCentered(177, "STOP", kWhite, 2);
+
+    fbDrawTextCentered(218, "TAP STOP OR PRESS HOME", kSubtle, 1);
     flushFullLocked();
     xSemaphoreGive(s_mtx);
+}
+
+bool isReminderShowing() {
+    return s_mode == Mode::REMINDER;
 }
 
 void showNotification(const char* title, const char* body) {
@@ -474,24 +956,198 @@ void showNotification(const char* title, const char* body) {
     s_mode = Mode::NOTIFICATION;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
-    fbDrawTextCentered(64, title ? title : "ALERT", kCyan, 2);
-    if (body) fbDrawTextCentered(116, body, kWhite, 1);
+    const char* t = (title && title[0]) ? title : "ALERT";
+    int titleLines = fbDrawTextWrappedCentered(28, t, kCyan, 2, 2, 20);
+    int dividerY = 28 + titleLines * 20 + 6;
+    fbFillRect(24, dividerY, kWidth - 48, 1, kMuted);
+    if (body && body[0]) {
+        const int maxBodyLines = (titleLines >= 2) ? 4 : 5;
+        const int lineStep = 22;
+        const int maxCols = (kWidth - 20) / (6 * 2);
+        char lines[6][32];
+        int n = wrapTextLines(body, maxCols, maxBodyLines, lines);
+        int availTop = dividerY + 10;
+        int availBot = 198;
+        int blockH = (n > 0) ? ((n - 1) * lineStep + 14) : 0;
+        int bodyY = availTop + (availBot - availTop - blockH) / 2;
+        if (bodyY < availTop) bodyY = availTop;
+        for (int i = 0; i < n; ++i) {
+            fbDrawTextCentered(bodyY + i * lineStep, lines[i], kWhite, 2);
+        }
+    }
     drawCaptionLocked(kCyan, "NOTIFICATION");
     flushFullLocked();
     xSemaphoreGive(s_mtx);
 }
 
-void showNowPlaying(const char* track, const char* artist) {
+static bool isSameTrackFuzzy(const char* a, const char* b) {
+    if (!a || !b || !a[0] || !b[0]) return false;
+    char na[24] = {0}, nb[24] = {0};
+    auto norm = [](const char* src, char* dst, size_t cap) {
+        size_t o = 0;
+        for (size_t i = 0; src[i] != '\0' && o + 1 < cap; ++i) {
+            char c = src[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                dst[o++] = c;
+            }
+        }
+        dst[o] = '\0';
+    };
+    norm(a, na, sizeof(na));
+    norm(b, nb, sizeof(nb));
+    size_t la = std::strlen(na), lb = std::strlen(nb);
+    size_t cmp = (la < lb) ? la : lb;
+    if (cmp >= 8U) {
+        return std::strncmp(na, nb, cmp < 14U ? cmp : 14U) == 0;
+    }
+    return std::strcmp(na, nb) == 0;
+}
+
+void showNowPlaying(
+    const char* track,
+    const char* artist,
+    const char* album,
+    bool paused,
+    uint32_t positionSec,
+    uint32_t durationSec
+) {
     if (!s_ready || !s_mtx || !s_fb) return;
-    s_mode = Mode::MUSIC;
+    bool trackChanged = false;
+    int64_t nowMs = esp_timer_get_time() / 1000LL;
+    if (track && track[0]) {
+        // Fuzzy match avoids wiping real album art when YouTube sends a slightly different/truncated title
+        trackChanged = (s_musicTrack[0] == '\0') || !isSameTrackFuzzy(s_musicTrack, track);
+        std::strncpy(s_musicTrack, track, sizeof(s_musicTrack) - 1);
+        s_musicTrack[sizeof(s_musicTrack) - 1] = '\0';
+        if (trackChanged) {
+            nasha::ui::clearAlbumArt();
+            s_musicDurationSec = 0;
+            s_musicEnded = false;
+            s_musicEndHoldUntilMs = 0;
+            s_artReqCount = 0;
+            s_lastArtReqMs = 0;
+            nasha::ui::setMusicEndedLocal(false);
+        }
+    }
+    if (artist) {
+        std::strncpy(s_musicArtist, artist, sizeof(s_musicArtist) - 1);
+        s_musicArtist[sizeof(s_musicArtist) - 1] = '\0';
+    }
+    if (album && album[0]) {
+        std::strncpy(s_musicAlbum, album, sizeof(s_musicAlbum) - 1);
+        s_musicAlbum[sizeof(s_musicAlbum) - 1] = '\0';
+    } else if (artist && artist[0]) {
+        // Show clean fallback label matching the 3rd line in 2-player-320x240.png
+        std::strncpy(s_musicAlbum, paused ? "Paused" : "Nasha Player", sizeof(s_musicAlbum) - 1);
+        s_musicAlbum[sizeof(s_musicAlbum) - 1] = '\0';
+    }
+    s_musicPaused = paused;
+    nasha::ui::setMusicPausedLocal(paused);
+    if (!paused && s_musicEnded && durationSec > 15U && positionSec + 3U < durationSec) {
+        s_musicEnded = false;
+        s_musicEndHoldUntilMs = 0;
+        nasha::ui::setMusicEndedLocal(false);
+    }
+    s_musicBasePosSec = positionSec;
+    // Never overwrite a valid song duration with 0 or a short ad duration (fixes 0:42 / 0:42!)
+    if (durationSec > 15U && (s_musicDurationSec == 0 || trackChanged || durationSec > s_musicDurationSec || durationSec >= positionSec)) {
+        s_musicDurationSec = durationSec;
+    }
+    s_musicStartMs = nowMs;
+    s_musicLastTickMs = nowMs;
+    s_hasActiveMusic = true;
+    // Never steal the screen away from Home or an active Arcade game on background 'pause' ticks!
+    const bool stayOnCurrent = paused && (nasha::arcade::isActive() || nasha::ui::getScreen() == nasha::ui::Screen::HOME);
+    if (!stayOnCurrent) {
+        s_mode = Mode::MUSIC;
+        nasha::ui::setScreen(nasha::ui::Screen::SPOTIFY);
+    }
+    s_musicDirty = true;
+    s_uiDirty = true;
+
+    if (stayOnCurrent || s_animActive || s_videoActive || s_animUiTask != nullptr) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
-    std::memset(s_fb, 0, kWidth * kHeight * sizeof(uint16_t));
-    fbDrawTextCentered(50, "NOW PLAYING", kListen, 2);
-    if (track) fbDrawTextCentered(102, track, kWhite, 2);
-    if (artist && artist[0]) fbDrawTextCentered(146, artist, kSubtle, 1);
-    drawCaptionLocked(kListen, "SPOTIFY");
+    renderLoveBotUiLocked(Mode::MUSIC, 0, 0, 0);
+    s_musicDirty = false;
+    s_uiDirty = false;
     flushFullLocked();
     xSemaphoreGive(s_mtx);
+}
+
+void pauseActiveMusic() {
+    nasha::audio_out::pauseMusicStream();
+    if (s_hasActiveMusic) {
+        int64_t nowMs = esp_timer_get_time() / 1000LL;
+        if (!s_musicPaused && !s_musicEnded && s_musicStartMs > 0) {
+            int64_t dtSec = (nowMs - s_musicStartMs) / 1000LL;
+            if (dtSec > 0) {
+                uint32_t el = s_musicBasePosSec + static_cast<uint32_t>(dtSec);
+                if (s_musicDurationSec > 15U && el > s_musicDurationSec) el = s_musicDurationSec;
+                s_musicBasePosSec = el;
+            }
+        }
+        s_musicPaused = true;
+        s_musicStartMs = 0;
+        s_musicLastTickMs = nowMs;
+        s_musicDirty = true;
+    }
+    nasha::ui::setMusicPausedLocal(true);
+    s_uiDirty = true;
+}
+
+void resumeActiveMusic() {
+    if (!s_hasActiveMusic) return;
+    int64_t nowMs = esp_timer_get_time() / 1000LL;
+    s_musicPaused = false;
+    s_musicEnded = false;
+    s_musicEndHoldUntilMs = 0;
+    s_musicStartMs = nowMs;
+    s_musicLastTickMs = nowMs;
+    nasha::ui::setMusicPausedLocal(false);
+    nasha::ui::setMusicEndedLocal(false);
+    s_musicDirty = true;
+    s_uiDirty = true;
+}
+
+void clearActiveMusic() {
+    s_hasActiveMusic = false;
+    s_musicPaused = false;
+    s_musicEnded = false;
+    s_musicTrack[0] = '\0';
+    s_musicArtist[0] = '\0';
+    s_musicAlbum[0] = '\0';
+    s_musicBasePosSec = 0;
+    s_musicDurationSec = 0;
+    s_musicStartMs = 0;
+    s_musicLastTickMs = 0;
+    s_musicEndHoldUntilMs = 0;
+    s_artReqCount = 0;
+    s_musicDirty = false;
+    nasha::ui::setMusicPausedLocal(true);
+    nasha::ui::setMusicEndedLocal(false);
+    if (nasha::ui::getScreen() == nasha::ui::Screen::SPOTIFY) {
+        nasha::ui::goHome();
+    }
+    s_uiDirty = true;
+}
+
+void requestRedraw() {
+    s_uiDirty = true;
+}
+
+bool hasActiveMusic() {
+    return s_hasActiveMusic;
+}
+
+void restoreMusicIfActive() {
+    if (!s_ready || !s_hasActiveMusic || s_animActive || s_videoActive) return;
+    if (s_mode != Mode::MUSIC) {
+        s_mode = Mode::MUSIC;
+        nasha::ui::setScreen(nasha::ui::Screen::SPOTIFY);
+        s_musicDirty = true;
+        s_uiDirty = true;
+    }
 }
 
 void showWifiSetup(const char* apSsid, const char* apIp) {

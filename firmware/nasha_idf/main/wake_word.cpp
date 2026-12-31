@@ -1,5 +1,6 @@
 #include "wake_word.h"
 #include "audio_output.h"
+#include "display_ili9341.h"
 #include "protocol.h"
 #include "relay_client.h"
 #include "esp_log.h"
@@ -7,6 +8,8 @@
 #include "esp_mn_models.h"
 #include "esp_mn_speech_commands.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "model_path.h"
 #include <cmath>
 #include <cstdio>
@@ -15,6 +18,8 @@
 namespace nasha::wake {
 
 static const char* TAG = "nasha_wake";
+static constexpr int64_t kPostTtsSettleMs = 220;
+
 static Config s_cfg;
 static State s_state = State::LOCAL_LISTENING;
 static Diagnostics s_diag;
@@ -23,9 +28,13 @@ static char s_sessionId[48] = {0};
 static int64_t s_cmdStartUs = 0;
 static int64_t s_lastVoiceUs = 0;
 static int64_t s_lastTriggerUs = 0;
+static int64_t s_waitStartUs = 0;
+static int64_t s_ttsDoneUs = 0;
 static int64_t s_speechBurstStartUs = 0;
 static bool s_inSpeechBurst = false;
 static bool s_heardSpeechInCmd = false;
+static bool s_isFollowUp = false;
+static bool s_exitAfterPlayback = false;
 static float s_cmdPeakRms = 0.0f;
 static volatile float s_refRms = 0.0f;
 static volatile int64_t s_lastRefActiveUs = 0;
@@ -109,9 +118,10 @@ esp_err_t init(const Config& cfg) {
     s_diag.noiseFloorRms = 350.0f;
     nasha::audio_out::setReferenceCallback(onSpeakerReference);
     initMultiNetNasha();
-    ESP_LOGI(TAG, "Local wake engine ready (SNR=%.1fx, minRMS=%.0f, cooldown=%lums, multinet=%s)",
+    ESP_LOGI(TAG, "Local wake engine ready (SNR=%.1fx, minRMS=%.0f, cooldown=%lums, cont=%s, multinet=%s)",
              s_cfg.snrRatioTrigger, s_cfg.minTriggerRms,
              static_cast<unsigned long>(s_cfg.cooldownMs),
+             s_cfg.continuousListening ? "ON" : "OFF",
              s_mnReady ? "ON ('nasha')" : "OFF");
     return ESP_OK;
 }
@@ -131,6 +141,42 @@ void onSpeakerReference(const int16_t* pcm16, size_t samples, uint32_t) {
     }
 }
 
+static void startCaptureSession(const char* reason, bool isFollowUp) {
+    generateSessionId();
+    const int64_t tUs = esp_timer_get_time();
+    s_lastTriggerUs = tUs;
+    s_cmdStartUs = tUs;
+    s_lastVoiceUs = tUs;
+    s_ttsDoneUs = 0;
+    s_heardSpeechInCmd = false;
+    s_isFollowUp = isFollowUp;
+    s_exitAfterPlayback = false;
+    s_cmdPeakRms = 0.0f;
+    s_mnAccumCount = 0;
+    s_state = State::CAPTURING_COMMAND;
+
+    if (isFollowUp) {
+        s_diag.followUpCount = s_diag.followUpCount + 1;
+        ESP_LOGI(TAG, "FOLLOW-UP LISTENING (%s) session=%s floor=%.0f",
+                 reason ? reason : "continuous", s_sessionId, s_diag.noiseFloorRms);
+    } else {
+        s_diag.triggerCount = s_diag.triggerCount + 1;
+        ESP_LOGI(TAG, "WAKE TRIGGERED (%s) session=%s floor=%.0f lastRMS=%.0f",
+                 reason ? reason : "unknown", s_sessionId, s_diag.noiseFloorRms, s_diag.lastSpeechRms);
+    }
+
+    // Play crisp listening chime (echo automatically excluded from STT buffer in audio_input.cpp)
+    nasha::audio_out::playWakeChime();
+    nasha::display::showMode(nasha::display::Mode::LISTENING);
+
+    if (!isFollowUp) {
+        nasha::relay::sendControlJson(nasha::protocol::buildControlJson("wake_detected", s_sessionId, "reason", reason));
+    }
+    nasha::relay::sendControlJson(nasha::protocol::buildControlJson("audio_start", s_sessionId));
+    // Include 400 ms pre-roll ONLY on wake trigger (not follow-up after TTS so zero echo tail leaks in!)
+    nasha::audio_in::setCloudUploadActive(true, s_sessionId, /*includePreRoll=*/!isFollowUp, false);
+}
+
 void triggerWake(const char* reason) {
     int64_t now = nowMs();
     if (now - (s_lastTriggerUs / 1000LL) < static_cast<int64_t>(s_cfg.cooldownMs)) {
@@ -139,30 +185,16 @@ void triggerWake(const char* reason) {
     }
 
     // Stop any current playback immediately (barge-in)
-    if (nasha::audio_out::isPlaying()) {
+    if (nasha::audio_out::isTtsBusy() || nasha::audio_out::isPlaying()) {
         nasha::audio_out::cancelAndClear();
     }
 
-    generateSessionId();
-    s_lastTriggerUs = esp_timer_get_time();
-    s_cmdStartUs = s_lastTriggerUs;
-    s_lastVoiceUs = s_lastTriggerUs;
-    s_heardSpeechInCmd = false;
-    s_cmdPeakRms = 0.0f;
-    s_state = State::CAPTURING_COMMAND;
-    s_diag.triggerCount = s_diag.triggerCount + 1;
-
-    ESP_LOGI(TAG, "WAKE TRIGGERED (%s) session=%s floor=%.0f lastRMS=%.0f",
-             reason ? reason : "unknown", s_sessionId, s_diag.noiseFloorRms, s_diag.lastSpeechRms);
-
-    nasha::relay::sendControlJson(nasha::protocol::buildControlJson("wake_detected", s_sessionId, "reason", reason));
-    nasha::relay::sendControlJson(nasha::protocol::buildControlJson("audio_start", s_sessionId));
-    nasha::audio_in::setCloudUploadActive(true, s_sessionId);
+    startCaptureSession(reason, /*isFollowUp=*/false);
 }
 
 void cancelActiveSession(const char* reason) {
-    if (s_state != State::LOCAL_LISTENING || nasha::audio_out::isPlaying()) {
-        nasha::audio_in::setCloudUploadActive(false);
+    if (s_state != State::LOCAL_LISTENING || nasha::audio_out::isTtsBusy() || nasha::audio_out::isPlaying()) {
+        nasha::audio_in::setCloudUploadActive(false, nullptr, false, /*sendAudioEnd=*/false);
         nasha::audio_out::cancelAndClear();
         if (s_sessionId[0] != '\0') {
             nasha::relay::sendControlJson(nasha::protocol::buildControlJson("cancel", s_sessionId, "reason", reason));
@@ -171,19 +203,38 @@ void cancelActiveSession(const char* reason) {
         s_state = State::LOCAL_LISTENING;
         s_sessionId[0] = '\0';
         s_inSpeechBurst = false;
+        s_isFollowUp = false;
+        s_exitAfterPlayback = false;
+        s_ttsDoneUs = 0;
+        s_mnAccumCount = 0;
     }
+}
+
+void requestExitAfterPlayback() {
+    s_exitAfterPlayback = true;
+    ESP_LOGI(TAG, "Exit requested -> will return to IDLE standby after current reply");
+}
+
+void setContinuousListening(bool enabled) {
+    s_cfg.continuousListening = enabled;
+    ESP_LOGI(TAG, "Continuous listening -> %s", enabled ? "ON" : "OFF");
+}
+
+bool isContinuousListening() {
+    return s_cfg.continuousListening;
 }
 
 bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in::FrameStats& stats) {
     const int64_t tUs = esp_timer_get_time();
-    const bool echoActive = nasha::audio_out::isPlaying() || ((tUs - s_lastRefActiveUs) < 350000LL);
+    const bool chimeActive = nasha::audio_out::isChimePlaying();
+    const bool ttsBusy = nasha::audio_out::isTtsBusy();
+    const bool echoActive = ttsBusy || nasha::audio_out::isPlaying() || chimeActive ||
+                            ((tUs - s_lastRefActiveUs) < 250000LL);
 
     // Track ambient noise floor continuously during local listening when speaker is silent.
-    // Never freeze at the initial 350 seed if the real room/mic floor is higher!
     if (s_state == State::LOCAL_LISTENING && !echoActive) {
         static uint32_t s_calibFrames = 0;
         if (s_calibFrames < 50) {
-            // Fast 1-second initial calibration at boot
             if (s_calibFrames == 0) s_diag.noiseFloorRms = stats.rms;
             else s_diag.noiseFloorRms = s_diag.noiseFloorRms * 0.85f + stats.rms * 0.15f;
             s_calibFrames++;
@@ -191,57 +242,105 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
                 ESP_LOGI(TAG, "Calibrated ambient noise floor=%.0f RMS", s_diag.noiseFloorRms);
             }
         } else {
-            // Slow upward drift + faster downward drift so floor tracks real room level cleanly
             float alpha = (stats.rms < s_diag.noiseFloorRms) ? 0.03f : 0.004f;
             s_diag.noiseFloorRms = s_diag.noiseFloorRms * (1.0f - alpha) + stats.rms * alpha;
         }
-        if (s_diag.noiseFloorRms < 120.0f) s_diag.noiseFloorRms = 120.0f;
+        if (s_diag.noiseFloorRms < 100.0f) s_diag.noiseFloorRms = 100.0f;
         if (s_diag.noiseFloorRms > 12000.0f) s_diag.noiseFloorRms = 12000.0f;
     }
 
     if (s_state == State::PLAYING_RESPONSE) {
-        if (!nasha::audio_out::isPlaying()) {
-            s_state = State::LOCAL_LISTENING;
-            ESP_LOGI(TAG, "Playback complete -> LOCAL_LISTENING");
+        if (ttsBusy || nasha::audio_out::isPlaying()) {
+            s_ttsDoneUs = 0;
+            return false;
         }
+        if (s_ttsDoneUs == 0) {
+            s_ttsDoneUs = tUs;
+            return false;
+        }
+        // Brief settle period after speaker DMA tail finishes so echo dies down cleanly
+        if ((tUs - s_ttsDoneUs) / 1000LL < kPostTtsSettleMs) {
+            return false;
+        }
+        s_ttsDoneUs = 0;
+        if (s_cfg.continuousListening && !s_exitAfterPlayback && nasha::relay::isConnected()) {
+            startCaptureSession("continuous_followup", /*isFollowUp=*/true);
+            return false;
+        }
+        ESP_LOGI(TAG, "Playback complete -> LOCAL_LISTENING (IDLE standby)");
+        s_exitAfterPlayback = false;
+        s_isFollowUp = false;
+        s_sessionId[0] = '\0';
+        s_mnAccumCount = 0;
+        s_state = State::LOCAL_LISTENING;
+        nasha::display::showMode(nasha::display::Mode::IDLE);
         return false;
     }
 
     if (s_state == State::CAPTURING_COMMAND) {
+        // Don't let the crisp wake beep trigger VAD or consume the pre-speech timeout
+        if (chimeActive) {
+            s_lastVoiceUs = tUs;
+            return false;
+        }
+
         if (stats.rms > s_cmdPeakRms) s_cmdPeakRms = stats.rms;
-        float endThresh = s_diag.noiseFloorRms * 1.65f;
-        if (endThresh < 650.0f) endThresh = 650.0f;
+        float endThresh = s_diag.noiseFloorRms * 1.55f;
+        if (endThresh < 520.0f) endThresh = 520.0f;
         if (stats.rms >= endThresh) {
             s_lastVoiceUs = tUs;
             s_heardSpeechInCmd = true;
         }
         int64_t silenceMs = (tUs - s_lastVoiceUs) / 1000LL;
         int64_t totalMs   = (tUs - s_cmdStartUs) / 1000LL;
-        bool timedOutBeforeSpeech = !s_heardSpeechInCmd && (totalMs >= 4500LL);
+        int64_t waitBeforeSpeechMs = s_isFollowUp ? static_cast<int64_t>(s_cfg.followUpTimeoutMs) : 4500LL;
+        bool timedOutBeforeSpeech = !s_heardSpeechInCmd && (totalMs >= waitBeforeSpeechMs);
         bool finishedAfterSpeech  = s_heardSpeechInCmd && (silenceMs >= static_cast<int64_t>(s_cfg.endSilenceMs));
         if (timedOutBeforeSpeech || finishedAfterSpeech || totalMs >= static_cast<int64_t>(s_cfg.maxCommandMs)) {
-            nasha::audio_in::setCloudUploadActive(false);
             if (s_heardSpeechInCmd) {
-                nasha::relay::sendControlJson(nasha::protocol::buildControlJson("audio_end", s_sessionId));
-                ESP_LOGI(TAG, "Command capture done (%lld ms, peakRMS=%.0f, floor=%.0f) -> WAITING_RESPONSE",
-                         static_cast<long long>(totalMs), s_cmdPeakRms, s_diag.noiseFloorRms);
+                // Async upload task sends ALL PCM frames + "audio_end" AFTER finishing (zero DMA stall!)
+                nasha::audio_in::setCloudUploadActive(false, nullptr, false, /*sendAudioEnd=*/true);
+                s_waitStartUs = tUs;
                 s_state = State::WAITING_RESPONSE;
+                nasha::display::showMode(nasha::display::Mode::THINKING);
+                ESP_LOGI(TAG, "Command capture done (%lld ms, peakRMS=%.0f, floor=%.0f, followUp=%d) -> WAITING_RESPONSE",
+                         static_cast<long long>(totalMs), s_cmdPeakRms, s_diag.noiseFloorRms, s_isFollowUp ? 1 : 0);
             } else {
-                nasha::relay::sendControlJson(nasha::protocol::buildControlJson("cancel", s_sessionId, "reason", "no_speech"));
-                ESP_LOGW(TAG, "No speech heard (peakRMS=%.0f, floor=%.0f) -> LOCAL_LISTENING",
-                         s_cmdPeakRms, s_diag.noiseFloorRms);
+                nasha::audio_in::setCloudUploadActive(false, nullptr, false, /*sendAudioEnd=*/false);
+                const char* cancelReason = s_isFollowUp ? "followup_timeout" : "no_speech";
+                nasha::relay::sendControlJson(nasha::protocol::buildControlJson("cancel", s_sessionId, "reason", cancelReason));
+                ESP_LOGI(TAG, "Listening ended (%s, peakRMS=%.0f, floor=%.0f) -> LOCAL_LISTENING",
+                         cancelReason, s_cmdPeakRms, s_diag.noiseFloorRms);
+                if (s_isFollowUp) {
+                    nasha::audio_out::playExitChime();
+                }
                 s_state = State::LOCAL_LISTENING;
+                s_isFollowUp = false;
+                s_exitAfterPlayback = false;
+                s_sessionId[0] = '\0';
+                s_mnAccumCount = 0;
+                nasha::display::showMode(nasha::display::Mode::IDLE);
             }
         }
         return false;
     }
 
     if (s_state == State::WAITING_RESPONSE) {
-        if (nasha::audio_out::isPlaying()) {
+        if (ttsBusy || nasha::audio_out::isPlaying()) {
+            s_ttsDoneUs = 0;
             s_state = State::PLAYING_RESPONSE;
-        } else if ((tUs - s_cmdStartUs) / 1000LL > 25000LL) {
+            nasha::display::showMode(nasha::display::Mode::SPEAKING);
+        } else if (nasha::audio_in::isUploadInProgress()) {
+            // Keep timeout anchored until the async upload finishes sending audio_end
+            s_waitStartUs = tUs;
+        } else if ((tUs - s_waitStartUs) / 1000LL > 28000LL) {
             // Timeout fallback so device never stays stuck waiting
             s_state = State::LOCAL_LISTENING;
+            s_isFollowUp = false;
+            s_exitAfterPlayback = false;
+            s_sessionId[0] = '\0';
+            s_mnAccumCount = 0;
+            nasha::display::showMode(nasha::display::Mode::IDLE);
             ESP_LOGW(TAG, "Response timeout -> LOCAL_LISTENING");
         }
         return false;
@@ -269,6 +368,8 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
             if (s_mnAccumCount >= s_mnChunkSize) {
                 s_mnAccumCount = 0;
                 esp_mn_state_t mnState = s_multinet->detect(s_mnData, s_mnAccumBuf);
+                // Yield briefly so IDLE1 resets task_wdt and audio/network tasks stay responsive
+                vTaskDelay(pdMS_TO_TICKS(2));
                 if (mnState == ESP_MN_STATE_DETECTED) {
                     esp_mn_results_t* res = s_multinet->get_results(s_mnData);
                     int cmdId = (res && res->num > 0) ? res->command_id[0] : 0;

@@ -13,6 +13,14 @@
 #include "udp_audio_receiver.h"
 #include "lbra_audio_receiver.h"
 #include "display_ili9341.h"
+#include "arcade_games.h"
+#include "face_studio.h"
+#include "lovebot_ui.h"
+#include "sd_store.h"
+#include "telemetry_hub.h"
+#include "touch_xpt2046.h"
+#include "tone_store.h"
+#include "anim_player.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -22,9 +30,11 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -45,13 +55,14 @@ static void audioPipelineTask(void*) {
         nasha::audio_in::FrameStats stats;
         if (nasha::audio_in::readFrame(frame, 320, got, stats) == ESP_OK && got > 0) {
             nasha::wake::processMicFrame(frame, got, stats);
+            vTaskDelay(pdMS_TO_TICKS(1));
         } else {
             vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 }
 
-static void touchInputTask(void*) {
+[[maybe_unused]] static void touchInputTask(void*) {
     const gpio_num_t pins[3] = {NASHA_TOUCH_HAPPY, NASHA_TOUCH_ANGRY, NASHA_TOUCH_LOOK};
     for (int i = 0; i < 3; ++i) {
         gpio_config_t io = {};
@@ -90,6 +101,26 @@ static void touchInputTask(void*) {
 static std::string s_activeDeviceId;
 static volatile bool s_peerOnline = false;
 
+static bool isSleepTranscript(const char* rawText) {
+    if (!rawText || rawText[0] == '\0') return false;
+    std::string low;
+    low.reserve(std::strlen(rawText));
+    for (const char* p = rawText; *p != '\0'; ++p) {
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (std::isalnum(c) || c == ' ') {
+            low.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    size_t s = low.find_first_not_of(' ');
+    if (s == std::string::npos) return false;
+    size_t e = low.find_last_not_of(' ');
+    std::string norm = low.substr(s, e - s + 1);
+    return norm == "bye" || norm == "bye bye" || norm == "goodbye" ||
+           norm == "good bye" || norm == "bye nasha" || norm == "goodbye nasha" ||
+           norm == "stop listening" || norm == "go to sleep" ||
+           norm == "thats all" || norm == "see you" || norm == "see you later";
+}
+
 static void handleSerialLine(const std::string& rawLine) {
     size_t start = rawLine.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return;
@@ -104,14 +135,19 @@ static void handleSerialLine(const std::string& rawLine) {
         ESP_LOGI(TAG, "=== Nasha Serial Test Commands ===");
         ESP_LOGI(TAG, "  <any sentence>  -> Send text turn to Android app (AI + tools + Spotify + Kokoro TTS)");
         ESP_LOGI(TAG, "  status          -> Wi-Fi, Relay, Peer, Heap, PSRAM, Volume, Reminders, Chats");
+        ESP_LOGI(TAG, "  wifi [scan|clear|set <ssid> [pass]] -> Inspect, scan, reset, or set Wi-Fi");
         ESP_LOGI(TAG, "  pair            -> Issue a fresh 6-char pairing code on TFT (Nasha Relay)");
         ESP_LOGI(TAG, "  audiopair       -> Issue a fresh 6-char code for Cloudflare Audio Relay (LBRA)");
         ESP_LOGI(TAG, "  sync            -> Request reminders + chat history sync from phone");
+        ESP_LOGI(TAG, "  reminders       -> List synced reminders (ACTIVE / DONE)");
         ESP_LOGI(TAG, "  chime           -> Play speaker test chime on MAX98357A");
         ESP_LOGI(TAG, "  vol+ / vol-     -> Adjust volume +/-10%% (or + / -)");
         ESP_LOGI(TAG, "  mute / unmute   -> Toggle speaker mute");
         ESP_LOGI(TAG, "  stop / cancel   -> Cancel active reply / return to IDLE");
-        ESP_LOGI(TAG, "  mic             -> Show mic noise floor & wake diagnostics");
+        ESP_LOGI(TAG, "  mic             -> Show mic gain, VAD, noise floor, continuous mode & last cmd stats");
+        ESP_LOGI(TAG, "  gain <10-16>    -> Set INMP441 bit-shift gain (lower=louder, default 13)");
+        ESP_LOGI(TAG, "  vad <100-15000> -> Set VAD RMS threshold (default 650)");
+        ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening after replies");
         ESP_LOGI(TAG, "  disp idle|listen|think|speak|clear -> Preview TFT modes");
         return;
     }
@@ -154,6 +190,12 @@ static void handleSerialLine(const std::string& rawLine) {
         return;
     }
 
+    if (lower == "audiostart") {
+        nasha::lbra_audio::wakePolling();
+        ESP_LOGI(TAG, "Woke LBRA Cloudflare Audio Relay polling");
+        return;
+    }
+
     if (lower == "pair") {
         auto pairRes = nasha::relay::startPairing(CONFIG_NASHA_RELAY_HOST, deriveDefaultDeviceId(), CONFIG_NASHA_DEVICE_NAME);
         if (pairRes.ok) {
@@ -161,6 +203,23 @@ static void handleSerialLine(const std::string& rawLine) {
             nasha::display::showPairingCode(pairRes.pairingCode.c_str(), nasha::wifi::getIpAddress().c_str());
         } else {
             ESP_LOGW(TAG, "Pairing request failed");
+        }
+        return;
+    }
+
+    if (lower == "reminders") {
+        nasha::sync::dumpRemindersToLog();
+        return;
+    }
+
+    if (lower == "replies") {
+        auto nick = nasha::sync::getIdentity().userNickname;
+        nasha::sd::syncPredefinedReplies(nick);
+        auto list = nasha::sd::listPredefinedReplies(nick);
+        ESP_LOGI(TAG, "Predefined replies (SD=%d, /sdcard/replies, nickname='%s', count=%u):",
+                 nasha::sd::isMounted() ? 1 : 0, nick.c_str(), static_cast<unsigned>(list.size()));
+        for (const auto& r : list) {
+            ESP_LOGI(TAG, "  '%s' -> %s", r.trigger.c_str(), r.text.c_str());
         }
         return;
     }
@@ -179,6 +238,15 @@ static void handleSerialLine(const std::string& rawLine) {
     if (lower == "chime") {
         nasha::audio_out::playChime("LoveBot Chime");
         ESP_LOGI(TAG, "Played test chime");
+        return;
+    }
+
+    if (lower.rfind("vol ", 0) == 0) {
+        int pct = std::atoi(lower.c_str() + 4);
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        nasha::audio_out::setVolume(static_cast<float>(pct) / 100.0f);
+        ESP_LOGI(TAG, "Volume -> %d%%", pct);
         return;
     }
 
@@ -222,11 +290,187 @@ static void handleSerialLine(const std::string& rawLine) {
     if (lower == "mic") {
         auto d = nasha::wake::getDiagnostics();
         auto c = nasha::wake::getConfig();
-        ESP_LOGI(TAG, "Mic diag: noiseFloor=%.0f lastSpeech=%.0f lastRef=%.0f triggers=%lu echoSupp=%lu autoVad=%d",
-                 d.noiseFloorRms, d.lastSpeechRms, d.lastRefRms,
+        auto md = nasha::audio_in::getDiagnostics();
+        ESP_LOGI(TAG, "Mic diag: shift=%d vad=%.0f liveRMS=%.0f peak=%d clip=%d floor=%.0f ref=%.0f",
+                 nasha::audio_in::getGainShift(), nasha::audio_in::getVadThreshold(),
+                 md.lastFrameRms, md.lastFramePeak, md.lastFrameClipped ? 1 : 0,
+                 d.noiseFloorRms, d.lastRefRms);
+        ESP_LOGI(TAG, "Wake/Cont: state=%d triggers=%lu followUps=%lu echoSupp=%lu cont=%s | lastCmd=%lums rms=%.0f peak=%d gain=%.2fx",
+                 static_cast<int>(nasha::wake::getState()),
                  static_cast<unsigned long>(d.triggerCount),
+                 static_cast<unsigned long>(d.followUpCount),
                  static_cast<unsigned long>(d.echoSuppressedCount),
-                 c.autoTriggerOnVad ? 1 : 0);
+                 c.continuousListening ? "ON" : "OFF",
+                 static_cast<unsigned long>(md.lastCmdDurationMs),
+                 md.lastCmdRms, md.lastCmdPeak, md.lastCmdGain);
+        return;
+    }
+
+    if (lower.rfind("gain ", 0) == 0) {
+        int shift = std::atoi(lower.c_str() + 5);
+        nasha::audio_in::setGainShift(shift);
+        ESP_LOGI(TAG, "INMP441 gain shift -> %d (lower = louder)", nasha::audio_in::getGainShift());
+        return;
+    }
+
+    if (lower.rfind("vad ", 0) == 0) {
+        float thr = static_cast<float>(std::atof(lower.c_str() + 4));
+        nasha::audio_in::setVadThreshold(thr);
+        ESP_LOGI(TAG, "VAD RMS threshold -> %.0f", nasha::audio_in::getVadThreshold());
+        return;
+    }
+
+    if (lower.rfind("cont ", 0) == 0) {
+        std::string arg = lower.substr(5);
+        bool en = (arg == "on" || arg == "1" || arg == "true");
+        nasha::wake::setContinuousListening(en);
+        return;
+    }
+
+    if (lower == "ui" || lower.rfind("ui ", 0) == 0) {
+        std::string arg = (lower.size() > 3) ? lower.substr(3) : "";
+        if (arg.empty()) {
+            ESP_LOGI(TAG, "UI: %s", nasha::ui::getStatusJson().c_str());
+            ESP_LOGI(TAG, "CLI: ui home|menu|media|photos|gifs|wall <rain|galaxy|stars|hearts|ocean|flowers|snow|winter|summer|spring|sunset|autumn|aurora|firefly|cyber|sakura|nebula|default>|spotify|transfer|face|arcade [1-3]|planner [1-2]|device|env [1-2]|settings [1-4]|alerts|halo on|off|speed <50-200>|bright <25-100>|loop on|off|default");
+        } else if (arg == "home") nasha::ui::goHome();
+        else if (arg == "menu") nasha::ui::setScreen(nasha::ui::Screen::MAIN_MENU);
+        else if (arg == "media") nasha::ui::setScreen(nasha::ui::Screen::MEDIA_CENTRE);
+        else if (arg == "photos") nasha::ui::setScreen(nasha::ui::Screen::PHOTO_GALLERY);
+        else if (arg == "gifs") nasha::ui::setScreen(nasha::ui::Screen::GIF_GALLERY);
+        else if (arg == "wallpapers" || arg == "wall") nasha::ui::setScreen(nasha::ui::Screen::WALLPAPERS);
+        else if (arg.rfind("wall ", 0) == 0) {
+            if (!nasha::ui::setWallpaperByName(arg.substr(5).c_str())) {
+                ESP_LOGW(TAG, "Unknown wallpaper. Try: galaxy|stars|hearts|ocean|rain|flowers|default");
+            }
+        } else if (arg == "spotify" || arg == "music") nasha::ui::setScreen(nasha::ui::Screen::SPOTIFY);
+        else if (arg == "transfer") nasha::ui::setScreen(nasha::ui::Screen::TRANSFER);
+        else if (arg == "face") nasha::ui::setScreen(nasha::ui::Screen::FACE_STUDIO);
+        else if (arg.rfind("arcade", 0) == 0) {
+            int pg = (arg.size() > 7) ? std::max(0, std::atoi(arg.c_str() + 7) - 1) : 0;
+            nasha::ui::setScreen(nasha::ui::Screen::ARCADE, static_cast<uint8_t>(pg));
+        } else if (arg.rfind("planner", 0) == 0) {
+            int pg = (arg.size() > 8) ? std::max(0, std::atoi(arg.c_str() + 8) - 1) : 0;
+            nasha::ui::setScreen(nasha::ui::Screen::PLANNER, static_cast<uint8_t>(pg));
+        } else if (arg == "device") nasha::ui::setScreen(nasha::ui::Screen::DEVICE_CENTRE);
+        else if (arg.rfind("env", 0) == 0) {
+            int pg = (arg.size() > 4) ? std::max(0, std::atoi(arg.c_str() + 4) - 1) : 0;
+            nasha::ui::setScreen(nasha::ui::Screen::ENVIRONMENT, static_cast<uint8_t>(pg));
+        } else if (arg.rfind("settings", 0) == 0) {
+            int pg = (arg.size() > 9) ? std::max(0, std::atoi(arg.c_str() + 9) - 1) : 0;
+            nasha::ui::setScreen(nasha::ui::Screen::SETTINGS, static_cast<uint8_t>(pg));
+        } else if (arg == "alerts") nasha::ui::setScreen(nasha::ui::Screen::ALERTS);
+        else if (arg == "halo on") nasha::ui::setVisorHalo(true);
+        else if (arg == "halo off") nasha::ui::setVisorHalo(false);
+        else if (arg == "loop on") nasha::ui::setLoopAnim(true);
+        else if (arg == "loop off") nasha::ui::setLoopAnim(false);
+        else if (arg == "default") nasha::ui::restoreDefaultWallpaper();
+        else if (arg.rfind("speed ", 0) == 0) nasha::ui::setSpeedPct(static_cast<uint8_t>(std::atoi(arg.c_str() + 6)));
+        else if (arg.rfind("bright ", 0) == 0) nasha::ui::setBrightnessPct(static_cast<uint8_t>(std::atoi(arg.c_str() + 7)));
+        else ESP_LOGW(TAG, "Unknown ui arg: %s", arg.c_str());
+        nasha::display::requestRedraw();
+        return;
+    }
+
+    if (lower.rfind("game ", 0) == 0) {
+        std::string g = lower.substr(5);
+        if (g == "exit" || g == "quit") nasha::arcade::exitGame();
+        else if (g == "up" || g == "u") nasha::arcade::handleInput(nasha::arcade::Input::UP);
+        else if (g == "down" || g == "d") nasha::arcade::handleInput(nasha::arcade::Input::DOWN);
+        else if (g == "left" || g == "l") nasha::arcade::handleInput(nasha::arcade::Input::LEFT);
+        else if (g == "right" || g == "r") nasha::arcade::handleInput(nasha::arcade::Input::RIGHT);
+        else if (g == "ok" || g == "fire" || g == "act") nasha::arcade::handleInput(nasha::arcade::Input::ACTION);
+        else {
+            int id = std::atoi(g.c_str());
+            if (id >= 1 && id <= 14) nasha::arcade::launch(static_cast<nasha::arcade::GameId>(id));
+            else ESP_LOGW(TAG, "Use: game <1-14|exit|up|down|left|right|ok>");
+        }
+        nasha::display::requestRedraw();
+        return;
+    }
+
+    if (lower.rfind("face ", 0) == 0) {
+        std::string f = lower.substr(5);
+        if (f == "checkin") nasha::face_studio::dailyCheckIn();
+        else if (f == "water") nasha::face_studio::waterGarden();
+        else if (f == "pet") nasha::face_studio::petRobot();
+        ESP_LOGI(TAG, "Face Studio: %s", nasha::face_studio::getStatusJson().c_str());
+        nasha::display::requestRedraw();
+        return;
+    }
+
+    if (lower == "wifi" || lower.rfind("wifi ", 0) == 0) {
+        std::string arg = (line.size() > 5) ? line.substr(5) : "";
+        std::string argLow = (lower.size() > 5) ? lower.substr(5) : "";
+        if (argLow.empty() || argLow == "status") {
+            ESP_LOGI(TAG, "Wi-Fi: %s", nasha::wifi::getStatusJson().c_str());
+            ESP_LOGI(TAG, "CLI: wifi status | wifi scan | wifi set <ssid> [password] | wifi clear");
+        } else if (argLow == "scan") {
+            ESP_LOGI(TAG, "Wi-Fi scan: %s", nasha::wifi::scanNetworksJson().c_str());
+        } else if (argLow == "clear" || argLow == "reset") {
+            nasha::wifi::clearCredentials();
+            nasha::wifi::startSoftAp();
+            ESP_LOGI(TAG, "Cleared Wi-Fi credentials -> SoftAP Nasha_Setup_AP active (192.168.4.1)");
+        } else if (argLow.rfind("set ", 0) == 0) {
+            std::string rest = arg.substr(4);
+            size_t sp = rest.find(' ');
+            std::string ssid = (sp == std::string::npos) ? rest : rest.substr(0, sp);
+            std::string pass = (sp == std::string::npos) ? "" : rest.substr(sp + 1);
+            // If SSID uses quotes e.g. wifi set "vivo Y16" navanitha
+            if (!rest.empty() && rest.front() == '"') {
+                size_t closeQ = rest.find('"', 1);
+                if (closeQ != std::string::npos) {
+                    ssid = rest.substr(1, closeQ - 1);
+                    size_t after = rest.find_first_not_of(' ', closeQ + 1);
+                    pass = (after == std::string::npos) ? "" : rest.substr(after);
+                }
+            }
+            if (!ssid.empty()) {
+                ESP_LOGI(TAG, "Setting Wi-Fi SSID='%s' passLen=%u", ssid.c_str(), static_cast<unsigned>(pass.size()));
+                nasha::wifi::provisionAndConnect(ssid, pass);
+            } else {
+                ESP_LOGW(TAG, "Usage: wifi set \"<ssid>\" [password]");
+            }
+        } else {
+            ESP_LOGW(TAG, "Usage: wifi status | wifi scan | wifi set \"<ssid>\" [password] | wifi clear");
+        }
+        return;
+    }
+
+    if (lower == "sd retry") {
+        nasha::sd::retryMount();
+        return;
+    }
+
+    if (lower == "sd") {
+        auto info = nasha::sd::getSpaceInfo();
+        ESP_LOGI(TAG, "SD mounted=%d total=%lluMB used=%lluMB photos=%s gifs=%s",
+                 info.mounted ? 1 : 0,
+                 static_cast<unsigned long long>(info.totalBytes / (1024ULL * 1024ULL)),
+                 static_cast<unsigned long long>(info.usedBytes / (1024ULL * 1024ULL)),
+                 nasha::sd::buildListJson(false).c_str(),
+                 nasha::sd::buildListJson(true).c_str());
+        return;
+    }
+
+    if (lower == "touch raw") {
+        nasha::touch::logRawDiagnostic();
+        return;
+    }
+
+    if (lower == "touch cal") {
+        nasha::touch::startCalibrationWizard();
+        return;
+    }
+
+    if (lower.rfind("touch set ", 0) == 0) {
+        nasha::touch::Calibration c = nasha::touch::getCalibration();
+        int sw = 0, ix = 0, iy = 0;
+        if (std::sscanf(lower.c_str() + 10, "%d %d %d %d %d %d %d", &c.xMin, &c.xMax, &c.yMin, &c.yMax, &sw, &ix, &iy) == 7) {
+            c.swapXY = (sw != 0); c.invertX = (ix != 0); c.invertY = (iy != 0);
+            nasha::touch::setCalibration(c);
+        } else {
+            ESP_LOGW(TAG, "Usage: touch set <xmin> <xmax> <ymin> <ymax> <swap01> <invX01> <invY01>");
+        }
         return;
     }
 
@@ -272,24 +516,26 @@ static void handleSerialLine(const std::string& rawLine) {
 
 static void serialConsoleTask(void*) {
     std::string buf;
-    buf.reserve(192);
+    buf.reserve(256);
 
     usb_serial_jtag_driver_config_t usbCfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-    usbCfg.rx_buffer_size = 512;
+    usbCfg.rx_buffer_size = 4096;
     usbCfg.tx_buffer_size = 256;
     bool useUsbJtag = (usb_serial_jtag_driver_install(&usbCfg) == ESP_OK);
 
     ESP_LOGI(TAG, "Serial test console ready (%s)! Click inside idf_monitor, type 'help' or any sentence, and press Enter.",
              useUsbJtag ? "USB-Serial-JTAG" : "UART stdin");
-    uint8_t ch = 0;
+    uint8_t rx[256];
+    bool truncated = false;
+    static constexpr size_t kMaxSerialLine = 8192;
     while (true) {
         int got = 0;
         if (useUsbJtag) {
-            got = usb_serial_jtag_read_bytes(&ch, 1, pdMS_TO_TICKS(50));
+            got = usb_serial_jtag_read_bytes(rx, sizeof(rx), pdMS_TO_TICKS(50));
         } else {
             int c = std::getchar();
             if (c != EOF) {
-                ch = static_cast<uint8_t>(c);
+                rx[0] = static_cast<uint8_t>(c);
                 got = 1;
             } else {
                 vTaskDelay(pdMS_TO_TICKS(25));
@@ -297,15 +543,28 @@ static void serialConsoleTask(void*) {
         }
         if (got <= 0) continue;
 
-        if (ch == '\n' || ch == '\r') {
-            if (!buf.empty()) {
-                handleSerialLine(buf);
-                buf.clear();
+        for (int i = 0; i < got; ++i) {
+            uint8_t ch = rx[i];
+            if (ch == '\n' || ch == '\r') {
+                if (!buf.empty()) {
+                    if (truncated) {
+                        ESP_LOGW(TAG, "Serial line exceeded %u chars and was truncated!",
+                                 static_cast<unsigned>(kMaxSerialLine));
+                    }
+                    handleSerialLine(buf);
+                    buf.clear();
+                    if (buf.capacity() > 512) buf.shrink_to_fit();
+                    truncated = false;
+                }
+            } else if (ch == 0x08 || ch == 0x7F) { // backspace / delete
+                if (!buf.empty()) buf.pop_back();
+            } else if (ch >= 32 && ch < 127) {
+                if (buf.size() < kMaxSerialLine) {
+                    buf.push_back(static_cast<char>(ch));
+                } else {
+                    truncated = true;
+                }
             }
-        } else if (ch == 0x08 || ch == 0x7F) { // backspace / delete
-            if (!buf.empty()) buf.pop_back();
-        } else if (buf.size() < 240 && ch >= 32 && ch < 127) {
-            buf.push_back(static_cast<char>(ch));
         }
     }
 }
@@ -315,7 +574,7 @@ static void heartbeatTask(void*) {
         // Built-in WS ping_interval_sec=20 handles keepalive safely inside the WS task.
         // Only push device_status telemetry when idle so we never contend for ws-client lock during TTS!
         if (nasha::relay::isConnected() && s_peerOnline &&
-            !nasha::audio_out::isStreaming() && !nasha::audio_out::isPlaying()) {
+            !nasha::audio_out::isStreaming() && !nasha::audio_out::isTtsBusy()) {
             nasha::relay::sendControlJson(
                 nasha::sync::buildDeviceStatusJson(s_activeDeviceId, "idle")
             );
@@ -324,12 +583,158 @@ static void heartbeatTask(void*) {
     }
 }
 
+static std::atomic<bool> s_reminderAlarmActive{false};
+static std::atomic<bool> s_remStartPending{false};
+static portMUX_TYPE s_remAlarmMux = portMUX_INITIALIZER_UNLOCKED;
+static char s_remTitle[96] = "REMINDER";
+static char s_remTime[32] = "";
+static char s_remPreset[48] = "";
+static char s_remCustomId[48] = "";
+static int s_remVolOverride = -1;
+static int64_t s_remNextRingMs = 0;
+static bool s_remPulse = false;
+
+// Lightweight & non-blocking — safe to call from websocket_client task or reminderTickTask.
+// Actual display, audio, and cancel work runs on nasha_rem (6 KB stack) to avoid WS stack overflow.
+static void startReminderAlarm(const char* title, const char* timeStr,
+                               const char* presetOverride = nullptr,
+                               const char* customIdOverride = nullptr,
+                               int volOverride = -1) {
+    if (s_reminderAlarmActive.load()) {
+        return; // Ignore duplicate reminder_fired while alarm is already ringing
+    }
+    auto copyStr = [](char* dst, size_t cap, const char* src) {
+        size_t i = 0;
+        if (src) {
+            while (i + 1 < cap && src[i] != '\0') { dst[i] = src[i]; ++i; }
+        }
+        dst[i] = '\0';
+    };
+    portENTER_CRITICAL(&s_remAlarmMux);
+    copyStr(s_remTitle, sizeof(s_remTitle), (title && title[0]) ? title : "REMINDER");
+    copyStr(s_remTime, sizeof(s_remTime), timeStr);
+    copyStr(s_remPreset, sizeof(s_remPreset), presetOverride);
+    copyStr(s_remCustomId, sizeof(s_remCustomId), customIdOverride);
+    s_remVolOverride = volOverride;
+    s_remNextRingMs = 0;
+    s_remPulse = false;
+    portEXIT_CRITICAL(&s_remAlarmMux);
+
+    s_remStartPending.store(true);
+    s_reminderAlarmActive.store(true);
+}
+
+static void stopReminderAlarm(const char* reason) {
+    s_remStartPending.store(false);
+    if (!s_reminderAlarmActive.exchange(false) && !nasha::display::isReminderShowing()) {
+        return;
+    }
+    nasha::tone_store::stopPlayback();
+    nasha::audio_out::cancelAndClear();
+    nasha::ui::goHome();
+    nasha::display::showMode(nasha::display::Mode::IDLE);
+    nasha::display::requestRedraw();
+    ESP_LOGI(TAG, "Reminder alarm stopped (%s)", reason ? reason : "user");
+}
+
 static void reminderTickTask(void*) {
+    int64_t lastPulseMs = 0;
+    bool wasToneActive = false;
     while (true) {
+        if (s_remStartPending.exchange(false) && s_reminderAlarmActive.load()) {
+            char t[sizeof(s_remTitle)];
+            char tm[sizeof(s_remTime)];
+            char p[sizeof(s_remPreset)];
+            char c[sizeof(s_remCustomId)];
+            int v;
+            portENTER_CRITICAL(&s_remAlarmMux);
+            std::memcpy(t, s_remTitle, sizeof(t));
+            std::memcpy(tm, s_remTime, sizeof(tm));
+            std::memcpy(p, s_remPreset, sizeof(p));
+            std::memcpy(c, s_remCustomId, sizeof(c));
+            v = s_remVolOverride;
+            portEXIT_CRITICAL(&s_remAlarmMux);
+
+            std::string ignoreMsg;
+            nasha::anim::control("stop", ignoreMsg);
+            nasha::display::setAnimationActive(false);
+            nasha::display::setVideoActive(false);
+            nasha::wake::cancelActiveSession("reminder_alarm");
+            nasha::audio_out::cancelAndClear();
+            nasha::display::pauseActiveMusic();
+
+            nasha::display::showReminder(t, tm, false);
+            const auto& np = nasha::sync::getNotificationPrefs();
+            if (np.enabled && np.reminderAlerts) {
+                nasha::sync::playNotificationToneForCategory(
+                    "reminder",
+                    p[0] ? p : nullptr,
+                    c[0] ? c : nullptr,
+                    v
+                );
+            }
+            int64_t nowMs = esp_timer_get_time() / 1000LL;
+            lastPulseMs = nowMs;
+            s_remNextRingMs = nowMs + 700;
+            wasToneActive = nasha::audio_out::isToneGuardActive() || nasha::tone_store::isPlaying();
+            ESP_LOGI(TAG, "Reminder alarm started (looping): '%s' (%s)", t, tm);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            continue;
+        }
+
+        if (s_reminderAlarmActive.load()) {
+            int64_t nowMs = esp_timer_get_time() / 1000LL;
+            if (lastPulseMs == 0) lastPulseMs = nowMs;
+            bool playingNow = nasha::audio_out::isToneGuardActive() || nasha::tone_store::isPlaying();
+            if (wasToneActive && !playingNow) {
+                // Tone just finished — short alarm-clock pause before repeating
+                s_remNextRingMs = nowMs + 700;
+            }
+            wasToneActive = playingNow;
+
+            const auto& np = nasha::sync::getNotificationPrefs();
+            if (!playingNow && nowMs >= s_remNextRingMs && np.enabled && np.reminderAlerts) {
+                char p[sizeof(s_remPreset)];
+                char c[sizeof(s_remCustomId)];
+                int v;
+                portENTER_CRITICAL(&s_remAlarmMux);
+                std::memcpy(p, s_remPreset, sizeof(p));
+                std::memcpy(c, s_remCustomId, sizeof(c));
+                v = s_remVolOverride;
+                portEXIT_CRITICAL(&s_remAlarmMux);
+
+                nasha::sync::playNotificationToneForCategory(
+                    "reminder",
+                    p[0] ? p : nullptr,
+                    c[0] ? c : nullptr,
+                    v
+                );
+                // Guard against Silent/zero-volume spinning
+                s_remNextRingMs = nowMs + 1500;
+                wasToneActive = nasha::audio_out::isToneGuardActive() || nasha::tone_store::isPlaying();
+            }
+
+            if ((nowMs - lastPulseMs) >= 650) {
+                lastPulseMs = nowMs;
+                s_remPulse = !s_remPulse;
+                char t[sizeof(s_remTitle)];
+                char tm[sizeof(s_remTime)];
+                portENTER_CRITICAL(&s_remAlarmMux);
+                std::memcpy(t, s_remTitle, sizeof(t));
+                std::memcpy(tm, s_remTime, sizeof(tm));
+                portEXIT_CRITICAL(&s_remAlarmMux);
+                nasha::display::showReminder(t, tm, s_remPulse);
+            }
+            vTaskDelay(pdMS_TO_TICKS(150));
+            continue;
+        }
+        wasToneActive = false;
+        lastPulseMs = 0;
+
         std::string id, title, timeStr;
         if (nasha::sync::checkDueReminders(id, title, timeStr)) {
             ESP_LOGI(TAG, ">>> REMINDER DUE: %s (%s) <<<", title.c_str(), timeStr.c_str());
-            nasha::display::showReminder(title.c_str(), timeStr.c_str());
+            startReminderAlarm(title.c_str(), timeStr.c_str());
             if (nasha::relay::isConnected() && s_peerOnline) {
                 cJSON* root = cJSON_CreateObject();
                 cJSON_AddStringToObject(root, "type", "reminder_fired");
@@ -344,7 +749,7 @@ static void reminderTickTask(void*) {
                 cJSON_Delete(root);
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
@@ -363,6 +768,15 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(nasha::wake::init());
     nasha::sync::init();
     nasha::display::init();
+    nasha::face_studio::init();
+    nasha::hub::init();
+    nasha::touch::init();
+    nasha::sd::init();
+    nasha::tone_store::init();
+    nasha::anim::init();
+    nasha::anim::setRelayEventCallback([](const std::string& json) {
+        nasha::relay::sendControlJson(json);
+    });
     nasha::display::setBotName(nasha::sync::getIdentity().botName.c_str());
 
     const std::string ssid      = CONFIG_NASHA_WIFI_SSID;
@@ -436,14 +850,32 @@ extern "C" void app_main(void) {
                     s_peerOnline = false;
                     nasha::display::setStatusInfo(nasha::wifi::isConnected(), true, false, nasha::wifi::getIpAddress().c_str());
                 }
+            } else if (std::strcmp(t, "transcript") == 0) {
+                const cJSON* jText = cJSON_GetObjectItem(doc, "text");
+                if (cJSON_IsString(jText) && isSleepTranscript(jText->valuestring)) {
+                    nasha::wake::requestExitAfterPlayback();
+                }
             } else if (std::strcmp(t, "thinking") == 0) {
                 nasha::display::showMode(nasha::display::Mode::THINKING);
             } else if (std::strcmp(t, "tts_start") == 0) {
                 nasha::audio_out::startUtterance();
                 nasha::display::showMode(nasha::display::Mode::SPEAKING);
+            } else if (std::strcmp(t, "tts_ready") == 0) {
+                const cJSON* jUrl = cJSON_GetObjectItem(doc, "url");
+                const cJSON* jSid = cJSON_GetObjectItem(doc, "sessionId");
+                const cJSON* jCodec = cJSON_GetObjectItem(doc, "codec");
+                if (cJSON_IsString(jUrl) && jUrl->valuestring[0] != '\0') {
+                    nasha::display::showMode(nasha::display::Mode::SPEAKING);
+                    nasha::relay::downloadTtsClip(
+                        jUrl->valuestring,
+                        cJSON_IsString(jSid) ? jSid->valuestring : "",
+                        cJSON_IsString(jCodec) ? jCodec->valuestring : ""
+                    );
+                }
             } else if (std::strcmp(t, "tts_end") == 0) {
+                // Keep SPEAKING/TTS active until audio_out drains ring buffer + I2S DMA tail;
+                // wake_word will smoothly transition to continuous LISTENING (or IDLE on "bye").
                 nasha::audio_out::endUtterance();
-                nasha::display::showMode(nasha::display::Mode::IDLE);
             } else if (std::strcmp(t, "cancel") == 0) {
                 const cJSON* jSid = cJSON_GetObjectItem(doc, "sessionId");
                 const char* activeSid = nasha::wake::getActiveSessionId();
@@ -454,6 +886,19 @@ extern "C" void app_main(void) {
                 } else {
                     ESP_LOGI(TAG, "Ignoring stale cancel for session=%s (active=%s)", jSid->valuestring, activeSid);
                 }
+            } else if (std::strcmp(t, "anim_control") == 0) {
+                const cJSON* jAct = cJSON_GetObjectItem(doc, "action");
+                const cJSON* jNm = cJSON_GetObjectItem(doc, "name");
+                if (cJSON_IsString(jAct) && std::strcmp(jAct->valuestring, "set_name") == 0 && cJSON_IsString(jNm)) {
+                    nasha::anim::setPendingName(jNm->valuestring);
+                } else if (cJSON_IsString(jAct)) {
+                    std::string msg;
+                    nasha::anim::control(jAct->valuestring, msg);
+                } else {
+                    nasha::relay::sendControlJson(nasha::anim::buildStatusJson("status"));
+                }
+            } else if (nasha::hub::handleControlMessage(t, doc)) {
+                nasha::display::requestRedraw();
             } else {
                 std::string followUp;
                 if (nasha::sync::handleControlMessage(t, doc, followUp)) {
@@ -471,26 +916,56 @@ extern "C" void app_main(void) {
                         const char* act = cJSON_IsString(ja) ? ja->valuestring : "";
                         const cJSON* jTrack = cJSON_GetObjectItem(doc, "track");
                         const cJSON* jArtist = cJSON_GetObjectItem(doc, "artist");
+                        const cJSON* jAlbum = cJSON_GetObjectItem(doc, "album");
+                        const cJSON* jDur = cJSON_GetObjectItem(doc, "durationSec");
+                        const cJSON* jPos = cJSON_GetObjectItem(doc, "positionSec");
+                        const cJSON* jArt = cJSON_GetObjectItem(doc, "albumArtB64");
                         const char* trackStr = cJSON_IsString(jTrack) ? jTrack->valuestring : "";
                         const char* artistStr = cJSON_IsString(jArtist) ? jArtist->valuestring : "";
+                        const char* albumStr = cJSON_IsString(jAlbum) ? jAlbum->valuestring : "";
+                        uint32_t durSec = cJSON_IsNumber(jDur) ? static_cast<uint32_t>(jDur->valuedouble) : 0;
+                        uint32_t posSec = cJSON_IsNumber(jPos) ? static_cast<uint32_t>(jPos->valuedouble) : 0;
                         if (std::strcmp(act, "stop") == 0) {
-                            nasha::display::showMode(nasha::display::Mode::IDLE);
-                        } else if (std::strcmp(act, "pause") == 0) {
-                            if (trackStr[0] != '\0') {
-                                nasha::display::showNowPlaying(trackStr, "PAUSED");
-                            } else {
-                                nasha::display::showMode(nasha::display::Mode::IDLE);
+                            nasha::display::pauseActiveMusic();
+                        } else if (std::strcmp(act, "art") == 0) {
+                            if (nasha::display::hasActiveMusic() && cJSON_IsString(jArt) && jArt->valuestring[0] != '\0') {
+                                nasha::ui::queueAlbumArtJpegBase64(jArt->valuestring);
+                                nasha::display::requestRedraw();
                             }
+                        } else if (std::strcmp(act, "pause") == 0) {
+                            nasha::display::showNowPlaying(
+                                trackStr[0] ? trackStr : nullptr,
+                                artistStr[0] ? artistStr : nullptr,
+                                albumStr[0] ? albumStr : nullptr,
+                                /*paused=*/true,
+                                posSec,
+                                durSec
+                            );
                         } else if (std::strcmp(act, "duck") != 0 && trackStr[0] != '\0') {
-                            nasha::display::showNowPlaying(trackStr, artistStr);
+                            if (std::strcmp(act, "play") == 0 && !nasha::udp_audio::getStats().receiving) {
+                                nasha::lbra_audio::wakePolling();
+                            }
+                            nasha::display::showNowPlaying(
+                                trackStr,
+                                artistStr,
+                                albumStr,
+                                /*paused=*/false,
+                                posSec,
+                                durSec
+                            );
+                        }
+                        if (std::strcmp(act, "art") != 0 && cJSON_IsString(jArt) && jArt->valuestring[0] != '\0') {
+                            nasha::ui::queueAlbumArtJpegBase64(jArt->valuestring);
+                            nasha::display::requestRedraw();
                         }
                     }
                     if (followUp == "send_status") {
-                        if (!nasha::audio_out::isStreaming() && !nasha::audio_out::isPlaying()) {
-                            nasha::relay::sendControlJson(
-                                nasha::sync::buildDeviceStatusJson(s_activeDeviceId, "idle")
-                            );
-                        }
+                        const char* st = nasha::audio_out::isPlaying()
+                            ? "playing"
+                            : (nasha::audio_out::isStreaming() ? "streaming" : "idle");
+                        nasha::relay::sendControlJson(
+                            nasha::sync::buildDeviceStatusJson(s_activeDeviceId, st)
+                        );
                     } else if (followUp == "wifi_status") {
                         std::string raw = nasha::wifi::getStatusJson();
                         cJSON* ws = cJSON_Parse(raw.c_str());
@@ -503,6 +978,19 @@ extern "C" void app_main(void) {
                             }
                             cJSON_Delete(ws);
                         }
+                    } else if (followUp == "reminder_fired_alert") {
+                        const cJSON* jt = cJSON_GetObjectItem(doc, "title");
+                        const cJSON* jtm = cJSON_GetObjectItem(doc, "time");
+                        const cJSON* jPreset = cJSON_GetObjectItem(doc, "tonePreset");
+                        const cJSON* jCustom = cJSON_GetObjectItem(doc, "customToneId");
+                        const cJSON* jVol = cJSON_GetObjectItem(doc, "volume");
+                        startReminderAlarm(
+                            cJSON_IsString(jt) ? jt->valuestring : "REMINDER",
+                            cJSON_IsString(jtm) ? jtm->valuestring : "",
+                            cJSON_IsString(jPreset) ? jPreset->valuestring : nullptr,
+                            cJSON_IsString(jCustom) ? jCustom->valuestring : nullptr,
+                            cJSON_IsNumber(jVol) ? static_cast<int>(jVol->valuedouble + 0.5) : -1
+                        );
                     } else if (followUp == "reboot") {
                         vTaskDelay(pdMS_TO_TICKS(300));
                         esp_restart();
@@ -513,13 +1001,86 @@ extern "C" void app_main(void) {
         cJSON_Delete(doc);
     };
     cbs.onBinaryFrame = [](const uint8_t* data, size_t len) {
-        nasha::audio_out::handleBinaryFrame(data, len);
+        if (nasha::anim::isAnimPacket(data, len)) {
+            nasha::anim::handlePacket(data, len, /*fromRelay=*/true);
+        } else {
+            nasha::audio_out::handleBinaryFrame(data, len);
+        }
     };
 
     nasha::relay::startWebSocket(relayHost, deviceId, deviceToken, cbs);
-    xTaskCreatePinnedToCore(audioPipelineTask, "nasha_aud", 6144, nullptr, 4, nullptr, 1);
-    xTaskCreatePinnedToCore(touchInputTask, "nasha_tch", 4096, nullptr, 2, nullptr, 0);
-    xTaskCreatePinnedToCore(heartbeatTask, "nasha_hb", 4096, nullptr, 1, nullptr, 0);
-    xTaskCreatePinnedToCore(reminderTickTask, "nasha_rem", 4096, nullptr, 2, nullptr, 0);
-    xTaskCreatePinnedToCore(serialConsoleTask, "nasha_cli", 4096, nullptr, 1, nullptr, 0);
+    // Priority 3 (below nasha_play prio 5) + 8 KB stack for MultiNet6 CTC decoder bursts
+    xTaskCreatePinnedToCore(audioPipelineTask, "nasha_aud", 8192, nullptr, 3, nullptr, 1);
+    if constexpr (NASHA_ENABLE_TOUCH_PADS) {
+        xTaskCreatePinnedToCore(touchInputTask, "nasha_tch", 4096, nullptr, 2, nullptr, 0);
+    } else {
+        ESP_LOGI(TAG, "Touch pad GPIOs disabled (GPIO 1, 2, 3, 7)");
+    }
+    xTaskCreatePinnedToCore(heartbeatTask, "nasha_hb", 3584, nullptr, 1, nullptr, 0);
+    xTaskCreatePinnedToCore(reminderTickTask, "nasha_rem", 6144, nullptr, 2, nullptr, 0);
+    xTaskCreatePinnedToCore(serialConsoleTask, "nasha_cli", 4608, nullptr, 1, nullptr, 0);
+    xTaskCreatePinnedToCore([](void*) {
+        // Configure Touch Pad 1 (TTP223 on GPIO 42, active HIGH) as hard Home button — exits any task/game back to Home!
+        gpio_config_t hc = {};
+        hc.pin_bit_mask = (1ULL << NASHA_HOME_BTN_PIN);
+        hc.mode = GPIO_MODE_INPUT;
+        hc.pull_up_en = GPIO_PULLUP_DISABLE;
+        hc.pull_down_en = GPIO_PULLDOWN_ENABLE;
+        gpio_config(&hc);
+        int64_t activeSinceMs = 0;
+        int64_t lastHomeMs = 0;
+        bool homeFired = false;
+
+        while (true) {
+            int64_t nowMs = esp_timer_get_time() / 1000LL;
+            if (gpio_get_level(NASHA_HOME_BTN_PIN) == 1) {
+                if (activeSinceMs == 0) activeSinceMs = nowMs;
+                else if (!homeFired && (nowMs - activeSinceMs) >= 50 && (nowMs - lastHomeMs) >= 400) {
+                    homeFired = true;
+                    lastHomeMs = nowMs;
+                    // Hard HOME: terminate any active reminder alarm, animation, video, game, voice/TTS, or music overlay
+                    stopReminderAlarm("home_btn");
+                    std::string ignoreMsg;
+                    nasha::anim::control("stop", ignoreMsg);
+                    nasha::display::setAnimationActive(false);
+                    nasha::display::setVideoActive(false);
+                    nasha::arcade::exitGame();
+                    nasha::wake::cancelActiveSession("home_btn");
+                    nasha::audio_out::cancelAndClear();
+                    nasha::display::pauseActiveMusic();
+                    nasha::relay::sendControlJson("{\"type\":\"media_control\",\"action\":\"stop\"}");
+                    nasha::ui::goHome();
+                    nasha::display::showMode(nasha::display::Mode::IDLE);
+                    nasha::display::requestRedraw();
+                    ESP_LOGI("nasha_touch", "GPIO 42 HOME pressed -> terminated active tasks & returned Home");
+                }
+            } else {
+                activeSinceMs = 0;
+                homeFired = false;
+            }
+
+            nasha::touch::Event ev;
+            if (nasha::touch::pollEvent(ev)) {
+                if (nasha::display::isReminderShowing() || s_reminderAlarmActive.load()) {
+                    if (ev.type == nasha::touch::EventType::TAP &&
+                        ev.x >= 44 && ev.x <= 276 && ev.y >= 152 && ev.y <= 228) {
+                        stopReminderAlarm("tft_stop_btn");
+                    }
+                    continue;
+                }
+                switch (ev.type) {
+                    case nasha::touch::EventType::TAP:         nasha::ui::handleTap(ev.x, ev.y); break;
+                    case nasha::touch::EventType::SWIPE_UP:    nasha::ui::onSwipeUp(); break;
+                    case nasha::touch::EventType::SWIPE_DOWN:  nasha::ui::onSwipeDown(); break;
+                    case nasha::touch::EventType::SWIPE_LEFT:  nasha::ui::onSwipeLeft(); break;
+                    case nasha::touch::EventType::SWIPE_RIGHT: nasha::ui::onSwipeRight(); break;
+                    default: break;
+                }
+                ESP_LOGI("nasha_touch", "evt=%d screen=(%d,%d) raw=(%d,%d)",
+                         static_cast<int>(ev.type), ev.x, ev.y, ev.rawX, ev.rawY);
+                nasha::display::requestRedraw();
+            }
+            vTaskDelay(pdMS_TO_TICKS(15));
+        }
+    }, "nasha_tpol", 3072, nullptr, 2, nullptr, 0);
 }

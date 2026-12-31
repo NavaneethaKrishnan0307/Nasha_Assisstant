@@ -1,0 +1,3180 @@
+#include "lovebot_ui.h"
+#include "display_ili9341.h"
+#include "anim_player.h"
+#include "arcade_games.h"
+#include "audio_output.h"
+#include "face_studio.h"
+#include "lbra_audio_receiver.h"
+#include "relay_client.h"
+#include "sd_store.h"
+#include "sync_store.h"
+#include "telemetry_hub.h"
+#include "touch_xpt2046.h"
+#include "udp_audio_receiver.h"
+#include "wake_word.h"
+#include "wifi_manager.h"
+#include "cJSON.h"
+#include "esp_heap_caps.h"
+#include "esp_idf_version.h"
+#include "esp_jpeg_common.h"
+#include "esp_jpeg_dec.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_timer.h"
+#include "mbedtls/base64.h"
+#include "nvs.h"
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+namespace nasha::ui {
+
+static const char* TAG = "lovebot_ui";
+static const char* kNvsNs = "nasha_ui";
+
+// ============================================================
+// Cyber-Cute Palette + Drawing Primitives
+// ============================================================
+static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+static inline uint16_t be565(uint16_t c) { return static_cast<uint16_t>((c >> 8) | (c << 8)); }
+static inline uint16_t blend565(uint16_t dst, uint16_t src, uint8_t alpha) {
+    if (alpha == 0) return dst;
+    if (alpha == 255) return src;
+    uint32_t sr = (src >> 11) & 0x1F, sg = (src >> 5) & 0x3F, sb = src & 0x1F;
+    uint32_t dr = (dst >> 11) & 0x1F, dg = (dst >> 5) & 0x3F, db = dst & 0x1F;
+    uint32_t inv = 255U - alpha;
+    return static_cast<uint16_t>((((sr * alpha + dr * inv) / 255U) << 11) |
+                                 (((sg * alpha + dg * inv) / 255U) << 5) |
+                                 ((sb * alpha + db * inv) / 255U));
+}
+
+static const uint16_t kMidnight  = rgb565(18, 11, 36);
+static const uint16_t kPlumGlass = rgb565(36, 27, 66);
+static const uint16_t kLavender  = rgb565(183, 156, 237);
+static const uint16_t kPearl     = rgb565(244, 242, 248);
+static const uint16_t kCyan      = rgb565(91, 231, 255);
+static const uint16_t kViolet    = rgb565(167, 112, 255);
+static const uint16_t kRose      = rgb565(242, 155, 212);
+static const uint16_t kMint      = rgb565(93, 242, 194);
+static const uint16_t kAmber     = rgb565(255, 196, 86);
+static const uint16_t kRed       = rgb565(255, 92, 112);
+static const uint16_t kMutedText = rgb565(164, 152, 196);
+static const uint16_t kSpotGreen = rgb565(29, 185, 84);
+
+static const uint8_t kFont5x7[64][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00}, {0x14,0x7F,0x14,0x7F,0x14},
+    {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62}, {0x36,0x49,0x55,0x22,0x50}, {0x00,0x05,0x03,0x00,0x00},
+    {0x00,0x1C,0x22,0x41,0x00}, {0x00,0x41,0x22,0x1C,0x00}, {0x14,0x08,0x3E,0x08,0x14}, {0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x50,0x30,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00}, {0x20,0x10,0x08,0x04,0x02},
+    {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39}, {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00}, {0x00,0x56,0x36,0x00,0x00},
+    {0x08,0x14,0x22,0x41,0x00}, {0x14,0x14,0x14,0x14,0x14}, {0x00,0x41,0x22,0x14,0x08}, {0x02,0x01,0x51,0x09,0x06},
+    {0x32,0x49,0x79,0x41,0x3E}, {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01}, {0x3E,0x41,0x49,0x49,0x7A},
+    {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00}, {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41},
+    {0x7F,0x40,0x40,0x40,0x40}, {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46}, {0x46,0x49,0x49,0x49,0x31},
+    {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F}, {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F},
+    {0x63,0x14,0x08,0x14,0x63}, {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}, {0x00,0x7F,0x41,0x41,0x00},
+    {0x02,0x04,0x08,0x10,0x20}, {0x00,0x41,0x41,0x7F,0x00}, {0x04,0x02,0x01,0x02,0x04}, {0x40,0x40,0x40,0x40,0x40}
+};
+
+// State
+static Config s_cfg;
+static volatile Screen s_screen = Screen::HOME;
+static volatile uint8_t s_page = 0;
+static int s_gallerySel = 0;
+static bool s_confirmDelete = false;
+static bool s_mediaViewerOpen = false;
+static bool s_gifPlaying = true;
+static uint16_t* s_viewBuf = nullptr; // Dedicated PSRAM 320x240 buffer for full-screen Photo/GIF viewer
+static char s_loadedViewName[68] = "";
+// PSRAM thumbnail cache for 3x2 gallery grid (6 x 90 x 66 x 2 B ~= 71 KB)
+static constexpr int kThumbW = 90;
+static constexpr int kThumbH = 66;
+static constexpr int kThumbSlots = 6;
+static uint16_t* s_thumbBuf[kThumbSlots] = {};
+static char s_thumbName[kThumbSlots][68] = {};
+static bool s_thumbIsGif[kThumbSlots] = {};
+static bool s_thumbOk[kThumbSlots] = {};
+static uint8_t s_galleryPage = 0;
+
+static void invalidateThumbCache() {
+    for (int i = 0; i < kThumbSlots; ++i) {
+        s_thumbName[i][0] = '\0';
+        s_thumbOk[i] = false;
+    }
+}
+static int s_plannerSub = -1; // -1=calendar+list, 0..7=sublist/calendar view
+static int s_plannerSubPage = 0;
+static int s_fsSub = -1;      // -1=4-tile grid, 0=EVOLUTION, 1=GARDEN, 3=REWARDS
+static int s_settingsSub = -1;// -1=list, 0=WIFI, 1=BT, 4=AI, 5=WAKE, 11=RELAY, 12=STORAGE, 13=ABOUT
+static int s_dcSub = -1;      // -1=6-tile grid, 0=SYSTEM DETAILS
+static int s_alertsPage = 0;
+static int s_alertSel = -1;
+static bool s_sdCacheValid = false;
+static nasha::sd::SpaceInfo s_sdSpaceCache = {};
+static nasha::sd::FolderStats s_sdFolderCache[6] = {};
+static esp_err_t s_sdLastErr = ESP_OK;
+
+static void refreshSdStorageCache(bool retryFirst) {
+    if (retryFirst) {
+        s_sdLastErr = nasha::sd::retryMount();
+    }
+    s_sdSpaceCache = nasha::sd::getSpaceInfo();
+    static const char* kDirs[6] = {"photos", "gifs", "tones", "replies", "themes", "games"};
+    if (s_sdSpaceCache.mounted) {
+        s_sdLastErr = ESP_OK;
+        for (int i = 0; i < 6; ++i) {
+            s_sdFolderCache[i] = nasha::sd::getFolderStats(kDirs[i]);
+        }
+    } else {
+        for (int i = 0; i < 6; ++i) s_sdFolderCache[i] = {};
+    }
+    s_sdCacheValid = true;
+}
+static uint8_t s_sleepMin = 0; // 0=ALWAYS ON, 1/5/15 min (persisted in NVS)
+static int64_t s_lastInputMs = 0;
+struct WifiScanRow { char ssid[33]; int rssi; bool open; };
+static WifiScanRow s_wifiList[6] = {};
+static int s_wifiCount = 0;
+static bool s_wifiScanned = false;
+static char s_toastMsg[48] = "";
+static int64_t s_toastUntilMs = 0;
+
+struct Gfx;
+static void showToast(const char* msg, uint32_t durMs = 2400) {
+    if (!msg) return;
+    std::strncpy(s_toastMsg, msg, sizeof(s_toastMsg) - 1);
+    s_toastMsg[sizeof(s_toastMsg) - 1] = '\0';
+    s_toastUntilMs = (esp_timer_get_time() / 1000LL) + static_cast<int64_t>(durMs);
+}
+
+static void drawToast(const Gfx& g);
+
+static void saveSleepMin() {
+    nvs_handle_t h;
+    if (nvs_open(kNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "sleep_min", s_sleepMin);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void runWifiScanSync() {
+    s_wifiCount = 0;
+    s_wifiScanned = true;
+    std::string js = nasha::wifi::scanNetworksJson();
+    cJSON* root = cJSON_Parse(js.c_str());
+    const cJSON* arr = root ? (cJSON_IsArray(root) ? root : cJSON_GetObjectItem(root, "networks")) : nullptr;
+    if (cJSON_IsArray(arr)) {
+        int n = cJSON_GetArraySize(arr);
+        for (int i = 0; i < n && s_wifiCount < 6; ++i) {
+            const cJSON* o = cJSON_GetArrayItem(arr, i);
+            const cJSON* jsd = o ? cJSON_GetObjectItem(o, "ssid") : nullptr;
+            const cJSON* jrs = o ? cJSON_GetObjectItem(o, "rssi") : nullptr;
+            const cJSON* jau = o ? cJSON_GetObjectItem(o, "auth") : nullptr;
+            const cJSON* jop = o ? cJSON_GetObjectItem(o, "open") : nullptr;
+            if (!cJSON_IsString(jsd) || !jsd->valuestring[0]) continue;
+            std::strncpy(s_wifiList[s_wifiCount].ssid, jsd->valuestring, 32);
+            s_wifiList[s_wifiCount].ssid[32] = '\0';
+            s_wifiList[s_wifiCount].rssi = cJSON_IsNumber(jrs) ? jrs->valueint : -99;
+            s_wifiList[s_wifiCount].open = cJSON_IsTrue(jop) || (cJSON_IsString(jau) && std::strcmp(jau->valuestring, "OPEN") == 0);
+            s_wifiCount++;
+        }
+    }
+    if (root) cJSON_Delete(root);
+}
+
+static int daysInMonth(int year, int mon1to12) {
+    static const int kDays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (mon1to12 < 1 || mon1to12 > 12) return 30;
+    if (mon1to12 == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))) return 29;
+    return kDays[mon1to12 - 1];
+}
+
+static int firstWeekdayOfMonth(int year, int mon1to12) {
+    struct tm t0 = {};
+    t0.tm_year = year - 1900;
+    t0.tm_mon = mon1to12 - 1;
+    t0.tm_mday = 1;
+    t0.tm_hour = 12;
+    mktime(&t0);
+    return t0.tm_wday; // 0=Sun..6=Sat
+}
+static char s_txFile[48] = "";
+static uint32_t s_txDone = 0, s_txTotal = 0;
+static bool s_txActive = false, s_txOk = false;
+static uint16_t* s_sdWpBuf = nullptr; // Cached 320x240 photo wallpaper in PSRAM
+static uint16_t* s_albumArt = nullptr; // Real 118x118 BE RGB565 album art / YouTube thumbnail in PSRAM
+static bool s_hasAlbumArt = false;
+static int s_artTop = 0;
+static int s_artBot = 117;
+static char* s_pendingArtB64 = nullptr;
+static volatile bool s_hasPendingArt = false;
+static bool s_localPaused = false;
+static bool s_localEnded = false;
+static char s_loadedWpName[68] = "";
+static uint16_t s_gifFrameCount = 0;
+
+struct Gfx {
+    uint16_t* fb; int w; int h;
+    inline void px(int x, int y, uint16_t c) const {
+        if (x >= 0 && y >= 0 && x < w && y < h) fb[y * w + x] = be565(c);
+    }
+    inline void pxA(int x, int y, uint16_t c, uint8_t a) const {
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        fb[y * w + x] = be565(blend565(be565(fb[y * w + x]), c, a));
+    }
+    void fillRect(int x, int y, int rw, int rh, uint16_t c) const {
+        if (rw <= 0 || rh <= 0) return;
+        if (x < 0) { rw += x; x = 0; }
+        if (y < 0) { rh += y; y = 0; }
+        if (x + rw > w) rw = w - x;
+        if (y + rh > h) rh = h - y;
+        if (rw <= 0 || rh <= 0) return;
+        uint16_t be = be565(c);
+        for (int yy = y; yy < y + rh; ++yy) {
+            uint16_t* row = fb + yy * w + x;
+            for (int xx = 0; xx < rw; ++xx) row[xx] = be;
+        }
+    }
+    void fillRectA(int x, int y, int rw, int rh, uint16_t c, uint8_t a) const {
+        if (rw <= 0 || rh <= 0 || a == 0) return;
+        if (x < 0) { rw += x; x = 0; }
+        if (y < 0) { rh += y; y = 0; }
+        if (x + rw > w) rw = w - x;
+        if (y + rh > h) rh = h - y;
+        for (int yy = y; yy < y + rh; ++yy) for (int xx = x; xx < x + rw; ++xx) pxA(xx, yy, c, a);
+    }
+    void fillCircle(int cx, int cy, int r, uint16_t c, uint8_t a = 255) const {
+        int r2 = r * r;
+        for (int dy = -r; dy <= r; ++dy) for (int dx = -r; dx <= r; ++dx)
+            if (dx * dx + dy * dy <= r2) { if (a == 255) px(cx + dx, cy + dy, c); else pxA(cx + dx, cy + dy, c, a); }
+    }
+    void fillRoundRect(int x, int y, int rw, int rh, int r, uint16_t c, uint8_t a = 255) const {
+        if (rw <= 0 || rh <= 0 || a == 0) return;
+        if (r > rw / 2) r = rw / 2;
+        if (r > rh / 2) r = rh / 2;
+        for (int dy = 0; dy < rh; ++dy) {
+            int inset = 0;
+            if (dy < r) { int q = r - dy; inset = r - static_cast<int>(std::sqrt(static_cast<float>(r * r - q * q))); }
+            else if (dy >= rh - r) { int q = dy - (rh - r - 1); inset = r - static_cast<int>(std::sqrt(static_cast<float>(r * r - q * q))); }
+            if (a == 255) fillRect(x + inset, y + dy, rw - inset * 2, 1, c);
+            else fillRectA(x + inset, y + dy, rw - inset * 2, 1, c, a);
+        }
+    }
+    void strokeRoundRect(int x, int y, int rw, int rh, int r, uint16_t c, uint8_t a = 255) const {
+        if (rw <= 2 || rh <= 2) return;
+        if (r > rw / 2) r = rw / 2;
+        if (r > rh / 2) r = rh / 2;
+        for (int xx = x + r; xx < x + rw - r; ++xx) { pxA(xx, y, c, a); pxA(xx, y + rh - 1, c, a); }
+        for (int yy = y + r; yy < y + rh - r; ++yy) { pxA(x, yy, c, a); pxA(x + rw - 1, yy, c, a); }
+        for (int i = 0; i <= r; ++i) {
+            int j = static_cast<int>(std::sqrt(static_cast<float>(r * r - i * i)));
+            pxA(x + r - i, y + r - j, c, a); pxA(x + r - j, y + r - i, c, a);
+            pxA(x + rw - 1 - r + i, y + r - j, c, a); pxA(x + rw - 1 - r + j, y + r - i, c, a);
+            pxA(x + r - i, y + rh - 1 - r + j, c, a); pxA(x + r - j, y + rh - 1 - r + i, c, a);
+            pxA(x + rw - 1 - r + i, y + rh - 1 - r + j, c, a); pxA(x + rw - 1 - r + j, y + rh - 1 - r + i, c, a);
+        }
+    }
+    void card(int x, int y, int rw, int rh, int r, bool sel = false) const {
+        fillRoundRect(x, y, rw, rh, r, kPlumGlass, 185);
+        strokeRoundRect(x, y, rw, rh, r, sel ? kCyan : kLavender, sel ? 255 : 140);
+        if (sel) strokeRoundRect(x - 1, y - 1, rw + 2, rh + 2, r + 1, kViolet, 160);
+    }
+    void drawChar(int x, int y, char ch, uint16_t c, int sc) const {
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
+        if (ch < 32 || ch > 95) ch = '?';
+        const uint8_t* col = kFont5x7[ch - 32];
+        for (int cx = 0; cx < 5; ++cx)
+            for (int cy = 0; cy < 7; ++cy)
+                if (col[cx] & (1U << cy)) fillRect(x + cx * sc, y + cy * sc, sc, sc, c);
+    }
+    void text(int x, int y, const char* s, uint16_t c, int sc = 1, int maxW = 310) const {
+        if (!s) return;
+        int cur = x;
+        for (const char* p = s; *p && (cur - x + 5 * sc) <= maxW; ++p) { drawChar(cur, y, *p, c, sc); cur += 6 * sc; }
+    }
+    void textC(int cx, int y, const char* s, uint16_t c, int sc = 1, int maxW = 310) const {
+        if (!s || !s[0]) return;
+        int n = static_cast<int>(std::strlen(s));
+        int mc = std::max(1, maxW / (6 * sc));
+        if (n > mc) n = mc;
+        text(cx - (n * 6 * sc - sc) / 2, y, s, c, sc, maxW);
+    }
+    void textWrapped(int x, int y, const char* s, uint16_t c, int sc, int maxW, int maxLines, int lineStep) const {
+        if (!s || !s[0] || maxLines <= 0) return;
+        int maxCols = std::max(4, std::min(30, maxW / (6 * sc)));
+        const char* p = s;
+        for (int line = 0; line < maxLines && *p; ++line) {
+            while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+            if (!*p) break;
+            int len = 0, lastSpace = -1;
+            while (p[len] && p[len] != '\n' && len < maxCols) {
+                if (p[len] == ' ') lastSpace = len;
+                ++len;
+            }
+            bool hasMore = (p[len] != '\0');
+            int take = (hasMore && p[len] != '\n' && p[len] != ' ' && lastSpace > 0 && line < maxLines - 1)
+                ? lastSpace : len;
+            char buf[32];
+            std::memcpy(buf, p, static_cast<size_t>(take));
+            buf[take] = '\0';
+            while (take > 0 && buf[take - 1] == ' ') buf[--take] = '\0';
+            p += take;
+            if (*p == '\n') ++p;
+            const char* peek = p;
+            while (*peek == ' ' || *peek == '\t' || *peek == '\r' || *peek == '\n') ++peek;
+            if (line == maxLines - 1 && *peek && maxCols >= 3) {
+                int l = static_cast<int>(std::strlen(buf));
+                if (l > maxCols - 3) l = maxCols - 3;
+                buf[l] = '.'; buf[l + 1] = '.'; buf[l + 2] = '.'; buf[l + 3] = '\0';
+            }
+            text(x, y + line * lineStep, buf, c, sc, maxW);
+        }
+    }
+    void heart(int cx, int cy, int r, uint16_t c, uint8_t a = 220) const {
+        fillCircle(cx - r / 2, cy - r / 3, r / 2 + 1, c, a);
+        fillCircle(cx + r / 2, cy - r / 3, r / 2 + 1, c, a);
+        for (int row = 0; row <= r; ++row) fillRectA(cx - (r - row), cy + row - 1, (r - row) * 2 + 1, 1, c, a);
+    }
+    void wifi(int x, int y, bool wifiOk, int rssi = -55, bool internetOk = true) const {
+        // Real 3-arc signal strength indicator + amber '!' when disconnected / no internet
+        int bars = 0;
+        if (wifiOk) {
+            if (rssi >= -62) bars = 3;
+            else if (rssi >= -74) bars = 2;
+            else if (rssi >= -84) bars = 1;
+            else bars = 0;
+        }
+        uint16_t dim = rgb565(92, 82, 122);
+        uint16_t lit = (wifiOk && internetOk) ? kCyan : (wifiOk ? kAmber : dim);
+        int cx = x + 6, cy = y + 9;
+        fillCircle(cx, cy, 1, bars >= 0 && wifiOk ? lit : dim);
+        // Arc 1 (inner)
+        uint16_t c1 = (bars >= 1) ? lit : dim;
+        for (int dx = -3; dx <= 3; ++dx) { int dy = (dx * dx) / 6; px(cx + dx, cy - 3 + dy, c1); }
+        // Arc 2 (mid)
+        uint16_t c2 = (bars >= 2) ? lit : dim;
+        for (int dx = -5; dx <= 5; ++dx) { int dy = (dx * dx) / 9; px(cx + dx, cy - 6 + dy, c2); }
+        // Arc 3 (outer)
+        uint16_t c3 = (bars >= 3) ? lit : dim;
+        for (int dx = -7; dx <= 7; ++dx) { int dy = (dx * dx) / 12; px(cx + dx, cy - 9 + dy, c3); }
+        // '!' badge when no Wi-Fi or no internet (relay offline)
+        if (!wifiOk || !internetOk) {
+            fillRect(x + 14, y + 1, 2, 5, kAmber);
+            fillRect(x + 14, y + 8, 2, 2, kAmber);
+        }
+    }
+    void homeIcon(int cx, int cy, bool act) const {
+        if (act) fillCircle(cx, cy, 12, kCyan, 70);
+        fillCircle(cx, cy, 10, act ? kCyan : kLavender, act ? 255 : 190);
+        fillRect(cx - 4, cy, 9, 5, kMidnight);
+        for (int i = 0; i < 5; ++i) fillRect(cx - i, cy - 4 + i, i * 2 + 1, 1, kMidnight);
+        fillRect(cx - 1, cy + 2, 3, 3, act ? kCyan : kLavender);
+    }
+};
+
+// ============================================================
+// NVS Persistence
+// ============================================================
+static void saveConfig() {
+    nvs_handle_t h;
+    if (nvs_open(kNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "wp", static_cast<uint8_t>(s_cfg.wallpaper));
+    nvs_set_str(h, "wp_nm", s_cfg.sdWallpaperName);
+    nvs_set_u8(h, "p_wp", static_cast<uint8_t>(s_cfg.prevWallpaper));
+    nvs_set_str(h, "p_nm", s_cfg.prevSdWallpaperName);
+    nvs_set_u8(h, "spd", s_cfg.speedPct);
+    nvs_set_u8(h, "brt", s_cfg.brightnessPct);
+    nvs_set_u8(h, "loop", s_cfg.loopAnim ? 1 : 0);
+    nvs_set_u8(h, "halo", s_cfg.visorHalo ? 1 : 0);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void init() {
+    nvs_handle_t h;
+    if (nvs_open(kNvsNs, NVS_READONLY, &h) == ESP_OK) {
+        uint8_t v = 0;
+        if (nvs_get_u8(h, "wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::SD_GIF)) {
+            s_cfg.wallpaper = static_cast<Wallpaper>(v);
+        }
+        size_t len = sizeof(s_cfg.sdWallpaperName);
+        nvs_get_str(h, "wp_nm", s_cfg.sdWallpaperName, &len);
+        if (nvs_get_u8(h, "p_wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::SD_GIF)) {
+            s_cfg.prevWallpaper = static_cast<Wallpaper>(v);
+        }
+        size_t plen = sizeof(s_cfg.prevSdWallpaperName);
+        nvs_get_str(h, "p_nm", s_cfg.prevSdWallpaperName, &plen);
+        if (nvs_get_u8(h, "spd", &v) == ESP_OK && v >= 50 && v <= 200) s_cfg.speedPct = v;
+        if (nvs_get_u8(h, "brt", &v) == ESP_OK && v >= 25 && v <= 100) s_cfg.brightnessPct = v;
+        if (nvs_get_u8(h, "loop", &v) == ESP_OK) s_cfg.loopAnim = (v != 0);
+        if (nvs_get_u8(h, "halo", &v) == ESP_OK) s_cfg.visorHalo = (v != 0);
+        if (nvs_get_u8(h, "sleep_min", &v) == ESP_OK) s_sleepMin = v;
+        nvs_close(h);
+    }
+    nasha::arcade::init();
+    ESP_LOGI(TAG, "LoveBot 2.4\" UI ready: wp=%s speed=%u%% bright=%u%% halo=%d",
+             getWallpaperName(s_cfg.wallpaper), s_cfg.speedPct, s_cfg.brightnessPct, s_cfg.visorHalo ? 1 : 0);
+}
+
+static void sendRelayCtrl(const char* type, const char* key = nullptr, const char* val = nullptr) {
+    if (!nasha::relay::isConnected()) return;
+    cJSON* r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "type", type);
+    if (key && val) cJSON_AddStringToObject(r, key, val);
+    char* p = cJSON_PrintUnformatted(r);
+    if (p) { nasha::relay::sendControlJson(p); cJSON_free(p); }
+    cJSON_Delete(r);
+}
+
+// ============================================================
+// Names, Getters, Navigation
+// ============================================================
+const char* getWallpaperName(Wallpaper wp) {
+    switch (wp) {
+        case Wallpaper::DEFAULT_LOVEBOT: return "Default";
+        case Wallpaper::GALAXY:          return "Galaxy";
+        case Wallpaper::STARS:           return "Stars";
+        case Wallpaper::HEARTS:          return "Hearts";
+        case Wallpaper::OCEAN:           return "Ocean";
+        case Wallpaper::RAIN:            return "Rain";
+        case Wallpaper::FLOWERS:         return "Flowers";
+        case Wallpaper::SNOW:            return "Snow";
+        case Wallpaper::WINTER:          return "Winter";
+        case Wallpaper::SUMMER:          return "Summer";
+        case Wallpaper::SPRING:          return "Spring";
+        case Wallpaper::SUNSET:          return "Sunset";
+        case Wallpaper::AUTUMN:          return "Autumn";
+        case Wallpaper::AURORA:          return "Aurora";
+        case Wallpaper::FIREFLIES:       return "Firefly";
+        case Wallpaper::CYBER:           return "Cyber";
+        case Wallpaper::SAKURA:          return "Sakura";
+        case Wallpaper::NEBULA:          return "Nebula";
+        case Wallpaper::SD_PHOTO:        return "SD Photo";
+        case Wallpaper::SD_GIF:          return "SD GIF";
+    }
+    return "Rain";
+}
+
+const char* getScreenName(Screen s) {
+    switch (s) {
+        case Screen::HOME:          return "Home";
+        case Screen::MAIN_MENU:     return "Main Menu";
+        case Screen::MEDIA_CENTRE:  return "Media Centre";
+        case Screen::PHOTO_GALLERY: return "Photos";
+        case Screen::GIF_GALLERY:   return "GIFs";
+        case Screen::WALLPAPERS:    return "Wallpapers";
+        case Screen::SPOTIFY:       return "Spotify";
+        case Screen::TRANSFER:      return "Transfer";
+        case Screen::FACE_STUDIO:   return "Face Studio";
+        case Screen::ARCADE:        return "Arcade";
+        case Screen::PLANNER:       return "Planner";
+        case Screen::DEVICE_CENTRE: return "Device Centre";
+        case Screen::ENVIRONMENT:   return "Environment";
+        case Screen::SETTINGS:      return "Settings";
+        case Screen::ALERTS:        return "Alerts";
+    }
+    return "Home";
+}
+
+static uint8_t maxPageFor(Screen s) {
+    switch (s) {
+        case Screen::ARCADE:      return 2;
+        case Screen::WALLPAPERS:  return 2;
+        case Screen::ENVIRONMENT: return 1;
+        case Screen::SETTINGS:    return 3;
+        case Screen::PLANNER:     return 1;
+        default:                  return 0;
+    }
+}
+
+Screen getScreen() { return s_screen; }
+uint8_t getPage() { return s_page; }
+const Config& getConfig() { return s_cfg; }
+
+void setScreen(Screen s, uint8_t page) {
+    s_screen = s;
+    uint8_t mp = maxPageFor(s);
+    s_page = (page > mp) ? mp : page;
+    s_confirmDelete = false;
+    s_mediaViewerOpen = false;
+    s_gifPlaying = true;
+    s_loadedViewName[0] = '\0';
+    if (s == Screen::PHOTO_GALLERY || s == Screen::GIF_GALLERY) {
+        s_galleryPage = 0;
+        invalidateThumbCache();
+    }
+    if (s != Screen::PLANNER) { s_plannerSub = -1; s_plannerSubPage = 0; }
+    if (s != Screen::FACE_STUDIO) s_fsSub = -1;
+    if (s != Screen::SETTINGS) s_settingsSub = -1;
+    if (s != Screen::DEVICE_CENTRE) s_dcSub = -1;
+    if (s != Screen::ALERTS) { s_alertSel = -1; s_alertsPage = 0; }
+}
+
+void goHome() {
+    if (nasha::arcade::isActive()) nasha::arcade::exitGame();
+    setScreen(Screen::HOME, 0);
+}
+
+void goBack() {
+    if (nasha::arcade::isActive()) { nasha::arcade::exitGame(); return; }
+    if (s_screen == Screen::PLANNER && s_plannerSub >= 0) { s_plannerSub = -1; s_plannerSubPage = 0; return; }
+    if (s_screen == Screen::FACE_STUDIO && s_fsSub >= 0) { s_fsSub = -1; return; }
+    if (s_screen == Screen::SETTINGS && s_settingsSub >= 0) { s_settingsSub = -1; return; }
+    if (s_screen == Screen::DEVICE_CENTRE && s_dcSub >= 0) { s_dcSub = -1; return; }
+    if (s_screen == Screen::ALERTS && s_alertSel >= 0) { s_alertSel = -1; return; }
+    if ((s_screen == Screen::PHOTO_GALLERY || s_screen == Screen::GIF_GALLERY) && s_mediaViewerOpen) {
+        s_mediaViewerOpen = false;
+        s_confirmDelete = false;
+        s_loadedViewName[0] = '\0';
+        return;
+    }
+    switch (s_screen) {
+        case Screen::PHOTO_GALLERY:
+        case Screen::GIF_GALLERY:
+        case Screen::WALLPAPERS:
+        case Screen::SPOTIFY:
+        case Screen::TRANSFER:
+            setScreen(Screen::MEDIA_CENTRE, 0); break;
+        case Screen::MAIN_MENU:
+        case Screen::ALERTS:
+        case Screen::HOME:
+            setScreen(Screen::HOME, 0); break;
+        default:
+            setScreen(Screen::MAIN_MENU, 0); break;
+    }
+}
+
+void nextPage() { uint8_t mp = maxPageFor(s_screen); if (mp > 0) s_page = (s_page + 1) % (mp + 1); }
+void prevPage() { uint8_t mp = maxPageFor(s_screen); if (mp > 0) s_page = (s_page == 0) ? mp : (s_page - 1); }
+
+void onSwipeUp()    { if (nasha::arcade::isActive()) nasha::arcade::handleInput(nasha::arcade::Input::UP); else setScreen(Screen::ARCADE, 0); }
+void onSwipeDown()  { if (nasha::arcade::isActive()) nasha::arcade::handleInput(nasha::arcade::Input::DOWN); else setScreen(Screen::ALERTS, 0); }
+
+void onSwipeLeft() {
+    if (nasha::arcade::isActive()) { nasha::arcade::handleInput(nasha::arcade::Input::LEFT); return; }
+    if ((s_screen == Screen::PHOTO_GALLERY || s_screen == Screen::GIF_GALLERY) && s_mediaViewerOpen) {
+        auto list = nasha::sd::listMedia(s_screen == Screen::GIF_GALLERY);
+        if (!list.empty()) {
+            s_gallerySel = (s_gallerySel <= 0) ? (static_cast<int>(list.size()) - 1) : (s_gallerySel - 1);
+            s_loadedViewName[0] = '\0';
+            s_confirmDelete = false;
+        }
+        return;
+    }
+    if (s_screen == Screen::ALERTS && s_alertSel < 0) {
+        auto alerts = nasha::hub::getAlerts();
+        int pages = std::max(1, static_cast<int>((alerts.size() + 3) / 4));
+        if (pages > 1) { s_alertsPage = (s_alertsPage == 0) ? pages - 1 : s_alertsPage - 1; return; }
+    }
+    // evt=4 -> Main Menu (from Home) / previous page or back (inside sub-screens)
+    if (s_screen == Screen::HOME) { setScreen(Screen::MAIN_MENU, 0); return; }
+    if (maxPageFor(s_screen) > 0 && s_page > 0) { s_page = static_cast<uint8_t>(s_page - 1); return; }
+    goBack();
+}
+
+void onSwipeRight() {
+    if (nasha::arcade::isActive()) { nasha::arcade::handleInput(nasha::arcade::Input::RIGHT); return; }
+    if ((s_screen == Screen::PHOTO_GALLERY || s_screen == Screen::GIF_GALLERY) && s_mediaViewerOpen) {
+        auto list = nasha::sd::listMedia(s_screen == Screen::GIF_GALLERY);
+        if (!list.empty()) {
+            s_gallerySel = (s_gallerySel + 1) % static_cast<int>(list.size());
+            s_loadedViewName[0] = '\0';
+            s_confirmDelete = false;
+        }
+        return;
+    }
+    if (s_screen == Screen::ALERTS && s_alertSel < 0) {
+        auto alerts = nasha::hub::getAlerts();
+        int pages = std::max(1, static_cast<int>((alerts.size() + 3) / 4));
+        if (pages > 1) { s_alertsPage = (s_alertsPage + 1) % pages; return; }
+    }
+    // evt=5 -> YouTube Music (from Home) / next page or next app (inside sub-screens)
+    if (s_screen == Screen::HOME) { setScreen(Screen::SPOTIFY, 0); return; }
+    uint8_t mp = maxPageFor(s_screen);
+    if (mp > 0 && s_page < mp) { s_page = static_cast<uint8_t>(s_page + 1); return; }
+    switch (s_screen) {
+        case Screen::FACE_STUDIO:   setScreen(Screen::ARCADE, 0); break;
+        case Screen::ARCADE:        setScreen(Screen::MEDIA_CENTRE, 0); break;
+        case Screen::MEDIA_CENTRE:  setScreen(Screen::PLANNER, 0); break;
+        case Screen::PLANNER:       setScreen(Screen::DEVICE_CENTRE, 0); break;
+        case Screen::DEVICE_CENTRE: setScreen(Screen::ENVIRONMENT, 0); break;
+        case Screen::ENVIRONMENT:   setScreen(Screen::SETTINGS, 0); break;
+        case Screen::SETTINGS:      setScreen(Screen::FACE_STUDIO, 0); break;
+        case Screen::PHOTO_GALLERY: setScreen(Screen::GIF_GALLERY, 0); break;
+        case Screen::GIF_GALLERY:   setScreen(Screen::WALLPAPERS, 0); break;
+        case Screen::WALLPAPERS:    setScreen(Screen::SPOTIFY, 0); break;
+        case Screen::SPOTIFY:       setScreen(Screen::TRANSFER, 0); break;
+        case Screen::TRANSFER:      setScreen(Screen::PHOTO_GALLERY, 0); break;
+        default: goHome(); break;
+    }
+}
+
+static void computeAlbumArtBounds() {
+    s_artTop = 0;
+    s_artBot = 117;
+    if (!s_albumArt) return;
+
+    auto readRgb = [&](int x, int y, int& r, int& g, int& b) {
+        uint16_t be = s_albumArt[y * 118 + x];
+        uint16_t p = static_cast<uint16_t>((be >> 8) | (be << 8));
+        r = ((p >> 11) & 0x1F) * 255 / 31;
+        g = ((p >> 5) & 0x3F) * 255 / 63;
+        b = (p & 0x1F) * 255 / 31;
+    };
+
+    auto rowIsFlatBar = [&](int y, int refR, int refG, int refB) -> bool {
+        int sumDiff = 0;
+        int maxDiff = 0;
+        for (int x = 0; x < 118; ++x) {
+            int r, g, b;
+            readRgb(x, y, r, g, b);
+            int dr = r - refR; if (dr < 0) dr = -dr;
+            int dg = g - refG; if (dg < 0) dg = -dg;
+            int db = b - refB; if (db < 0) db = -db;
+            int d = dr + dg + db;
+            sumDiff += d;
+            if (d > maxDiff) maxDiff = d;
+        }
+        // Tolerates subtle JPEG ringing on flat letterbox bars while preserving real artwork rows
+        return (sumDiff / 118) <= 18 && maxDiff <= 60;
+    };
+
+    int r0, g0, b0, r1, g1, b1;
+    readRgb(59, 0, r0, g0, b0);
+    readRgb(59, 117, r1, g1, b1);
+    if (!rowIsFlatBar(0, r0, g0, b0) || !rowIsFlatBar(117, r1, g1, b1)) {
+        return; // Full square cover with real edge pixels
+    }
+
+    int top = 0;
+    while (top < 36 && rowIsFlatBar(top, r0, g0, b0)) ++top;
+    int bot = 117;
+    while (bot > 81 && rowIsFlatBar(bot, r1, g1, b1)) --bot;
+
+    int topPad = top;
+    int botPad = 117 - bot;
+    int diff = topPad - botPad;
+    if (diff < 0) diff = -diff;
+    if (topPad >= 6 && botPad >= 6 && diff <= 8) {
+        int pad = (topPad < botPad ? topPad : botPad) + 1; // +1 px trims JPEG transition fringe
+        int h = 118 - pad * 2;
+        if (h >= 54) {
+            s_artTop = pad;
+            s_artBot = 117 - pad;
+        }
+    }
+}
+
+void setAlbumArtRgb565(const uint16_t* pixels118Be) {
+    if (!pixels118Be) { s_hasAlbumArt = false; s_artTop = 0; s_artBot = 117; return; }
+    if (!s_albumArt) {
+        s_albumArt = static_cast<uint16_t*>(heap_caps_malloc(118U * 118U * 2U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+    if (!s_albumArt) return;
+    std::memcpy(s_albumArt, pixels118Be, 118U * 118U * 2U);
+    computeAlbumArtBounds();
+    s_hasAlbumArt = true;
+}
+
+bool hasAlbumArt() {
+    return s_hasAlbumArt && s_albumArt != nullptr;
+}
+
+void setMusicEndedLocal(bool ended) {
+    s_localEnded = ended;
+}
+
+bool isMusicEndedLocal() {
+    return s_localEnded;
+}
+
+void clearAlbumArt() {
+    s_hasAlbumArt = false;
+    s_hasPendingArt = false;
+    s_artTop = 0;
+    s_artBot = 117;
+}
+
+void queueAlbumArtJpegBase64(const char* b64) {
+    if (!b64 || b64[0] == '\0') return;
+    size_t len = std::strlen(b64);
+    if (len < 16 || len > 16000) {
+        ESP_LOGW(TAG, "Relay album art base64 rejected (len=%u)", static_cast<unsigned>(len));
+        return;
+    }
+    if (!s_pendingArtB64) {
+        s_pendingArtB64 = static_cast<char*>(heap_caps_malloc(16004, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+    if (!s_pendingArtB64) return;
+    std::memcpy(s_pendingArtB64, b64, len + 1);
+    s_hasPendingArt = true;
+}
+
+bool processPendingAlbumArt() {
+    if (!s_hasPendingArt || !s_pendingArtB64) return false;
+    s_hasPendingArt = false;
+    return setAlbumArtJpegBase64(s_pendingArtB64);
+}
+
+bool setAlbumArtJpegBase64(const char* b64) {
+    if (!b64 || b64[0] == '\0') return false;
+    size_t b64Len = std::strlen(b64);
+    if (b64Len < 16 || b64Len > 16000) {
+        ESP_LOGW(TAG, "Album art b64 invalid len=%u", static_cast<unsigned>(b64Len));
+        return false;
+    }
+    size_t maxBin = (b64Len * 3U) / 4U + 4U;
+    uint8_t* jpg = static_cast<uint8_t*>(heap_caps_malloc(maxBin, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!jpg) return false;
+    size_t jpgLen = 0;
+    int rc = mbedtls_base64_decode(jpg, maxBin, &jpgLen, reinterpret_cast<const unsigned char*>(b64), b64Len);
+    if (rc != 0 || jpgLen < 16) {
+        ESP_LOGW(TAG, "Album art base64 decode failed (rc=%d len=%u)", rc, static_cast<unsigned>(jpgLen));
+        heap_caps_free(jpg);
+        return false;
+    }
+
+    jpeg_dec_config_t decCfg = DEFAULT_JPEG_DEC_CONFIG();
+    decCfg.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;
+    jpeg_dec_handle_t dec = nullptr;
+    if (jpeg_dec_open(&decCfg, &dec) != JPEG_ERR_OK || !dec) {
+        ESP_LOGW(TAG, "Album art jpeg_dec_open failed");
+        heap_caps_free(jpg);
+        return false;
+    }
+    jpeg_dec_io_t io = {};
+    io.inbuf = jpg;
+    io.inbuf_len = static_cast<int>(jpgLen);
+    jpeg_dec_header_info_t info = {};
+    int outLen = 0;
+    jpeg_error_t hdrErr = jpeg_dec_parse_header(dec, &io, &info);
+    jpeg_error_t lenErr = (hdrErr == JPEG_ERR_OK) ? jpeg_dec_get_outbuf_len(dec, &outLen) : hdrErr;
+    bool ok = (hdrErr == JPEG_ERR_OK && lenErr == JPEG_ERR_OK &&
+               info.width > 0 && info.height > 0 && outLen > 0 && outLen <= 128 * 128 * 2 + 8192);
+    if (!ok) {
+        ESP_LOGW(TAG, "Album art JPEG header rejected (%dx%d out=%d hdrErr=%d lenErr=%d)",
+                 info.width, info.height, outLen, static_cast<int>(hdrErr), static_cast<int>(lenErr));
+    }
+    uint8_t* rgb = ok ? static_cast<uint8_t*>(jpeg_calloc_align(static_cast<size_t>(outLen), 16)) : nullptr;
+    if (ok && rgb) {
+        io.outbuf = rgb;
+        io.out_size = outLen;
+        jpeg_error_t pErr = jpeg_dec_process(dec, &io);
+        ok = (pErr == JPEG_ERR_OK);
+        if (!ok) ESP_LOGW(TAG, "Album art jpeg_dec_process failed (%d)", static_cast<int>(pErr));
+    } else {
+        ok = false;
+    }
+    jpeg_dec_close(dec);
+    heap_caps_free(jpg);
+
+    if (ok && rgb) {
+        if (!s_albumArt) {
+            s_albumArt = static_cast<uint16_t*>(heap_caps_malloc(118U * 118U * 2U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        if (s_albumArt) {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(rgb);
+            int sw = info.width;
+            int sh = info.height;
+            if (sw == 118 && sh == 118) {
+                std::memcpy(s_albumArt, src, 118U * 118U * 2U);
+            } else {
+                for (int dy = 0; dy < 118; ++dy) {
+                    int sy = (dy * sh) / 118;
+                    for (int dx = 0; dx < 118; ++dx) {
+                        int sx = (dx * sw) / 118;
+                        s_albumArt[dy * 118 + dx] = src[sy * sw + sx];
+                    }
+                }
+            }
+            computeAlbumArtBounds();
+            s_hasAlbumArt = true;
+            ESP_LOGI(TAG, "Decoded relay album art JPEG (%dx%d, %u B, rows %d..%d)",
+                     sw, sh, static_cast<unsigned>(jpgLen), s_artTop, s_artBot);
+        } else {
+            ok = false;
+        }
+    }
+    if (rgb) jpeg_free_align(rgb);
+    return ok;
+}
+
+void setMusicPausedLocal(bool paused) { s_localPaused = paused; }
+bool isMusicPausedLocal() { return s_localPaused; }
+
+void setTransferProgress(const char* fileName, uint32_t bytesDone, uint32_t totalBytes, bool active, bool ok) {
+    if (fileName) {
+        std::strncpy(s_txFile, fileName, sizeof(s_txFile) - 1);
+        s_txFile[sizeof(s_txFile) - 1] = '\0';
+    }
+    s_txDone = bytesDone;
+    s_txTotal = totalBytes;
+    s_txActive = active;
+    s_txOk = ok;
+}
+
+void setWallpaper(Wallpaper wp) { s_cfg.wallpaper = wp; saveConfig(); }
+
+void setSdWallpaper(bool isGif, const std::string& name) {
+    Wallpaper target = isGif ? Wallpaper::SD_GIF : Wallpaper::SD_PHOTO;
+    bool alreadySame = (s_cfg.wallpaper == target && std::strcmp(s_cfg.sdWallpaperName, name.c_str()) == 0);
+    if (!alreadySame) {
+        // Remember the previous wallpaper so deleting this photo restores it instead of always Rain!
+        s_cfg.prevWallpaper = s_cfg.wallpaper;
+        std::strncpy(s_cfg.prevSdWallpaperName, s_cfg.sdWallpaperName, sizeof(s_cfg.prevSdWallpaperName) - 1);
+        s_cfg.prevSdWallpaperName[sizeof(s_cfg.prevSdWallpaperName) - 1] = '\0';
+    }
+    s_cfg.wallpaper = target;
+    std::strncpy(s_cfg.sdWallpaperName, name.c_str(), sizeof(s_cfg.sdWallpaperName) - 1);
+    s_cfg.sdWallpaperName[sizeof(s_cfg.sdWallpaperName) - 1] = '\0';
+    s_loadedWpName[0] = '\0';
+    saveConfig();
+}
+
+static void restorePreviousWallpaperAfterDelete(const std::string& deletedName) {
+    bool prevWasSameDeleted =
+        (s_cfg.prevWallpaper == Wallpaper::SD_PHOTO || s_cfg.prevWallpaper == Wallpaper::SD_GIF) &&
+        std::strcmp(s_cfg.prevSdWallpaperName, deletedName.c_str()) == 0;
+    if (!prevWasSameDeleted && s_cfg.prevWallpaper <= Wallpaper::SD_GIF) {
+        s_cfg.wallpaper = s_cfg.prevWallpaper;
+        std::strncpy(s_cfg.sdWallpaperName, s_cfg.prevSdWallpaperName, sizeof(s_cfg.sdWallpaperName) - 1);
+        s_cfg.sdWallpaperName[sizeof(s_cfg.sdWallpaperName) - 1] = '\0';
+    } else {
+        s_cfg.wallpaper = Wallpaper::RAIN;
+        s_cfg.sdWallpaperName[0] = '\0';
+    }
+    s_loadedWpName[0] = '\0';
+    saveConfig();
+}
+
+bool setWallpaperByName(const char* name) {
+    if (!name || !name[0]) return false;
+    std::string n(name);
+    for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (n == "default" || n == "lovebot") { setWallpaper(Wallpaper::DEFAULT_LOVEBOT); return true; }
+    if (n == "galaxy")  { setWallpaper(Wallpaper::GALAXY); return true; }
+    if (n == "stars" || n == "star") { setWallpaper(Wallpaper::STARS); return true; }
+    if (n == "hearts" || n == "heart") { setWallpaper(Wallpaper::HEARTS); return true; }
+    if (n == "ocean" || n == "waves") { setWallpaper(Wallpaper::OCEAN); return true; }
+    if (n == "rain")    { setWallpaper(Wallpaper::RAIN); return true; }
+    if (n == "flowers" || n == "flower") { setWallpaper(Wallpaper::FLOWERS); return true; }
+    if (n == "snow" || n == "snowfall")  { setWallpaper(Wallpaper::SNOW); return true; }
+    if (n == "winter" || n == "frost")   { setWallpaper(Wallpaper::WINTER); return true; }
+    if (n == "summer" || n == "sun")     { setWallpaper(Wallpaper::SUMMER); return true; }
+    if (n == "spring" || n == "blossom") { setWallpaper(Wallpaper::SPRING); return true; }
+    if (n == "sunset" || n == "dusk")    { setWallpaper(Wallpaper::SUNSET); return true; }
+    if (n == "autumn" || n == "fall" || n == "atnum") { setWallpaper(Wallpaper::AUTUMN); return true; }
+    if (n == "aurora" || n == "lights")  { setWallpaper(Wallpaper::AURORA); return true; }
+    if (n == "firefly" || n == "fireflies") { setWallpaper(Wallpaper::FIREFLIES); return true; }
+    if (n == "cyber" || n == "synthwave" || n == "neon") { setWallpaper(Wallpaper::CYBER); return true; }
+    if (n == "sakura" || n == "cherry")  { setWallpaper(Wallpaper::SAKURA); return true; }
+    if (n == "nebula" || n == "cosmos")  { setWallpaper(Wallpaper::NEBULA); return true; }
+    return false;
+}
+
+void setSpeedPct(uint8_t pct) { s_cfg.speedPct = std::max<uint8_t>(50, std::min<uint8_t>(200, pct)); saveConfig(); }
+void setBrightnessPct(uint8_t pct) {
+    s_cfg.brightnessPct = std::max<uint8_t>(25, std::min<uint8_t>(100, pct));
+    nasha::sync::setBrightness(s_cfg.brightnessPct);
+    saveConfig();
+}
+void setLoopAnim(bool en) { s_cfg.loopAnim = en; saveConfig(); }
+void setVisorHalo(bool en) { s_cfg.visorHalo = en; saveConfig(); }
+void restoreDefaultWallpaper() {
+    s_cfg.wallpaper = Wallpaper::RAIN;
+    s_cfg.sdWallpaperName[0] = '\0';
+    s_cfg.speedPct = 100; s_cfg.loopAnim = true; s_cfg.visorHalo = true;
+    saveConfig();
+}
+
+std::string getStatusJson() {
+    cJSON* r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "screen", getScreenName(s_screen));
+    cJSON_AddNumberToObject(r, "page", s_page);
+    cJSON_AddStringToObject(r, "wallpaper", getWallpaperName(s_cfg.wallpaper));
+    cJSON_AddNumberToObject(r, "speedPct", s_cfg.speedPct);
+    cJSON_AddNumberToObject(r, "brightnessPct", s_cfg.brightnessPct);
+    cJSON_AddBoolToObject(r, "loop", s_cfg.loopAnim);
+    cJSON_AddBoolToObject(r, "visorHalo", s_cfg.visorHalo);
+    cJSON_AddBoolToObject(r, "sdMounted", nasha::sd::isMounted());
+    cJSON_AddBoolToObject(r, "touchReady", nasha::touch::isReady());
+    if (nasha::arcade::isActive()) cJSON_AddStringToObject(r, "game", nasha::arcade::getGameName(nasha::arcade::getActiveGame()));
+    char* p = cJSON_PrintUnformatted(r);
+    std::string out = p ? p : "{}";
+    if (p) cJSON_free(p);
+    cJSON_Delete(r);
+    return out;
+}
+
+// ============================================================
+// Interactive Touch Hit-Testing (All 15 Screens!)
+// ============================================================
+bool handleTap(int x, int y) {
+    s_lastInputMs = esp_timer_get_time() / 1000LL;
+    if (nasha::arcade::isActive()) {
+        nasha::arcade::handleTap(x, y);
+        return true;
+    }
+    if (y >= 208 && x >= 130 && x <= 190) {
+        if (s_screen == Screen::SPOTIFY || nasha::audio_out::isPlaying() || !s_localPaused) {
+            nasha::audio_out::cancelAndClear();
+            nasha::display::pauseActiveMusic();
+            sendRelayCtrl("media_control", "action", "stop");
+        }
+        goHome();
+        return true;
+    }
+    if (s_screen != Screen::HOME && y <= 36 && x <= 44) { goBack(); return true; }
+    if (maxPageFor(s_screen) > 0 && y >= 208) {
+        if (x < 100) { prevPage(); return true; }
+        if (x > 220) { nextPage(); return true; }
+    }
+
+    switch (s_screen) {
+        case Screen::HOME:
+            // Petting LoveBot's eyes boosts mood & XP in Face Studio!
+            if (y >= 55 && y <= 175 && x >= 55 && x <= 265) {
+                nasha::face_studio::petRobot();
+                return true;
+            }
+            break;
+        case Screen::MAIN_MENU:
+            if (y >= 46 && y <= 118) {
+                int c = x / 80;
+                setScreen(c == 0 ? Screen::FACE_STUDIO : (c == 1 ? Screen::ARCADE : (c == 2 ? Screen::MEDIA_CENTRE : Screen::PLANNER)));
+                return true;
+            }
+            if (y >= 126 && y <= 198) {
+                int c = (x - 40) / 80;
+                if (c >= 0 && c <= 2) setScreen(c == 0 ? Screen::DEVICE_CENTRE : (c == 1 ? Screen::ENVIRONMENT : Screen::SETTINGS));
+                return true;
+            }
+            break;
+        case Screen::MEDIA_CENTRE:
+            if (y >= 46 && y <= 118) {
+                setScreen(x < 107 ? Screen::PHOTO_GALLERY : (x < 214 ? Screen::GIF_GALLERY : Screen::WALLPAPERS));
+                return true;
+            }
+            if (y >= 126 && y <= 198) { setScreen(x < 160 ? Screen::SPOTIFY : Screen::TRANSFER); return true; }
+            break;
+        case Screen::PHOTO_GALLERY:
+        case Screen::GIF_GALLERY: {
+            bool isGif = (s_screen == Screen::GIF_GALLERY);
+            auto list = nasha::sd::listMedia(isGif);
+            if (list.empty()) { s_mediaViewerOpen = false; break; }
+            if (s_gallerySel >= static_cast<int>(list.size())) s_gallerySel = 0;
+
+            if (s_confirmDelete) {
+                if (y >= 110 && y <= 165) {
+                    if (x < 160) {
+                        std::string delName = list[s_gallerySel].name;
+                        nasha::sd::deleteMedia(isGif, delName);
+                        if ((s_cfg.wallpaper == Wallpaper::SD_PHOTO || s_cfg.wallpaper == Wallpaper::SD_GIF) &&
+                            std::strcmp(s_cfg.sdWallpaperName, delName.c_str()) == 0) {
+                            restorePreviousWallpaperAfterDelete(delName);
+                        }
+                        s_gallerySel = 0;
+                        s_mediaViewerOpen = false;
+                        s_loadedViewName[0] = '\0';
+                        invalidateThumbCache();
+                    }
+                    s_confirmDelete = false;
+                }
+                return true;
+            }
+
+            if (s_mediaViewerOpen) {
+                if (y >= 198) {
+                    if (isGif) {
+                        // GIF Player: 3 buttons only — BACK | PLAY/PAUSE | DELETE (no SET WP!)
+                        if (x < 110) {
+                            s_mediaViewerOpen = false;
+                            s_loadedViewName[0] = '\0';
+                        } else if (x < 210) {
+                            s_gifPlaying = !s_gifPlaying;
+                        } else {
+                            s_confirmDelete = true;
+                        }
+                    } else {
+                        // Photo Viewer: 4 buttons — BACK | FAV | SET WP | DELETE
+                        if (x < 80) {
+                            s_mediaViewerOpen = false;
+                            s_loadedViewName[0] = '\0';
+                        } else if (x < 160) {
+                            nasha::sd::toggleFavourite(false, list[s_gallerySel].name);
+                        } else if (x < 240) {
+                            setSdWallpaper(false, list[s_gallerySel].name);
+                            goHome();
+                        } else {
+                            s_confirmDelete = true;
+                        }
+                    }
+                    return true;
+                }
+                if (isGif) { s_gifPlaying = !s_gifPlaying; return true; }
+                return true;
+            }
+
+            // Grid view footer paging if > 6 items
+            uint8_t totalPages = static_cast<uint8_t>((list.size() + 5) / 6);
+            if (totalPages > 1 && y >= 208) {
+                if (x < 100) {
+                    s_galleryPage = (s_galleryPage == 0) ? (totalPages - 1) : static_cast<uint8_t>(s_galleryPage - 1);
+                    invalidateThumbCache();
+                    return true;
+                }
+                if (x > 220) {
+                    s_galleryPage = static_cast<uint8_t>((s_galleryPage + 1) % totalPages);
+                    invalidateThumbCache();
+                    return true;
+                }
+            }
+
+            // Full-height 3x2 thumbnail grid (no bottom button bar!)
+            if (y >= 42 && y <= 200) {
+                int col = std::min(2, x / 107);
+                int row = (y >= 122) ? 1 : 0;
+                int idx = s_galleryPage * 6 + row * 3 + col;
+                if (idx < static_cast<int>(list.size())) {
+                    s_gallerySel = idx;
+                    s_mediaViewerOpen = true;
+                    s_gifPlaying = true;
+                    s_loadedViewName[0] = '\0';
+                    return true;
+                }
+            }
+            break;
+        }
+        case Screen::WALLPAPERS: {
+            static const Wallpaper kWpAll[18] = {
+                Wallpaper::RAIN,      Wallpaper::GALAXY,
+                Wallpaper::STARS,     Wallpaper::HEARTS,
+                Wallpaper::OCEAN,     Wallpaper::FLOWERS,
+                Wallpaper::SNOW,      Wallpaper::WINTER,
+                Wallpaper::SUMMER,    Wallpaper::SPRING,
+                Wallpaper::SUNSET,    Wallpaper::AUTUMN,
+                Wallpaper::AURORA,    Wallpaper::FIREFLIES,
+                Wallpaper::CYBER,     Wallpaper::SAKURA,
+                Wallpaper::NEBULA,    Wallpaper::DEFAULT_LOVEBOT
+            };
+            if (x >= 160 && y >= 42 && y <= 160) {
+                int col = (x - 160) / 76;
+                int row = (y - 42) / 38;
+                if (col >= 0 && col <= 1 && row >= 0 && row <= 2) {
+                    int idx = s_page * 6 + row * 2 + col;
+                    if (idx >= 0 && idx < 18) { setWallpaper(kWpAll[idx]); return true; }
+                }
+            }
+            if (y >= 166 && y <= 200) {
+                if (x < 108) setVisorHalo(!s_cfg.visorHalo);
+                else if (x < 210) setSpeedPct(s_cfg.speedPct >= 200 ? 50 : s_cfg.speedPct + 50);
+                else restoreDefaultWallpaper();
+                return true;
+            }
+            break;
+        }
+        case Screen::SPOTIFY:
+            if (y >= 115 && y <= 162) {
+                if (x >= 140 && x < 194) { sendRelayCtrl("media_control", "action", "prev"); return true; }
+                if (x >= 194 && x < 262) {
+                    if (s_localEnded) {
+                        // Play Again: replay current track from 0:00 while keeping its artwork!
+                        s_localEnded = false;
+                        s_localPaused = false;
+                        nasha::display::resumeActiveMusic();
+                        if (!nasha::udp_audio::getStats().receiving) nasha::lbra_audio::wakePolling();
+                        sendRelayCtrl("media_control", "action", "replay");
+                        return true;
+                    }
+                    // Single toggle: square (playing) -> pause & freeze; triangle (paused/after Home/after Game) -> resume!
+                    bool nowPaused = !s_localPaused;
+                    if (nowPaused) {
+                        nasha::display::pauseActiveMusic();
+                        sendRelayCtrl("media_control", "action", "pause");
+                    } else {
+                        nasha::display::resumeActiveMusic();
+                        if (!nasha::udp_audio::getStats().receiving) nasha::lbra_audio::wakePolling();
+                        sendRelayCtrl("media_control", "action", "play");
+                    }
+                    return true;
+                }
+                if (x >= 262 && x <= 314) { sendRelayCtrl("media_control", "action", "next"); return true; }
+            }
+            if (y >= 208 && x > 220) {
+                float v = nasha::audio_out::getVolume();
+                nasha::audio_out::setVolume(v >= 0.95f ? 0.3f : v + 0.15f);
+                return true;
+            }
+            break;
+        case Screen::FACE_STUDIO:
+            if (s_fsSub == 0) {
+                if (y >= 156 && y <= 198 && x >= 70 && x <= 250) {
+                    nasha::face_studio::petRobot();
+                    showToast("PETTED! +5 XP");
+                }
+                return true;
+            }
+            if (s_fsSub == 1) {
+                if (y >= 156 && y <= 198 && x >= 70 && x <= 250) {
+                    bool ok = nasha::face_studio::waterGarden();
+                    showToast(ok ? "WATERED! +20 XP" : "WATERED TODAY");
+                }
+                return true;
+            }
+            if (s_fsSub == 3) return true;
+            if (y >= 46 && y <= 118) {
+                s_fsSub = (x < 160) ? 0 : 1; // EVOLUTION / GARDEN detail screens
+                return true;
+            }
+            if (y >= 124 && y <= 198) {
+                if (x < 160) {
+                    bool ok = nasha::face_studio::dailyCheckIn();
+                    showToast(ok ? "CHECKED IN! +25 XP" : "DONE TODAY");
+                } else {
+                    s_fsSub = 3; // REWARDS (8 badges)
+                }
+                return true;
+            }
+            break;
+        case Screen::ARCADE: {
+            if (y >= 44 && y <= 196) {
+                int col = std::min(2, x / 107);
+                int row = (y >= 122) ? 1 : 0;
+                int idx = s_page * 6 + row * 3 + col + 1;
+                if (idx >= 1 && idx <= 14) {
+                    nasha::arcade::launch(static_cast<nasha::arcade::GameId>(idx));
+                    return true;
+                }
+            }
+            break;
+        }
+        case Screen::PLANNER:
+            if (s_plannerSub < 0 && x >= 166 && y >= 44 && y <= 198) {
+                s_plannerSub = s_page * 4 + (y - 44) / 38;
+                s_plannerSubPage = 0;
+                return true;
+            }
+            if (s_plannerSub == 0 && y >= 44 && y <= 196) {
+                auto rems = nasha::sync::listActiveReminders();
+                size_t idx = static_cast<size_t>(s_plannerSubPage * 4 + (y - 44) / 39);
+                if (idx < rems.size() && nasha::sync::markReminderCompleted(rems[idx].id)) {
+                    nasha::face_studio::recordReminderDone();
+                    showToast("REMINDER DONE! +12 XP");
+                }
+                return true;
+            }
+            if (s_plannerSub >= 0 && s_plannerSub < 7 && y >= 208) {
+                size_t count = (s_plannerSub == 0) ? nasha::sync::listActiveReminders().size()
+                    : (s_plannerSub == 1) ? nasha::hub::getAlerts().size()
+                    : (s_plannerSub == 2) ? nasha::hub::getMissedCalls().size()
+                    : (s_plannerSub == 3) ? nasha::hub::getBirthdays().size()
+                    : (s_plannerSub == 4) ? nasha::hub::getAnniversaries().size()
+                    : (s_plannerSub == 5) ? nasha::hub::getNotes().size()
+                    : nasha::hub::getTodos().size();
+                int pages = std::max(1, static_cast<int>((count + 3) / 4));
+                if (x < 100 && pages > 1) s_plannerSubPage = (s_plannerSubPage == 0) ? pages - 1 : s_plannerSubPage - 1;
+                else if (x > 220 && pages > 1) s_plannerSubPage = (s_plannerSubPage + 1) % pages;
+                return true;
+            }
+            break;
+        case Screen::DEVICE_CENTRE:
+            if (s_dcSub < 0 && y >= 44 && y <= 196) { s_dcSub = 0; return true; }
+            if (y >= 208 && x > 220) {
+                sendRelayCtrl("find_phone");
+                showToast("RINGING PHONE...");
+                return true;
+            }
+            break;
+        case Screen::ENVIRONMENT:
+            if (y >= 208 && x >= 110 && x <= 210) {
+                sendRelayCtrl("env_request");
+                showToast("REFRESHING ENV...");
+                return true;
+            }
+            break;
+        case Screen::SETTINGS: {
+            if (s_settingsSub == 0) {
+                if (y >= 166 && y <= 200) {
+                    if (x < 160) {
+                        showToast("SCANNING WIFI...", 4000);
+                        runWifiScanSync();
+                        showToast(s_wifiCount > 0 ? "SCAN COMPLETE" : "NO NETWORKS");
+                    } else {
+                        nasha::wifi::startSoftAp();
+                        showToast("AP: NASHA_SETUP_AP");
+                    }
+                    return true;
+                }
+                return true;
+            }
+            if (s_settingsSub == 12) {
+                if (y >= 170 && y <= 202 && x >= 80 && x <= 240) {
+                    refreshSdStorageCache(true);
+                    showToast(s_sdSpaceCache.mounted ? "SD MOUNTED" : "NO SD CARD");
+                }
+                return true;
+            }
+            if (s_settingsSub >= 0) return true;
+            if (y >= 42 && y <= 200) {
+                int idx = s_page * 4 + (y - 42) / 39;
+                if (idx == 0) { s_settingsSub = 0; if (!s_wifiScanned) runWifiScanSync(); }
+                else if (idx == 1) s_settingsSub = 1;
+                else if (idx == 2) setBrightnessPct(s_cfg.brightnessPct >= 100 ? 40 : s_cfg.brightnessPct + 15);
+                else if (idx == 3) {
+                    float v = nasha::audio_out::getVolume();
+                    nasha::audio_out::setVolume(v >= 0.95f ? 0.25f : v + 0.15f);
+                } else if (idx == 4) s_settingsSub = 4;
+                else if (idx == 5) s_settingsSub = 5;
+                else if (idx == 6) {
+                    nasha::wake::setContinuousListening(!nasha::wake::getConfig().continuousListening);
+                } else if (idx == 7) {
+                    showToast("LANGUAGE: ENGLISH");
+                } else if (idx == 8) {
+                    setScreen(Screen::WALLPAPERS);
+                } else if (idx == 9) {
+                    s_sleepMin = (s_sleepMin == 0) ? 1 : (s_sleepMin == 1) ? 5 : (s_sleepMin == 5) ? 15 : 0;
+                    saveSleepMin();
+                    char b[28];
+                    if (s_sleepMin == 0) std::strcpy(b, "SLEEP: ALWAYS ON");
+                    else snprintf(b, sizeof(b), "SLEEP: %u MIN", s_sleepMin);
+                    showToast(b);
+                } else if (idx == 10) {
+                    nasha::touch::startCalibrationWizard();
+                } else if (idx == 11) {
+                    s_settingsSub = 11;
+                } else if (idx == 12) {
+                    s_settingsSub = 12;
+                    refreshSdStorageCache(false);
+                } else if (idx == 13) {
+                    s_settingsSub = 13;
+                }
+                return true;
+            }
+            break;
+        }
+        case Screen::ALERTS: {
+            auto alerts = nasha::hub::getAlerts();
+            if (s_alertSel >= 0) {
+                if (y >= 158 && y <= 198 && x >= 80 && x <= 240) {
+                    nasha::hub::dismissAlertAt(static_cast<size_t>(s_alertSel));
+                    s_alertSel = -1;
+                    showToast("DISMISSED");
+                }
+                return true;
+            }
+            // Top-right header X button -> Clear ALL alerts (never collides with Home!)
+            if (!alerts.empty() && y <= 38 && x >= 260) {
+                nasha::hub::clearAlerts();
+                s_alertsPage = 0;
+                showToast("ALERTS CLEARED");
+                return true;
+            }
+            // Footer < and > paging arrows flanking the Home icon (x=54..116 and x=204..266)
+            if (y >= 208) {
+                int pages = std::max(1, static_cast<int>((alerts.size() + 3) / 4));
+                if (x >= 50 && x < 120 && pages > 1) s_alertsPage = (s_alertsPage == 0) ? pages - 1 : s_alertsPage - 1;
+                else if (x > 200 && x <= 270 && pages > 1) s_alertsPage = (s_alertsPage + 1) % pages;
+                return true;
+            }
+            if (!alerts.empty() && y >= 44 && y <= 198) {
+                int idx = s_alertsPage * 4 + (y - 44) / 39;
+                if (idx >= 0 && static_cast<size_t>(idx) < alerts.size()) {
+                    // Row-right X dismiss button
+                    if (x >= 264) {
+                        nasha::hub::dismissAlertAt(static_cast<size_t>(idx));
+                        int newPages = std::max(1, static_cast<int>((nasha::hub::getAlerts().size() + 3) / 4));
+                        if (s_alertsPage >= newPages) s_alertsPage = newPages - 1;
+                        showToast("DISMISSED");
+                    } else {
+                        s_alertSel = idx;
+                    }
+                    return true;
+                }
+            }
+            break;
+        }
+        default: break;
+    }
+    return false;
+}
+
+// ============================================================
+// Built-In + SD Wallpaper Renderer
+// ============================================================
+void renderWallpaper(uint16_t* fb, uint16_t w, uint16_t h, Wallpaper wp, uint32_t animTick, bool loop) {
+    if ((wp == Wallpaper::SD_PHOTO || wp == Wallpaper::SD_GIF) && s_cfg.sdWallpaperName[0] && nasha::sd::isMounted()) {
+        if (!s_sdWpBuf) {
+            s_sdWpBuf = static_cast<uint16_t*>(heap_caps_malloc(static_cast<size_t>(w) * h * 2U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        if (s_sdWpBuf) {
+            if (wp == Wallpaper::SD_PHOTO) {
+                if (std::strcmp(s_loadedWpName, s_cfg.sdWallpaperName) != 0) {
+                    if (nasha::sd::loadPhotoToRgb565(s_cfg.sdWallpaperName, s_sdWpBuf, w, h)) {
+                        std::strncpy(s_loadedWpName, s_cfg.sdWallpaperName, sizeof(s_loadedWpName) - 1);
+                    }
+                }
+                if (s_loadedWpName[0]) { std::memcpy(fb, s_sdWpBuf, static_cast<size_t>(w) * h * 2U); return; }
+            } else if (nasha::sd::loadGifFrameToRgb565(s_cfg.sdWallpaperName, loop ? animTick : 0, s_sdWpBuf, w, h, s_gifFrameCount)) {
+                std::memcpy(fb, s_sdWpBuf, static_cast<size_t>(w) * h * 2U);
+                return;
+            }
+        }
+        wp = Wallpaper::GALAXY;
+    }
+
+    const Gfx g{fb, w, h};
+    uint32_t t = loop ? animTick : 0;
+    uint8_t r0 = 18, g0 = 11, b0 = 36, r1 = 42, g1 = 22, b1 = 76;
+    if (wp == Wallpaper::OCEAN)   { r0 = 8;  g0 = 26; b0 = 56;  r1 = 14; g1 = 68; b1 = 98; }
+    if (wp == Wallpaper::STARS)   { r0 = 10; g0 = 10; b0 = 30;  r1 = 26; g1 = 18; b1 = 64; }
+    if (wp == Wallpaper::HEARTS)  { r0 = 36; g0 = 14; b0 = 54;  r1 = 68; g1 = 26; b1 = 84; }
+    if (wp == Wallpaper::RAIN)    { r0 = 12; g0 = 18; b0 = 38;  r1 = 28; g1 = 36; b1 = 68; }
+    if (wp == Wallpaper::FLOWERS)   { r0 = 36; g0 = 18; b0 = 52;  r1 = 96;  g1 = 42;  b1 = 88; }
+    if (wp == Wallpaper::GALAXY)    { r0 = 14; g0 = 8;  b0 = 34;  r1 = 54;  g1 = 22;  b1 = 96; }
+    if (wp == Wallpaper::SNOW)      { r0 = 24; g0 = 34; b0 = 62;  r1 = 68;  g1 = 92;  b1 = 132; }
+    if (wp == Wallpaper::WINTER)    { r0 = 14; g0 = 42; b0 = 78;  r1 = 52;  g1 = 118; b1 = 162; }
+    if (wp == Wallpaper::SUMMER)    { r0 = 20; g0 = 96; b0 = 178; r1 = 116; g1 = 196; b1 = 226; }
+    if (wp == Wallpaper::SPRING)    { r0 = 52; g0 = 128; b0 = 168; r1 = 94; g1 = 174; b1 = 122; }
+    if (wp == Wallpaper::SUNSET)    { r0 = 56; g0 = 24; b0 = 58;  r1 = 214; g1 = 98;  b1 = 44; }
+    if (wp == Wallpaper::AUTUMN)    { r0 = 248; g0 = 236; b0 = 222; r1 = 232; g1 = 194; b1 = 158; }
+    if (wp == Wallpaper::AURORA)    { r0 = 6;  g0 = 12; b0 = 30;  r1 = 16;  g1 = 44;  b1 = 66; }
+    if (wp == Wallpaper::FIREFLIES) { r0 = 8;  g0 = 18; b0 = 32;  r1 = 18;  g1 = 46;  b1 = 44; }
+    if (wp == Wallpaper::CYBER)     { r0 = 18; g0 = 8;  b0 = 44;  r1 = 112; g1 = 24;  b1 = 98; }
+    if (wp == Wallpaper::SAKURA)    { r0 = 132; g0 = 172; b0 = 238; r1 = 238; g1 = 242; b1 = 252; }
+    if (wp == Wallpaper::NEBULA)    { r0 = 10; g0 = 8;  b0 = 30;  r1 = 46;  g1 = 18;  b1 = 76; }
+
+    for (int y = 0; y < h; ++y) {
+        uint16_t be = be565(rgb565(r0 + ((r1 - r0) * y) / h, g0 + ((g1 - g0) * y) / h, b0 + ((b1 - b0) * y) / h));
+        uint16_t* row = fb + y * w;
+        for (int x = 0; x < w; ++x) row[x] = be;
+    }
+
+    if (wp == Wallpaper::GALAXY) {
+        g.fillCircle(72 + static_cast<int>(12 * std::sin(t * 0.05f)), 92, 62, rgb565(120, 62, 198), 75);
+        g.fillCircle(244 - static_cast<int>(14 * std::sin(t * 0.04f)), 138, 70, rgb565(34, 154, 210), 65);
+        g.fillCircle(168, 60, 46, rgb565(214, 96, 186), 45);
+        for (int i = 0; i < 30; ++i) {
+            uint8_t a = static_cast<uint8_t>(110 + 130 * (0.5f + 0.5f * std::sin(t * 0.25f + i)));
+            g.fillCircle((i * 97 + 19) % w, (i * 53 + 11) % h, (i % 5 == 0) ? 2 : 1, (i % 3 == 0) ? kCyan : kPearl, a);
+        }
+    } else if (wp == Wallpaper::STARS) {
+        for (int i = 0; i < 42; ++i) {
+            uint8_t a = static_cast<uint8_t>(90 + 150 * (0.5f + 0.5f * std::sin(t * 0.22f + i * 0.9f)));
+            g.fillCircle((i * 71 + 13) % w, (i * 47 + 23) % h, (i % 7 == 0) ? 2 : 1, (i % 4 == 0) ? kCyan : kPearl, a);
+        }
+        int mx = static_cast<int>((t * 5) % (w + 120)) - 60, my = 38 + (mx / 4);
+        for (int i = 0; i < 10; ++i) g.fillCircle(mx - i * 4, my - i, (i < 2) ? 2 : 1, kCyan, static_cast<uint8_t>(220 - i * 20));
+    } else if (wp == Wallpaper::HEARTS) {
+        for (int i = 0; i < 9; ++i) {
+            g.heart((i * 43 + 22) % (w - 20) + 10, h - static_cast<int>((t * 2 + i * 32) % (h + 24)), (i % 2 == 0) ? 6 : 8, (i % 3 == 0) ? kViolet : kRose, 135);
+        }
+    } else if (wp == Wallpaper::OCEAN) {
+        for (int band = 0; band < 3; ++band) {
+            int baseY = 148 + band * 28;
+            uint16_t col = (band == 0) ? rgb565(32, 168, 210) : (band == 1 ? rgb565(22, 128, 178) : rgb565(18, 92, 148));
+            for (int x = 0; x < w; x += 2) {
+                int wy = baseY + static_cast<int>(8.0f * std::sin(x * 0.045f + t * 0.14f + band * 1.4f));
+                g.fillRectA(x, wy, 2, h - wy, col, static_cast<uint8_t>(110 + band * 35));
+            }
+        }
+    } else if (wp == Wallpaper::RAIN) {
+        for (int i = 0; i < 28; ++i) {
+            int rx = (i * 37 + static_cast<int>(t)) % w, ry = static_cast<int>((t * 8 + i * 29) % (h + 30)) - 15;
+            for (int s = 0; s < 10; ++s) g.pxA(rx - s / 3, ry + s, kCyan, static_cast<uint8_t>(160 - s * 12));
+        }
+    } else if (wp == Wallpaper::FLOWERS) {
+        g.fillCircle(260, 48, 42, kRose, 70);
+        for (int i = 0; i < 16; ++i) {
+            g.fillCircle(static_cast<int>((i * 41 + t * 2) % (w + 20)) - 10, static_cast<int>((i * 37 + t * 3) % (h + 20)) - 10, (i % 3 == 0) ? 4 : 3, (i % 2 == 0) ? kRose : kPearl, 145);
+        }
+    } else if (wp == Wallpaper::SNOW) {
+        // Soft snowy rolling ground
+        for (int x = 0; x < w; x += 2) {
+            int gy = 204 + static_cast<int>(6.0f * std::sin(x * 0.025f));
+            g.fillRectA(x, gy, 2, h - gy, kPearl, 165);
+        }
+        // Gently drifting multi-size snowflakes
+        for (int i = 0; i < 34; ++i) {
+            int sx = (i * 53 + static_cast<int>(t * 0.8f + 10.0f * std::sin(t * 0.08f + i))) % w;
+            if (sx < 0) sx += w;
+            int sy = static_cast<int>((t * (2 + (i % 3)) + i * 23) % (h + 10)) - 5;
+            g.fillCircle(sx, sy, (i % 5 == 0) ? 3 : ((i % 2 == 0) ? 2 : 1), kPearl, (i % 4 == 0) ? 235 : 175);
+        }
+    } else if (wp == Wallpaper::WINTER) {
+        // Frosty pine silhouettes + moon glow + crystalline snow
+        g.fillCircle(256, 46, 26, kCyan, 75);
+        g.fillCircle(256, 46, 16, kPearl, 185);
+        for (int p = 0; p < 5; ++p) {
+            int px = 28 + p * 68;
+            for (int row = 0; row < 44; ++row) {
+                int half = (row * 16) / 44 + 2;
+                g.fillRectA(px - half, 174 + row, half * 2, 1, rgb565(18, 52, 86), 210);
+            }
+            g.fillRectA(px - 2, 172, 4, 2, kPearl, 190);
+        }
+        for (int i = 0; i < 28; ++i) {
+            int sx = (i * 61 + static_cast<int>(t * 1.2f + 8.0f * std::cos(t * 0.1f + i))) % w;
+            if (sx < 0) sx += w;
+            int sy = static_cast<int>((t * 3 + i * 27) % h);
+            g.fillCircle(sx, sy, (i % 6 == 0) ? 2 : 1, (i % 3 == 0) ? kCyan : kPearl, 210);
+        }
+        for (int i = 0; i < 10; ++i) {
+            uint8_t a = static_cast<uint8_t>(100 + 140 * (0.5f + 0.5f * std::sin(t * 0.35f + i)));
+            g.fillCircle((i * 83 + 17) % w, (i * 31 + 19) % 140, 2, kCyan, a);
+        }
+    } else if (wp == Wallpaper::SUMMER) {
+        // Realistic tropical beach day: sun tucked cleanly in upper-right (NEVER merges with eyes!)
+        const int sunX = 274, sunY = 48;
+        int sunR = 16 + static_cast<int>(1.5f * std::sin(t * 0.12f));
+        g.fillCircle(sunX, sunY, sunR + 24, rgb565(255, 224, 132), 45);
+        g.fillCircle(sunX, sunY, sunR + 12, rgb565(255, 236, 168), 90);
+        g.fillCircle(sunX, sunY, sunR, rgb565(255, 250, 214), 245);
+        // Subtle drifting sunlit wispy clouds (upper band, clear of eyes)
+        for (int c = 0; c < 3; ++c) {
+            int cx = ((c * 118 + static_cast<int>(t * (1 + (c % 2)))) % (w + 90)) - 45;
+            int cy = 44 + c * 14;
+            g.fillRoundRect(cx, cy, 46, 10, 5, kPearl, 115);
+            g.fillRoundRect(cx + 8, cy - 5, 28, 10, 5, kPearl, 125);
+        }
+        // Calm warm horizon haze band
+        g.fillRectA(0, 164, w, 16, rgb565(222, 238, 240), 70);
+        // Deep-turquoise to shallow-aqua ocean
+        for (int y = 178; y < h; ++y) {
+            int p = y - 178;
+            uint16_t oc = rgb565(
+                static_cast<uint8_t>(14 + (p * 18) / 62),
+                static_cast<uint8_t>(118 + (p * 42) / 62),
+                static_cast<uint8_t>(168 + (p * 12) / 62)
+            );
+            g.fillRect(0, y, w, 1, oc);
+        }
+        // Shimmering sun reflection ripples directly under upper-right sun
+        for (int r = 0; r < 10; ++r) {
+            int ry = 182 + r * 5;
+            int rw = 10 + r * 3 + static_cast<int>(5.0f * std::sin(t * 0.25f + r * 1.3f));
+            g.fillRectA(sunX - rw / 2, ry, rw, 2, rgb565(255, 242, 184), static_cast<uint8_t>(185 - r * 12));
+        }
+        // Gentle moving ocean wave lines + sandy beach edge
+        for (int x = 0; x < w; x += 2) {
+            int wy = 216 + static_cast<int>(3.0f * std::sin(x * 0.045f + t * 0.2f));
+            g.fillRectA(x, wy, 2, 2, kPearl, 155);
+            g.fillRect(x, wy + 2, 2, h - (wy + 2), rgb565(224, 196, 142));
+        }
+        // Distant palm silhouette on far-left edge (clear of LoveBot eyes)
+        for (int i = 0; i < 42; ++i) {
+            int tx = 14 + (i * i) / 140;
+            g.fillRect(tx, 218 - i, 4, 2, rgb565(18, 52, 38));
+        }
+        for (int a = 0; a < 5; ++a) {
+            int dir = (a - 2);
+            for (int l = 0; l < 22; ++l) {
+                g.fillRect(26 + l * (dir >= 0 ? 1 : -1) * ((std::abs(dir) + 1) / 2 + 1) / 2,
+                           176 - (dir == 0 ? l / 4 : -l / 4) + (l * l) / 70, 3, 2, rgb565(22, 82, 52));
+            }
+        }
+    } else if (wp == Wallpaper::SPRING) {
+        // Bright sunny hills + falling cherry/spring petals
+        g.fillCircle(58, 46, 22, kAmber, 115);
+        g.fillCircle(58, 46, 14, kPearl, 190);
+        for (int x = 0; x < w; x += 2) {
+            int hy1 = 186 + static_cast<int>(12.0f * std::sin(x * 0.018f + 0.8f));
+            int hy2 = 202 + static_cast<int>(9.0f * std::sin(x * 0.024f + 2.4f));
+            g.fillRectA(x, hy1, 2, h - hy1, rgb565(64, 168, 108), 195);
+            g.fillRectA(x, hy2, 2, h - hy2, rgb565(46, 142, 92), 215);
+        }
+        for (int i = 0; i < 20; ++i) {
+            int px = (static_cast<int>(i * 43 + t * 2 + 10.0f * std::sin(t * 0.14f + i)) % (w + 16));
+            if (px < 0) px += (w + 16);
+            px -= 8;
+            int py = static_cast<int>((i * 29 + t * 2) % (h + 16)) - 8;
+            uint16_t col = (i % 3 == 0) ? kRose : ((i % 3 == 1) ? kPearl : kMint);
+            g.fillCircle(px, py, (i % 4 == 0) ? 4 : 3, col, 175);
+        }
+    } else if (wp == Wallpaper::SUNSET) {
+        // Renamed from old Autumn: dramatic glowing sunset resting low on ocean horizon (below eyes!)
+        const int sunX = 160, sunY = 178;
+        g.fillCircle(sunX, sunY, 56, rgb565(255, 132, 62), 55);
+        g.fillCircle(sunX, sunY, 36, rgb565(255, 174, 82), 115);
+        g.fillCircle(sunX, sunY, 22, rgb565(255, 226, 138), 235);
+        // Backlit drifting dusk clouds
+        for (int c = 0; c < 3; ++c) {
+            int cx = ((c * 112 + static_cast<int>(t)) % (w + 100)) - 50;
+            int cy = 44 + c * 18;
+            g.fillRoundRect(cx, cy, 56, 8, 4, rgb565(128, 48, 72), 130);
+            g.fillRectA(cx + 4, cy + 7, 48, 2, rgb565(255, 168, 92), 140);
+        }
+        // Calm dark twilight water + golden reflection column
+        for (int y = 180; y < h; ++y) {
+            uint16_t wc = rgb565(
+                static_cast<uint8_t>(42 - ((y - 180) * 20) / 60),
+                static_cast<uint8_t>(22 - ((y - 180) * 8) / 60),
+                static_cast<uint8_t>(56 - ((y - 180) * 16) / 60)
+            );
+            g.fillRect(0, y, w, 1, wc);
+        }
+        for (int r = 0; r < 11; ++r) {
+            int ry = 182 + r * 5;
+            int rw = 36 - r * 2 + static_cast<int>(7.0f * std::sin(t * 0.2f + r * 1.4f));
+            g.fillRectA(sunX - rw / 2, ry, rw, 2, rgb565(255, 198, 108), static_cast<uint8_t>(210 - r * 14));
+        }
+        for (int i = 0; i < 14; ++i) {
+            int lx = (static_cast<int>(i * 47 + t) % w);
+            int ly = 24 + (i * 19) % 140;
+            g.fillCircle(lx, ly, 1, rgb565(255, 224, 152), static_cast<uint8_t>(90 + 100 * (0.5f + 0.5f * std::sin(t * 0.25f + i))));
+        }
+    } else if (wp == Wallpaper::AUTUMN) {
+        // Inspired by golden autumn park: misty peach sky, rich framing amber/crimson trees on sides, clear center, falling leaves!
+        // Distant misty horizon forest silhouettes (soft crimson & peach-orange)
+        for (int i = 0; i < 6; ++i) {
+            int dx = 112 + i * 22;
+            uint16_t dc = (i % 2 == 0) ? rgb565(228, 158, 134) : rgb565(234, 184, 148);
+            g.fillCircle(dx, 174 + (i % 3) * 4, 18 + (i % 2) * 5, dc, 145);
+        }
+        g.fillCircle(164, 178, 16, rgb565(214, 78, 68), 165);
+        g.fillCircle(196, 176, 18, rgb565(226, 92, 74), 160);
+        // Warm golden leaf-carpeted ground path
+        for (int y = 186; y < h; ++y) {
+            int p = y - 186;
+            uint16_t gc = rgb565(
+                static_cast<uint8_t>(238 - (p * 34) / 54),
+                static_cast<uint8_t>(168 - (p * 52) / 54),
+                static_cast<uint8_t>(88 - (p * 42) / 54)
+            );
+            g.fillRect(0, y, w, 1, gc);
+        }
+        // Subtle darker leaf-pile shadows under left & right framing trees
+        g.fillRoundRect(-10, 198, 118, 42, 16, rgb565(178, 88, 34), 130);
+        g.fillRoundRect(214, 196, 118, 44, 16, rgb565(168, 76, 28), 135);
+        // Scattered fallen leaf flecks on golden ground
+        for (int i = 0; i < 36; ++i) {
+            int gx = (i * 59 + 11) % w;
+            int gy = 192 + (i * 17) % 44;
+            uint16_t fc = (i % 3 == 0) ? rgb565(186, 54, 34) : ((i % 2 == 0) ? rgb565(242, 134, 42) : rgb565(126, 54, 24));
+            g.fillRectA(gx, gy, 4, 2, fc, 165);
+        }
+        // Left tree trunk + crimson/orange/gold layered canopy framing left edge
+        g.fillRect(28, 128, 8, 74, rgb565(68, 34, 20));
+        g.fillRect(62, 144, 6, 54, rgb565(78, 40, 22));
+        g.fillCircle(12, 86, 38, rgb565(142, 54, 26), 210);
+        g.fillCircle(34, 112, 34, rgb565(222, 108, 32), 220);
+        g.fillCircle(66, 132, 26, rgb565(204, 62, 42), 205);
+        g.fillCircle(24, 128, 28, rgb565(246, 154, 48), 220);
+        g.fillCircle(48, 92, 24, rgb565(242, 168, 64), 185);
+        // Right overhanging rich amber & copper canopy framing right edge
+        g.fillRect(286, 126, 9, 86, rgb565(56, 28, 16));
+        g.fillCircle(306, 56, 46, rgb565(194, 86, 24), 225);
+        g.fillCircle(280, 96, 42, rgb565(232, 126, 36), 220);
+        g.fillCircle(300, 124, 36, rgb565(184, 72, 22), 225);
+        g.fillCircle(256, 62, 26, rgb565(248, 174, 66), 190);
+        g.fillCircle(272, 134, 28, rgb565(214, 96, 28), 210);
+        // Gently drifting & tumbling maple leaves falling across misty center
+        for (int i = 0; i < 18; ++i) {
+            int sway = static_cast<int>(14.0f * std::sin(t * 0.14f + i * 1.3f));
+            int lx = (static_cast<int>(i * 43 + t * 1.5f) + sway) % (w + 16);
+            if (lx < 0) lx += (w + 16);
+            lx -= 8;
+            int ly = static_cast<int>((i * 29 + t * (1 + (i % 2))) % (h + 16)) - 8;
+            uint16_t lc = (i % 4 == 0) ? rgb565(118, 48, 28) :
+                          ((i % 4 == 1) ? rgb565(204, 58, 38) :
+                          ((i % 4 == 2) ? rgb565(238, 132, 38) : rgb565(250, 186, 66)));
+            int lw = 4 + ((i + static_cast<int>(t / 3)) % 3);
+            int lh = 3 + ((i + static_cast<int>(t / 4)) % 2);
+            g.fillRoundRect(lx, ly, lw, lh, 1, lc, 220);
+        }
+    } else if (wp == Wallpaper::AURORA) {
+        // Twinkling arctic stars
+        for (int i = 0; i < 28; ++i) {
+            uint8_t a = static_cast<uint8_t>(90 + 140 * (0.5f + 0.5f * std::sin(t * 0.22f + i)));
+            g.fillCircle((i * 73 + 17) % w, (i * 37 + 9) % 130, (i % 6 == 0) ? 2 : 1, kPearl, a);
+        }
+        // Flowing shimmering emerald/cyan/violet northern lights ribbons
+        for (int x = 0; x < w; x += 2) {
+            int y1 = 62 + static_cast<int>(16.0f * std::sin(x * 0.024f + t * 0.12f));
+            int y2 = 88 + static_cast<int>(14.0f * std::cos(x * 0.02f + t * 0.09f));
+            g.fillRectA(x, y1, 2, 28, rgb565(56, 242, 178), 75);
+            g.fillRectA(x, y1 + 12, 2, 16, rgb565(91, 231, 255), 55);
+            g.fillRectA(x, y2, 2, 22, rgb565(167, 112, 255), 55);
+        }
+        // Dark snowy mountain silhouette ridge
+        for (int x = 0; x < w; x += 2) {
+            int my = 192 + static_cast<int>(18.0f * std::sin(x * 0.022f)) + static_cast<int>(8.0f * std::cos(x * 0.055f));
+            g.fillRect(x, my, 2, h - my, rgb565(10, 18, 34));
+            g.fillRectA(x, my, 2, 2, rgb565(168, 226, 242), 140);
+        }
+    } else if (wp == Wallpaper::FIREFLIES) {
+        // Dreamy twilight meadow hills + side pines + glowing golden-green fireflies
+        for (int p = 0; p < 4; ++p) {
+            int px = (p < 2) ? (18 + p * 32) : (268 + (p - 2) * 32);
+            for (int r = 0; r < 52; ++r) {
+                int half = (r * 16) / 52 + 2;
+                g.fillRect(px - half, 152 + r, half * 2, 1, rgb565(8, 20, 22));
+            }
+        }
+        for (int x = 0; x < w; x += 2) {
+            int gy = 198 + static_cast<int>(7.0f * std::sin(x * 0.02f));
+            g.fillRect(x, gy, 2, h - gy, rgb565(12, 28, 24));
+        }
+        for (int i = 0; i < 22; ++i) {
+            int fx = (i * 53 + static_cast<int>(14.0f * std::sin(t * 0.08f + i * 1.1f))) % w;
+            if (fx < 0) fx += w;
+            int fy = 36 + (i * 37 + static_cast<int>(10.0f * std::cos(t * 0.07f + i * 0.9f))) % 180;
+            float pulse = 0.5f + 0.5f * std::sin(t * 0.28f + i * 1.7f);
+            g.fillCircle(fx, fy, 6, rgb565(188, 255, 112), static_cast<uint8_t>(25 + 65 * pulse));
+            g.fillCircle(fx, fy, 2, rgb565(250, 255, 188), static_cast<uint8_t>(110 + 140 * pulse));
+        }
+    } else if (wp == Wallpaper::CYBER) {
+        // Retro synthwave segmented dusk sun low on horizon (below eyes) + scrolling perspective grid
+        const int sx = 160, sy = 164;
+        for (int dy = -26; dy <= 10; ++dy) {
+            if (dy > -8 && ((dy + 26) % 6 < 2)) continue;
+            int hw = static_cast<int>(std::sqrt(std::max(0.0f, 676.0f - dy * dy)));
+            uint16_t sc = rgb565(255, static_cast<uint8_t>(188 - (dy + 26) * 3), static_cast<uint8_t>(92 + (dy + 26) * 2));
+            g.fillRectA(sx - hw, sy + dy, hw * 2, 1, sc, 210);
+        }
+        g.fillRect(0, 174, w, h - 174, rgb565(18, 10, 38));
+        g.fillRect(0, 174, w, 2, kRose);
+        // Scrolling horizontal grid lines
+        for (int i = 0; i < 8; ++i) {
+            float p = std::fmod((i * 0.14f + t * 0.025f), 1.0f);
+            int gy = 176 + static_cast<int>(p * p * 64.0f);
+            g.fillRectA(0, gy, w, 1, kCyan, static_cast<uint8_t>(70 + 150 * p));
+        }
+        // Perspective radial lines
+        for (int i = -6; i <= 6; ++i) {
+            for (int y = 176; y < h; y += 2) {
+                int gx = 160 + (i * (y - 170) * 3) / 8;
+                g.pxA(gx, y, kViolet, 175);
+            }
+        }
+    } else if (wp == Wallpaper::SAKURA) {
+        // Dreamy daytime spring Sakura hill: soft blue-to-white sky, gnarled left-side cherry tree
+        // arching across top edge (keeping LoveBot's center visor bright & clear!), pink petal hill & drifting petals
+        const uint16_t kBarkDark  = rgb565(64, 34, 46);
+        const uint16_t kBarkMid   = rgb565(98, 56, 66);
+        const uint16_t kBarkLight = rgb565(138, 92, 98);
+        const uint16_t kSkDeep    = rgb565(214, 98, 158);
+        const uint16_t kSkMid     = rgb565(246, 154, 206);
+        const uint16_t kSkSoft    = rgb565(255, 208, 234);
+        const uint16_t kSkGlow    = rgb565(255, 238, 248);
+
+        // Soft warm sky glow behind tree crown
+        g.fillCircle(96, 52, 84, rgb565(255, 236, 246), 75);
+        g.fillCircle(198, 38, 66, rgb565(248, 244, 255), 55);
+
+        // Far soft sunlit meadow grass peeking subtly along right horizon
+        for (int x = 0; x < w; x += 2) {
+            int gy = 178 + static_cast<int>(5.0f * std::sin(x * 0.014f + 0.5f));
+            if (x > 160) {
+                g.fillRectA(x, gy, 2, 14, rgb565(184, 218, 134), 140);
+            }
+            // Rolling blush-pink petal-carpeted hill
+            int p = h - gy;
+            for (int y = gy; y < h; ++y) {
+                int dy = y - gy;
+                uint8_t r = static_cast<uint8_t>(252 - (dy * 14) / std::max(1, p));
+                uint8_t gr = static_cast<uint8_t>(214 - (dy * 52) / std::max(1, p));
+                uint8_t b = static_cast<uint8_t>(236 - (dy * 26) / std::max(1, p));
+                g.px(x, y, rgb565(r, gr, b));
+                g.px(x + 1, y, rgb565(r, gr, b));
+            }
+        }
+        // Subtle green-grass flecks + dappled fallen blossom patches on lower hill
+        for (int i = 0; i < 42; ++i) {
+            int mx = (i * 53 + 17) % w;
+            int my = 186 + (i * 19) % 50;
+            uint16_t fc = (i % 5 == 0) ? rgb565(168, 208, 118) : ((i % 2 == 0) ? kSkGlow : kSkMid);
+            g.fillRoundRect(mx, my, 5 + (i % 4), 2, 1, fc, 145);
+        }
+        // Soft shadow under tree roots
+        g.fillRoundRect(26, 179, 98, 14, 7, rgb565(174, 118, 146), 125);
+
+        // Ancient gnarled cherry trunk (left side x ~ 68) with spreading roots
+        // Left & right flared roots
+        for (int i = 0; i < 36; ++i) {
+            int rxL = 62 - i;
+            int ryL = 166 + (i * 18) / 36 + static_cast<int>(2.0f * std::sin(i * 0.2f));
+            g.fillCircle(rxL, ryL, std::max(2, 7 - i / 6), kBarkDark);
+            int rxR = 76 + i + i / 5;
+            int ryR = 168 + (i * 16) / 36;
+            g.fillCircle(rxR, ryR, std::max(2, 7 - i / 6), kBarkDark);
+        }
+        // Twisted sculptural trunk column
+        for (int y = 78; y <= 180; ++y) {
+            int sway = static_cast<int>(4.0f * std::sin((y - 80) * 0.06f));
+            int half = 8 + ((y - 78) * 10) / 102;
+            int tx = 68 + sway;
+            g.fillRect(tx - half, y, half * 2, 1, kBarkDark);
+            g.fillRect(tx - half + 2, y, std::max(2, half - 2), 1, kBarkMid);
+            if (y > 96 && ((y % 7) < 3)) {
+                g.fillRect(tx + 2, y, std::max(1, half / 3), 1, kBarkLight);
+            }
+        }
+        // Dramatic sweeping branches arching across upper sky (clear above center eyes!)
+        for (int i = 0; i < 72; ++i) {
+            int bx1 = 64 - (i * 3) / 4;
+            int by1 = 84 - (i * 2) / 3 + static_cast<int>(4.0f * std::sin(i * 0.1f));
+            if (bx1 >= 0) g.fillCircle(bx1, by1, std::max(1, 5 - i / 16), kBarkDark);
+        }
+        for (int i = 0; i < 190; ++i) {
+            int bx2 = 72 + i;
+            int by2 = 74 - static_cast<int>(18.0f * std::sin(i * 0.02f)) - (i * 14) / 190;
+            g.fillCircle(bx2, by2, std::max(1, 5 - i / 42), kBarkDark);
+            if (i > 24 && i < 150 && (i % 34 == 0)) {
+                for (int tw = 0; tw < 18; ++tw) {
+                    g.px(bx2 + tw, by2 - tw / 2, kBarkMid);
+                    g.px(bx2 + tw, by2 - tw / 2 + 1, kBarkDark);
+                }
+            }
+        }
+        for (int i = 0; i < 110; ++i) {
+            int bx3 = 68 + i;
+            int by3 = 90 - (i * 42) / 110 + static_cast<int>(5.0f * std::cos(i * 0.07f));
+            g.fillCircle(bx3, by3, std::max(1, 4 - i / 30), kBarkDark);
+        }
+
+        // Layered sunlit cherry blossom canopy (deep shadow -> vibrant pink -> luminous white crown)
+        static const int kDeepClusters[10][3] = {
+            {18,52,26},{52,66,24},{96,60,26},{138,52,22},{186,44,20},
+            {232,38,20},{276,28,22},{8,28,26},{154,24,24},{214,22,22}
+        };
+        for (int i = 0; i < 10; ++i) g.fillCircle(kDeepClusters[i][0], kDeepClusters[i][1], kDeepClusters[i][2], kSkDeep, 195);
+
+        static const int kMidClusters[12][3] = {
+            {26,38,28},{68,42,30},{114,44,28},{158,36,26},{202,32,24},
+            {248,26,22},{292,16,24},{12,18,26},{84,22,28},{128,18,26},
+            {184,14,24},{236,12,24}
+        };
+        for (int i = 0; i < 12; ++i) g.fillCircle(kMidClusters[i][0], kMidClusters[i][1], kMidClusters[i][2], kSkMid, 215);
+
+        static const int kSoftClusters[10][3] = {
+            {34,26,22},{76,28,24},{122,28,22},{166,22,20},{210,18,18},
+            {256,14,18},{18,8,20},{96,10,22},{148,10,20},{198,8,18}
+        };
+        for (int i = 0; i < 10; ++i) g.fillCircle(kSoftClusters[i][0], kSoftClusters[i][1], kSoftClusters[i][2], kSkSoft, 215);
+
+        static const int kGlowClusters[6][3] = {{52,18,16},{98,16,18},{142,16,14},{188,12,14},{24,18,14},{240,10,14}};
+        for (int i = 0; i < 6; ++i) g.fillCircle(kGlowClusters[i][0], kGlowClusters[i][1], kGlowClusters[i][2], kSkGlow, 225);
+
+        // Delicate floating sakura petals drifting diagonally across the blue sky & petal hill
+        for (int i = 0; i < 28; ++i) {
+            int sway = static_cast<int>(12.0f * std::sin(t * 0.14f + i * 1.1f));
+            int px = (static_cast<int>(i * 47 + t * 2.2f) + sway) % (w + 18);
+            if (px < 0) px += (w + 18);
+            px -= 9;
+            int py = static_cast<int>((i * 29 + t * (1 + (i % 2))) % (h + 18)) - 9;
+            uint16_t pc = (i % 4 == 0) ? kSkDeep : ((i % 2 == 0) ? kSkMid : kSkGlow);
+            int pw = 4 + ((i + static_cast<int>(t / 3)) % 2);
+            int ph = 2 + ((i + static_cast<int>(t / 4)) % 2);
+            g.fillRoundRect(px, py, pw, ph, 1, pc, 215);
+        }
+    } else if (wp == Wallpaper::NEBULA) {
+        // Rich swirling cosmic dust clouds + pulsing pulsar stars
+        g.fillCircle(64 + static_cast<int>(10 * std::sin(t * 0.04f)), 88, 66, rgb565(178, 52, 168), 65);
+        g.fillCircle(248 - static_cast<int>(12 * std::cos(t * 0.05f)), 138, 72, rgb565(32, 152, 206), 60);
+        g.fillCircle(148, 174, 58, rgb565(214, 96, 138), 45);
+        g.fillCircle(216, 62, 46, rgb565(108, 68, 214), 55);
+        for (int i = 0; i < 38; ++i) {
+            uint8_t a = static_cast<uint8_t>(95 + 150 * (0.5f + 0.5f * std::sin(t * 0.28f + i * 1.1f)));
+            int sx = (i * 89 + 13) % w, sy = (i * 43 + 7) % h;
+            uint16_t sc = (i % 5 == 0) ? kCyan : ((i % 3 == 0) ? kRose : kPearl);
+            g.fillCircle(sx, sy, (i % 8 == 0) ? 2 : 1, sc, a);
+        }
+    } else {
+        g.fillCircle(90, 120, 68, kViolet, 45);
+        g.fillCircle(230, 115, 62, kCyan, 30);
+        for (int i = 0; i < 18; ++i) g.fillCircle((i * 67 + 15) % w, h - static_cast<int>((t + i * 23) % h), 1, (i % 2 == 0) ? kLavender : kCyan, 120);
+    }
+}
+
+// ============================================================
+// Header & Footer
+// ============================================================
+static void formatTimeDate(char* timeBuf, size_t timeLen, char* dateBuf, size_t dateLen) {
+    time_t now = 0; time(&now);
+    if (now > 1700000000) {
+        struct tm ti = {}; localtime_r(&now, &ti);
+        int hr = ti.tm_hour % 12; if (hr == 0) hr = 12;
+        snprintf(timeBuf, timeLen, "%d:%02d %s", hr, ti.tm_min, ti.tm_hour >= 12 ? "PM" : "AM");
+        static const char* kD[7] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
+        static const char* kM[12] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
+        snprintf(dateBuf, dateLen, "%s, %s %d", kD[ti.tm_wday % 7], kM[ti.tm_mon % 12], ti.tm_mday);
+    } else {
+        snprintf(timeBuf, timeLen, "--:--"); snprintf(dateBuf, dateLen, "SYNCING...");
+    }
+}
+
+static void drawHeader(const Gfx& g, const char* title, bool showBack, const RuntimeStatus& st) {
+    g.fillRectA(0, 0, g.w, 32, kMidnight, 175);
+    int tx = 10;
+    if (showBack) { g.text(10, 9, "<", kCyan, 2, 20); tx = 28; }
+    g.text(tx, 11, title, kPearl, 1, 155);
+    char tb[20], db[24]; formatTimeDate(tb, sizeof(tb), db, sizeof(db));
+    int tw = static_cast<int>(std::strlen(tb)) * 6;
+    g.wifi(g.w - tw - 34, 10, st.wifiConnected, nasha::wifi::getRssi(), st.relayConnected);
+    g.text(g.w - tw - 10, 11, tb, kPearl, 1, tw + 4);
+}
+
+static void drawFooter(const Gfx& g, const RuntimeStatus& st, const char* rightText, uint8_t pageIdx, uint8_t pageCount) {
+    if (s_screen != Screen::HOME) {
+        g.fillRectA(0, 208, g.w, 32, kMidnight, 185);
+    }
+    g.strokeRoundRect(10, 219, 18, 10, 2, kLavender, 210);
+    g.fillRect(28, 222, 2, 4, kLavender);
+    const auto& ph = nasha::hub::getPhoneInfo();
+    if (ph.valid && ph.batteryPct >= 0) {
+        char batt[16];
+        snprintf(batt, sizeof(batt), "%d%%", ph.batteryPct);
+        g.text(35, 221, batt, kMidnight, 1, 44);
+        g.text(34, 220, batt, kMint, 1, 44);
+    }
+
+    if (pageCount > 1) {
+        int startX = 128 - (pageCount * 5);
+        for (uint8_t i = 0; i < pageCount; ++i) g.fillCircle(startX + i * 10, 224, (i == pageIdx) ? 3 : 2, (i == pageIdx) ? kCyan : kLavender, 220);
+    }
+    g.homeIcon(160, 224, s_screen == Screen::HOME);
+    const char* rt = rightText ? rightText : "";
+    if (rt[0]) {
+        int rw = static_cast<int>(std::strlen(rt)) * 6;
+        g.text(g.w - rw - 10, 220, rt, st.micMuted ? kAmber : kCyan, 1, 96);
+    }
+}
+
+// ============================================================
+// Screen Renderers (All 15 Live!)
+// ============================================================
+static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, (st.tick * s_cfg.speedPct) / 100U, s_cfg.loopAnim);
+    if (s_cfg.visorHalo) {
+        g.fillRoundRect(34, 52, 252, 134, 34, kMidnight, 135);
+        g.strokeRoundRect(34, 52, 252, 134, 34, kLavender, 80);
+    }
+    char tb[20], db[24]; formatTimeDate(tb, sizeof(tb), db, sizeof(db));
+    // Edge-to-edge wallpaper: NO dark top bar! Subtle 1px drop shadow keeps floating text crisp on bright skies.
+    g.text(13, 9, st.botName, kMidnight, 1, 100);
+    g.text(12, 8, st.botName, kPearl, 1, 100);
+    if (s_cfg.wallpaper == Wallpaper::SD_GIF) {
+        g.text(69, 9, "GIF", kMidnight, 1, 30);
+        g.text(68, 8, "GIF", kRose, 1, 30);
+    }
+    g.text(13, 21, db, kMidnight, 1, 120);
+    g.text(12, 20, db, kLavender, 1, 120);
+    int tw = static_cast<int>(std::strlen(tb)) * 12;
+    // Dynamic spacing so Wi-Fi + '!' never overlaps 4-digit or 5-digit clock times!
+    g.wifi(g.w - tw - 36, 12, st.wifiConnected, nasha::wifi::getRssi(), st.relayConnected);
+    g.text(g.w - tw - 9, 11, tb, kMidnight, 2, tw + 6);
+    g.text(g.w - tw - 10, 10, tb, kPearl, 2, tw + 6);
+
+    const int cx = 160 + st.driftX, eyeY = 104, eyeW = 54;
+    int eyeH = (st.blink == 2) ? 6 : (st.blink == 1 ? 24 : 52);
+    if (st.expr == FaceExpr::SLEEPY) eyeH = 12;
+    uint16_t eyeCol = (st.expr == FaceExpr::LISTENING) ? kMint : (st.expr == FaceExpr::THINKING ? kAmber : kCyan);
+    g.fillRoundRect(cx - 106, eyeY + 26, 26, 12, 6, kRose, 130);
+    g.fillRoundRect(cx + 80, eyeY + 26, 26, 12, 6, kRose, 130);
+    g.fillRoundRect(cx - 76, eyeY - eyeH / 2 - 4, eyeW + 8, eyeH + 8, 18, eyeCol, 60);
+    g.fillRoundRect(cx + 14, eyeY - eyeH / 2 - 4, eyeW + 8, eyeH + 8, 18, eyeCol, 60);
+    g.fillRoundRect(cx - 72, eyeY - eyeH / 2, eyeW, eyeH, (eyeH < 16) ? 3 : 16, eyeCol);
+    g.fillRoundRect(cx + 18, eyeY - eyeH / 2, eyeW, eyeH, (eyeH < 16) ? 3 : 16, eyeCol);
+    if (eyeH >= 32) { g.fillCircle(cx - 56, eyeY - 12, 6, kPearl, 220); g.fillCircle(cx + 34, eyeY - 12, 6, kPearl, 220); }
+    if (st.expr == FaceExpr::SPEAKING) {
+        for (int i = 0; i < 7; ++i) { int bh = 5 + static_cast<int>(16.0f * (0.5f + 0.5f * std::sin(st.tick * 0.7f + i * 1.1f))); g.fillRoundRect(132 + i * 9, 160 - bh / 2, 5, bh, 2, eyeCol); }
+    } else if (st.expr == FaceExpr::LISTENING) {
+        int r = 10 + static_cast<int>(4.0f * std::sin(st.tick * 0.45f)); g.fillRoundRect(160 - r, 152, r * 2, 12, 6, eyeCol);
+    } else if (st.expr == FaceExpr::THINKING) {
+        for (int i = 0; i < 3; ++i) g.fillCircle(146 + i * 14, 158, 4, kAmber, ((st.tick / 3) % 3 == static_cast<uint32_t>(i)) ? 255 : 90);
+    } else {
+        for (int i = -14; i <= 14; ++i) g.fillCircle(160 + i, 158 - (i * i) / 28, 2, kCyan, 230);
+    }
+    if (st.caption && st.caption[0] && st.expr != FaceExpr::IDLE) g.textC(160, 178, st.caption, kPearl, 1, 220);
+    drawFooter(g, st, "", 0, 0);
+}
+
+static void drawMenuIcon(const Gfx& g, int cx, int cy, int idx) {
+    switch (idx) {
+        case 0: // Face Studio — cute robot head w/ antenna & glowing cyan eyes
+            g.fillRect(cx - 1, cy - 17, 2, 6, kLavender);
+            g.fillCircle(cx, cy - 18, 2, kCyan);
+            g.fillRoundRect(cx - 14, cy - 10, 28, 22, 6, kPearl);
+            g.fillRoundRect(cx - 11, cy - 7, 22, 16, 4, kMidnight);
+            g.fillRoundRect(cx - 8, cy - 3, 6, 6, 2, kCyan);
+            g.fillRoundRect(cx + 2, cy - 3, 6, 6, 2, kCyan);
+            g.fillRect(cx - 4, cy + 5, 8, 2, kRose);
+            break;
+        case 1: // Arcade — colorful gamepad controller
+            g.fillRoundRect(cx - 16, cy - 9, 32, 18, 7, kViolet);
+            g.fillCircle(cx - 10, cy + 2, 7, kViolet);
+            g.fillCircle(cx + 10, cy + 2, 7, kViolet);
+            g.fillRect(cx - 12, cy - 2, 8, 3, kPearl);
+            g.fillRect(cx - 9, cy - 5, 3, 9, kPearl);
+            g.fillCircle(cx + 7, cy - 3, 2, kCyan);
+            g.fillCircle(cx + 11, cy + 1, 2, kRose);
+            g.fillCircle(cx + 7, cy + 4, 2, kMint);
+            break;
+        case 2: // Media Centre — stacked photo & play card
+            g.fillRoundRect(cx - 14, cy - 11, 24, 18, 4, kViolet);
+            g.fillRoundRect(cx - 10, cy - 7, 24, 18, 4, kCyan);
+            g.fillRoundRect(cx - 8, cy - 5, 20, 14, 3, kMidnight);
+            for (int i = 0; i < 6; ++i) g.fillRect(cx - 1 + i, cy - 1 + i / 2, 1, 7 - i, kPearl);
+            break;
+        case 3: // Planner — calendar page w/ colored header
+            g.fillRoundRect(cx - 12, cy - 11, 24, 24, 4, kPearl);
+            g.fillRoundRect(cx - 12, cy - 11, 24, 8, 3, kMint);
+            g.fillRect(cx - 7, cy - 14, 3, 5, kLavender);
+            g.fillRect(cx + 4, cy - 14, 3, 5, kLavender);
+            for (int r = 0; r < 2; ++r) for (int c = 0; c < 3; ++c)
+                g.fillRect(cx - 8 + c * 6, cy + r * 5, 4, 3, (r == 0 && c == 1) ? kCyan : kPlumGlass);
+            break;
+        case 4: // Device Centre — microchip CPU die w/ pins
+            for (int i = -7; i <= 7; i += 7) {
+                g.fillRect(cx + i - 1, cy - 15, 2, 30, kLavender);
+                g.fillRect(cx - 15, cy + i - 1, 30, 2, kLavender);
+            }
+            g.fillRoundRect(cx - 11, cy - 11, 22, 22, 4, kPlumGlass);
+            g.strokeRoundRect(cx - 11, cy - 11, 22, 22, 4, kCyan);
+            g.fillRoundRect(cx - 5, cy - 5, 10, 10, 2, kCyan);
+            break;
+        case 5: // Environment — golden sun behind fluffy cloud
+            g.fillCircle(cx + 5, cy - 6, 8, kAmber);
+            g.fillCircle(cx - 6, cy + 2, 7, kPearl);
+            g.fillCircle(cx + 2, cy + 1, 8, kPearl);
+            g.fillCircle(cx + 9, cy + 4, 5, kPearl);
+            g.fillRect(cx - 8, cy + 4, 18, 6, kPearl);
+            break;
+        default: // Settings — 8-tooth precision gear
+            g.fillCircle(cx, cy, 10, kLavender);
+            for (int i = 0; i < 8; ++i) {
+                float a = i * 0.785398f;
+                g.fillCircle(cx + static_cast<int>(11.0f * std::cos(a)), cy + static_cast<int>(11.0f * std::sin(a)), 3, kLavender);
+            }
+            g.fillCircle(cx, cy, 5, kMidnight);
+            g.fillCircle(cx, cy, 2, kCyan);
+            break;
+    }
+}
+
+static void drawMainMenu(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 160);
+    drawHeader(g, "MAIN MENU", true, st);
+    static const char* kLbl[7] = {"FACE","ARCADE","MEDIA","PLANNER","DEVICE","ENVIRON","SETTING"};
+    for (int i = 0; i < 4; ++i) {
+        int x = 8 + i * 78;
+        g.card(x, 48, 70, 68, 12, i == 2);
+        drawMenuIcon(g, x + 35, 76, i);
+        g.textC(x + 35, 99, kLbl[i], kPearl, 1, 64);
+    }
+    for (int i = 0; i < 3; ++i) {
+        int x = 47 + i * 78;
+        g.card(x, 128, 70, 68, 12, false);
+        drawMenuIcon(g, x + 35, 156, 4 + i);
+        g.textC(x + 35, 179, kLbl[4 + i], kPearl, 1, 64);
+    }
+    drawFooter(g, st, "7 APPS", 0, 0);
+}
+
+static void drawMediaIcon(const Gfx& g, int cx, int cy, int idx) {
+    switch (idx) {
+        case 0: { // Photos — realistic glass landscape photo frame (gradient sky, glowing sun, snow peaks, lake reflection)
+            const int fx = cx - 18, fy = cy - 13, fw = 36, fh = 26;
+            // Subtle drop shadow + sleek pearl outer frame
+            g.fillRoundRect(fx + 1, fy + 2, fw, fh, 5, kMidnight, 180);
+            g.fillRoundRect(fx, fy, fw, fh, 5, kPearl);
+            // Sky gradient inside frame
+            for (int r = 0; r < 14; ++r) {
+                uint16_t sky = rgb565(static_cast<uint8_t>(26 + r * 6), static_cast<uint8_t>(92 + r * 7), static_cast<uint8_t>(186 + r * 3));
+                g.fillRect(fx + 2, fy + 2 + r, fw - 4, 1, sky);
+            }
+            // Glowing sun + soft halo
+            g.fillCircle(fx + 27, fy + 8, 5, rgb565(255, 212, 108), 110);
+            g.fillCircle(fx + 27, fy + 8, 3, rgb565(255, 244, 186));
+            // Snow-capped far mountain (right)
+            for (int r = 0; r < 11; ++r) {
+                uint16_t mc = (r < 4) ? kPearl : rgb565(74, 88, 128);
+                g.fillRect(fx + 23 - r, fy + 6 + r, r * 2 + 1, 1, mc);
+            }
+            // Layered alpine peak (left) with sunlit ridge + snow cap
+            for (int r = 0; r < 12; ++r) {
+                int lx = fx + 13 - r;
+                if (lx < fx + 2) lx = fx + 2;
+                int lw = r * 2 + 1;
+                if (lx + lw > fx + fw - 2) lw = fx + fw - 2 - lx;
+                uint16_t leftC = (r < 4) ? kPearl : rgb565(34, 108, 92);
+                uint16_t rightC = (r < 4) ? rgb565(222, 232, 246) : rgb565(24, 78, 72);
+                int half = lw / 2;
+                g.fillRect(lx, fy + 5 + r, half, 1, leftC);
+                g.fillRect(lx + half, fy + 5 + r, lw - half, 1, rightC);
+            }
+            // Shimmering lake water strip + sun reflection
+            for (int r = 0; r < 7; ++r) {
+                uint16_t wc = rgb565(static_cast<uint8_t>(22 + r * 2), static_cast<uint8_t>(112 - r * 8), static_cast<uint8_t>(168 - r * 10));
+                g.fillRect(fx + 2, fy + 17 + r, fw - 4, 1, wc);
+            }
+            g.fillRect(fx + 24, fy + 18, 6, 1, rgb565(255, 224, 140));
+            g.fillRect(fx + 25, fy + 20, 4, 1, rgb565(255, 212, 120));
+            // Glossy frame border highlight
+            g.strokeRoundRect(fx, fy, fw, fh, 5, kCyan, 200);
+            break;
+        }
+        case 1: // GIFs — sparkle film badge
+            g.fillRoundRect(cx - 16, cy - 11, 32, 22, 5, kViolet);
+            g.strokeRoundRect(cx - 16, cy - 11, 32, 22, 5, kRose);
+            g.textC(cx, cy - 3, "GIF", kPearl, 1, 28);
+            g.fillCircle(cx - 12, cy - 7, 1, kCyan);
+            g.fillCircle(cx + 12, cy + 7, 1, kAmber);
+            break;
+        case 2: // Wallpapers — layered gradient swatch + star
+            g.fillRoundRect(cx - 16, cy - 11, 32, 22, 5, rgb565(68, 30, 128));
+            g.fillRoundRect(cx - 16, cy - 1, 32, 12, 4, rgb565(22, 118, 168));
+            g.strokeRoundRect(cx - 16, cy - 11, 32, 22, 5, kLavender);
+            g.fillCircle(cx + 7, cy - 5, 4, kRose);
+            g.fillCircle(cx - 7, cy - 5, 2, kPearl);
+            g.fillRect(cx - 8, cy + 2, 16, 2, kCyan);
+            break;
+        case 3: // YouTube Music — sleek red rounded play button
+            g.fillRoundRect(cx - 18, cy - 12, 36, 24, 7, kRed);
+            g.strokeRoundRect(cx - 18, cy - 12, 36, 24, 7, kRose);
+            for (int i = 0; i < 12; ++i) {
+                int len = (i < 6) ? (i + 1) : (12 - i);
+                g.fillRect(cx - 3, cy - 6 + i, len, 1, kPearl);
+            }
+            break;
+        default: // Wireless Transfer — cyan upload wave + arrow
+            g.fillCircle(cx, cy, 14, rgb565(28, 72, 108));
+            g.strokeRoundRect(cx - 14, cy - 14, 28, 28, 14, kCyan);
+            g.fillRect(cx - 1, cy - 7, 3, 14, kPearl);
+            for (int i = 0; i < 5; ++i) g.fillRect(cx - i, cy - 8 + i, i * 2 + 1, 1, kCyan);
+            break;
+    }
+}
+
+static void drawMediaCentre(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 165);
+    drawHeader(g, "MEDIA CENTRE", true, st);
+    static const char* kT[3] = {"PHOTOS","GIFS","WALLPAPERS"};
+    for (int i = 0; i < 3; ++i) {
+        int x = 10 + i * 102;
+        g.card(x, 48, 96, 68, 12, i == 2);
+        drawMediaIcon(g, x + 48, 74, i);
+        g.textC(x + 48, 98, kT[i], kPearl, 1, 90);
+    }
+    g.card(10, 128, 146, 68, 12, false);
+    drawMediaIcon(g, 42, 162, 3);
+    g.textC(104, 150, "YOUTUBE", kPearl, 1, 86);
+    g.textC(104, 166, "MUSIC", kRose, 1, 86);
+
+    g.card(164, 128, 146, 68, 12, false);
+    drawMediaIcon(g, 196, 162, 4);
+    g.textC(256, 150, "WIRELESS", kPearl, 1, 86);
+    g.textC(256, 166, "TRANSFER", kCyan, 1, 86);
+    drawFooter(g, st, nasha::sd::isMounted() ? "SD OK" : "NO SD", 0, 0);
+}
+
+static void drawGallery(const Gfx& g, const RuntimeStatus& st, bool isGif) {
+    if (!nasha::sd::isMounted()) {
+        renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+        g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+        drawHeader(g, isGif ? "GIF GALLERY" : "PHOTO GALLERY", true, st);
+        g.card(40, 74, 240, 88, 12, false);
+        g.textC(160, 100, "NO MICROSD CARD", kAmber, 1, 210);
+        g.textC(160, 122, "INSERT CARD ON GPIO 15", kMutedText, 1, 210);
+        drawFooter(g, st, "NO SD", 0, 0);
+        return;
+    }
+    auto list = nasha::sd::listMedia(isGif);
+    if (list.empty()) {
+        renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+        g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+        drawHeader(g, isGif ? "GIF GALLERY" : "PHOTO GALLERY", true, st);
+        g.card(36, 74, 248, 88, 12, false);
+        g.textC(160, 100, isGif ? "NO GIFS YET" : "NO PHOTOS YET", kCyan, 1, 220);
+        g.textC(160, 122, isGif ? "SHARE EXPRESSION FROM APP" : "SEND PHOTO FROM APP", kMutedText, 1, 220);
+        drawFooter(g, st, "0 FILES", 0, 0);
+        return;
+    }
+    if (s_gallerySel >= static_cast<int>(list.size())) s_gallerySel = 0;
+
+    // Full-screen Photo Viewer or Live GIF Player when user clicks/taps an item!
+    if (s_mediaViewerOpen) {
+        const auto& cur = list[s_gallerySel];
+        if (!s_viewBuf) {
+            s_viewBuf = static_cast<uint16_t*>(heap_caps_malloc(static_cast<size_t>(g.w) * g.h * 2U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        bool loaded = false;
+        if (s_viewBuf) {
+            if (isGif) {
+                static uint32_t s_gifFrame = 0;
+                if (s_gifPlaying) s_gifFrame++;
+                if (std::strcmp(s_loadedViewName, cur.name.c_str()) != 0) {
+                    s_gifFrame = 0;
+                    std::strncpy(s_loadedViewName, cur.name.c_str(), sizeof(s_loadedViewName) - 1);
+                }
+                uint16_t fc = 0;
+                loaded = nasha::sd::loadGifFrameToRgb565(cur.name, s_gifFrame, s_viewBuf, g.w, g.h, fc);
+            } else {
+                if (std::strcmp(s_loadedViewName, cur.name.c_str()) != 0) {
+                    if (nasha::sd::loadPhotoToRgb565(cur.name, s_viewBuf, g.w, g.h)) {
+                        std::strncpy(s_loadedViewName, cur.name.c_str(), sizeof(s_loadedViewName) - 1);
+                    }
+                }
+                loaded = (s_loadedViewName[0] != '\0');
+            }
+        }
+        if (loaded) {
+            std::memcpy(g.fb, s_viewBuf, static_cast<size_t>(g.w) * g.h * 2U);
+        } else {
+            g.fillRect(0, 0, g.w, g.h, kMidnight);
+            g.textC(160, 108, isGif ? "CANNOT PLAY GIF" : "CANNOT OPEN PHOTO", kAmber, 1, 260);
+            g.textC(160, 128, cur.name.c_str(), kMutedText, 1, 260);
+        }
+        // Subtle top filename pill
+        g.fillRectA(0, 0, g.w, 24, kMidnight, 165);
+        g.text(10, 8, cur.name.c_str(), kPearl, 1, 220);
+        if (cur.favourite) g.heart(298, 12, 4, kRose, 245);
+        char idxBuf[16]; snprintf(idxBuf, sizeof(idxBuf), "%d/%u", s_gallerySel + 1, static_cast<unsigned>(list.size()));
+        g.text(248, 8, idxBuf, kCyan, 1, 44);
+
+        if (s_confirmDelete) {
+            g.fillRoundRect(48, 86, 224, 78, 12, kMidnight, 245);
+            g.strokeRoundRect(48, 86, 224, 78, 12, kRed, 255);
+            g.textC(160, 98, isGif ? "DELETE GIF?" : "DELETE PHOTO?", kAmber, 1, 200);
+            g.card(62, 122, 86, 30, 8, true); g.textC(105, 133, "DELETE", kRed, 1, 76);
+            g.card(172, 122, 86, 30, 8, false); g.textC(215, 133, "CANCEL", kPearl, 1, 76);
+        } else {
+            // Translucent bottom action bar
+            g.fillRectA(0, 200, g.w, 40, kMidnight, 205);
+            if (isGif) {
+                // GIF Player: BACK | PLAY/PAUSE | DELETE (no SET WP!)
+                g.card(10, 206, 94, 28, 8, false);       g.textC(57, 216, "BACK", kPearl, 1, 84);
+                g.card(112, 206, 96, 28, 8, s_gifPlaying); g.textC(160, 216, s_gifPlaying ? "PAUSE" : "PLAY", s_gifPlaying ? kCyan : kMint, 1, 86);
+                g.card(216, 206, 94, 28, 8, false);      g.textC(263, 216, "DELETE", kAmber, 1, 84);
+            } else {
+                // Photo Viewer: BACK | FAV | SET WP | DELETE
+                g.card(6, 206, 70, 28, 8, false);         g.textC(41, 216, "BACK", kPearl, 1, 62);
+                g.card(84, 206, 72, 28, 8, cur.favourite); g.textC(120, 216, cur.favourite ? "FAVED" : "FAV", kRose, 1, 64);
+                g.card(164, 206, 72, 28, 8, true);        g.textC(200, 216, "SET WP", kCyan, 1, 64);
+                g.card(244, 206, 70, 28, 8, false);       g.textC(279, 216, "DELETE", kAmber, 1, 62);
+            }
+        }
+        return;
+    }
+
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    uint8_t totalPages = static_cast<uint8_t>((list.size() + 5) / 6);
+    if (s_galleryPage >= totalPages) s_galleryPage = 0;
+    char hdr[32];
+    if (totalPages > 1) snprintf(hdr, sizeof(hdr), "%s (%u/%u)", isGif ? "GIF GALLERY" : "PHOTOS", s_galleryPage + 1, totalPages);
+    else snprintf(hdr, sizeof(hdr), "%s", isGif ? "GIF GALLERY" : "PHOTO GALLERY");
+    drawHeader(g, hdr, true, st);
+
+    // Lazily allocate reusable 320x240 decode buffer for thumbnail extraction
+    if (!s_viewBuf) {
+        s_viewBuf = static_cast<uint16_t*>(heap_caps_malloc(static_cast<size_t>(g.w) * g.h * 2U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+
+    int startIdx = s_galleryPage * 6;
+    for (int slot = 0; slot < kThumbSlots && (startIdx + slot) < static_cast<int>(list.size()); ++slot) {
+        const auto& item = list[startIdx + slot];
+        int x = 10 + (slot % 3) * 102;
+        int y = 44 + (slot / 3) * 78;
+
+        // Decode & cache 90x66 real thumbnail once per slot
+        if (!s_thumbBuf[slot]) {
+            s_thumbBuf[slot] = static_cast<uint16_t*>(heap_caps_malloc(kThumbW * kThumbH * 2U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        if (s_thumbBuf[slot] && s_viewBuf &&
+            (s_thumbIsGif[slot] != isGif || std::strcmp(s_thumbName[slot], item.name.c_str()) != 0)) {
+            bool ok = false;
+            if (isGif) {
+                uint16_t fc = 0;
+                ok = nasha::sd::loadGifFrameToRgb565(item.name, 0, s_viewBuf, g.w, g.h, fc);
+            } else {
+                ok = nasha::sd::loadPhotoToRgb565(item.name, s_viewBuf, g.w, g.h);
+            }
+            if (ok) {
+                for (int ty = 0; ty < kThumbH; ++ty) {
+                    int sy = (ty * g.h) / kThumbH;
+                    for (int tx = 0; tx < kThumbW; ++tx) {
+                        s_thumbBuf[slot][ty * kThumbW + tx] = s_viewBuf[sy * g.w + (tx * g.w) / kThumbW];
+                    }
+                }
+            }
+            s_thumbIsGif[slot] = isGif;
+            std::strncpy(s_thumbName[slot], item.name.c_str(), sizeof(s_thumbName[slot]) - 1);
+            s_thumbName[slot][sizeof(s_thumbName[slot]) - 1] = '\0';
+            s_thumbOk[slot] = ok;
+        }
+
+        // Draw rounded preview card with REAL photo / GIF thumbnail!
+        g.card(x, y, 96, 72, 10, (startIdx + slot) == s_gallerySel);
+        if (s_thumbBuf[slot] && s_thumbOk[slot]) {
+            for (int ty = 0; ty < kThumbH; ++ty) {
+                std::memcpy(g.fb + (y + 3 + ty) * g.w + (x + 3), s_thumbBuf[slot] + ty * kThumbW, kThumbW * sizeof(uint16_t));
+            }
+            // Small dark translucent filename pill at bottom of thumbnail
+            g.fillRectA(x + 3, y + 54, kThumbW, 15, kMidnight, 185);
+            g.textC(x + 48, y + 58, item.name.c_str(), kPearl, 1, 86);
+        } else {
+            g.textC(x + 48, y + 28, isGif ? "GIF" : "IMG", isGif ? kRose : kCyan, 1, 40);
+            g.textC(x + 48, y + 48, item.name.c_str(), kPearl, 1, 86);
+        }
+        if (isGif) {
+            g.fillRoundRect(x + 6, y + 6, 24, 12, 3, kMidnight, 200);
+            g.text(x + 9, y + 8, "GIF", kRose, 1, 20);
+        }
+        if (item.favourite) {
+            g.heart(x + 84, y + 12, 4, kRose, 245);
+        }
+    }
+    char cnt[20]; snprintf(cnt, sizeof(cnt), "%u ITEMS", static_cast<unsigned>(list.size()));
+    drawFooter(g, st, cnt, s_galleryPage, totalPages);
+}
+
+static void drawWallpapers(const Gfx& g, const RuntimeStatus& st) {
+    static uint16_t* s_wpPrev = nullptr;
+    if (!s_wpPrev) {
+        s_wpPrev = static_cast<uint16_t*>(heap_caps_malloc(128U * 98U * 2U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, (st.tick * s_cfg.speedPct) / 100U, s_cfg.loopAnim);
+    // Snapshot clean wallpaper BEFORE drawing overlay/header/cards (eliminates ghost header/border in preview!)
+    if (s_wpPrev) {
+        for (int y = 0; y < 98; ++y) {
+            int sy = (y * g.h) / 98;
+            for (int x = 0; x < 128; ++x) {
+                s_wpPrev[y * 128 + x] = g.fb[sy * g.w + ((x * g.w) / 128)];
+            }
+        }
+    }
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 155);
+    char hdr[32]; snprintf(hdr, sizeof(hdr), "WALLPAPERS (%u/3)", s_page + 1);
+    drawHeader(g, hdr, true, st);
+    g.card(10, 44, 142, 114, 12, true);
+    if (s_wpPrev) {
+        for (int y = 0; y < 98; ++y) {
+            std::memcpy(g.fb + (y + 52) * g.w + 17, s_wpPrev + y * 128, 128 * sizeof(uint16_t));
+        }
+    }
+    // Symmetric preview visor halo & eyes centered at x=81 (both eyes cleanly inside halo!)
+    if (s_cfg.visorHalo) {
+        g.fillRoundRect(30, 72, 102, 54, 16, kMidnight, 145);
+        g.strokeRoundRect(30, 72, 102, 54, 16, kLavender, 90);
+    }
+    g.fillRoundRect(51, 87, 22, 22, 8, kCyan, 230);
+    g.fillRoundRect(89, 87, 22, 22, 8, kCyan, 230);
+    g.fillCircle(57, 93, 2, kPearl, 220);
+    g.fillCircle(95, 93, 2, kPearl, 220);
+    g.textC(81, 138, getWallpaperName(s_cfg.wallpaper), kPearl, 1, 118);
+    static const Wallpaper kWpAll[18] = {
+        Wallpaper::RAIN,      Wallpaper::GALAXY,
+        Wallpaper::STARS,     Wallpaper::HEARTS,
+        Wallpaper::OCEAN,     Wallpaper::FLOWERS,
+        Wallpaper::SNOW,      Wallpaper::WINTER,
+        Wallpaper::SUMMER,    Wallpaper::SPRING,
+        Wallpaper::SUNSET,    Wallpaper::AUTUMN,
+        Wallpaper::AURORA,    Wallpaper::FIREFLIES,
+        Wallpaper::CYBER,     Wallpaper::SAKURA,
+        Wallpaper::NEBULA,    Wallpaper::DEFAULT_LOVEBOT
+    };
+    int start = s_page * 6;
+    for (int i = 0; i < 6 && (start + i) < 18; ++i) {
+        int x = 160 + (i % 2) * 76, y = 44 + (i / 2) * 38;
+        bool sel = (s_cfg.wallpaper == kWpAll[start + i]);
+        g.card(x, y, 70, 32, 8, sel);
+        g.textC(x + 35, y + 12, getWallpaperName(kWpAll[start + i]), sel ? kCyan : kPearl, 1, 64);
+    }
+    char b1[24], b2[24];
+    snprintf(b1, sizeof(b1), "HALO:%s", s_cfg.visorHalo ? "ON" : "OFF");
+    snprintf(b2, sizeof(b2), "SPD:%u%%", s_cfg.speedPct);
+    g.card(10, 166, 94, 30, 8, s_cfg.visorHalo); g.textC(57, 177, b1, kPearl, 1, 86);
+    g.card(112, 166, 94, 30, 8, false); g.textC(159, 177, b2, kCyan, 1, 86);
+    g.card(214, 166, 96, 30, 8, false); g.textC(262, 177, "SET RAIN", kCyan, 1, 88);
+    drawFooter(g, st, s_cfg.loopAnim ? "LOOP ON" : "LOOP OFF", s_page, 3);
+}
+
+static uint32_t hashSong(const char* s) {
+    uint32_t h = 2166136261U;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s ? s : ""); *p; ++p) { h ^= *p; h *= 16777619U; }
+    return h;
+}
+
+static void drawAlbumCover(const Gfx& g, int x, int y, int size, int rad, const char* track) {
+    struct Pal { uint8_t r1, g1, b1, r2, g2, b2, sr, sg, sb; };
+    static const Pal kP[4] = {
+        { 72,  14,  88, 255,  72,  76, 255, 224, 150},
+        {238, 108,  26,  42,  62, 126, 255, 218, 128},
+        { 18,  98, 126,  24, 186, 128, 210, 255, 220},
+        {178,  34,  92, 244, 148,  48, 255, 234, 168},
+    };
+    uint32_t h = hashSong(track);
+    const Pal& p = kP[h % 4];
+    bool sun = (h & 4U) != 0;
+    int cx = x + size / 2, cy = y + size / 2, sunR2 = (size * 24 / 100) * (size * 24 / 100), r2 = rad * rad;
+    uint16_t sunBe = be565(rgb565(p.sr, p.sg, p.sb));
+    g.fillRoundRect(x - 2, y - 2, size + 4, size + 4, rad + 2, rgb565(64, 54, 96));
+    for (int dy = 0; dy < size; ++dy) {
+        uint16_t* row = g.fb + (y + dy) * g.w + x;
+        for (int dx = 0; dx < size; ++dx) {
+            int ox = (dx < rad) ? rad - dx : (dx >= size - rad ? dx - (size - rad - 1) : 0);
+            int oy = (dy < rad) ? rad - dy : (dy >= size - rad ? dy - (size - rad - 1) : 0);
+            if (ox > 0 && oy > 0 && ox * ox + oy * oy > r2) continue;
+            if (sun && (dx - (cx - x)) * (dx - (cx - x)) + (dy - (cy - y)) * (dy - (cy - y)) <= sunR2) { row[dx] = sunBe; continue; }
+            int t = ((dx + dy) * 255) / (2 * (size - 1));
+            row[dx] = be565(rgb565(
+                static_cast<uint8_t>(p.r1 + ((int(p.r2) - int(p.r1)) * t) / 255),
+                static_cast<uint8_t>(p.g1 + ((int(p.g2) - int(p.g1)) * t) / 255),
+                static_cast<uint8_t>(p.b1 + ((int(p.b2) - int(p.b1)) * t) / 255)));
+        }
+    }
+}
+
+static void drawPlayTri(const Gfx& g, int cx, int cy, int h, uint16_t c, bool left) {
+    int half = h / 2;
+    for (int i = 0; i < h; ++i) {
+        int len = (i < half) ? (i + 1) : (h - i);
+        if (left) g.fillRect(cx + half / 2 - len, cy - half + i, len, 1, c);
+        else g.fillRect(cx - half / 2, cy - half + i, len, 1, c);
+    }
+}
+
+static void sanitizeTrackLabel(const char* src, char* dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t j = 0;
+    bool prevSpace = true;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < cap; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        char out = 0;
+        if (c == '|' || c == '/' || c == '\\' || c == '_') {
+            out = ' ';
+        } else if (c >= 0x20 && c <= 0x7E) {
+            out = static_cast<char>(c);
+        } else if (c >= 0x80) {
+            // Skip multi-byte UTF-8 punctuation/emojis so bitmap font never renders '?'
+            out = ' ';
+        }
+        if (out == ' ') {
+            if (prevSpace) continue;
+            prevSpace = true;
+        } else {
+            prevSpace = false;
+        }
+        dst[j++] = out;
+    }
+    while (j > 0 && dst[j - 1] == ' ') --j;
+    dst[j] = '\0';
+}
+
+static void drawSpotify(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 3, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 185);
+    drawHeader(g, "YOUTUBE MUSIC", true, st);
+    const bool hasSong = (st.track && st.track[0] != '\0');
+    char cleanTr[80] = {0};
+    char cleanAr[48] = {0};
+    sanitizeTrackLabel(hasSong ? st.track : "NO SONG", cleanTr, sizeof(cleanTr));
+    sanitizeTrackLabel((st.artist && st.artist[0]) ? st.artist : (hasSong ? "YOUTUBE" : "SAY PLAY A SONG"), cleanAr, sizeof(cleanAr));
+    const char* tr = cleanTr[0] ? cleanTr : "NO SONG";
+    const char* ar = cleanAr[0] ? cleanAr : "YOUTUBE";
+    if (s_hasAlbumArt && s_albumArt) {
+        // Aspect-tight rounded rim hugging actual image content (zero empty top/bottom bars, zero cropped text)
+        const int artH = std::max(54, std::min(118, s_artBot - s_artTop + 1));
+        const int artY = 44 + (118 - artH) / 2;
+        const int rad = (artH < 80) ? 8 : 9;
+        const int r2 = rad * rad;
+        g.fillRoundRect(13, artY - 1, 120, artH + 2, rad + 1, rgb565(96, 80, 148));
+        for (int dy = 0; dy < artH; ++dy) {
+            const int sy = s_artTop + dy;
+            for (int dx = 0; dx < 118; ++dx) {
+                int ox = (dx < rad) ? rad - dx : (dx >= 118 - rad ? dx - (117 - rad) : 0);
+                int oy = (dy < rad) ? rad - dy : (dy >= artH - rad ? dy - (artH - 1 - rad) : 0);
+                if (ox > 0 && oy > 0 && ox * ox + oy * oy > r2) continue;
+                g.fb[(artY + dy) * g.w + (14 + dx)] = s_albumArt[sy * 118 + dx];
+            }
+        }
+    } else {
+        drawAlbumCover(g, 14, 44, 118, 9, tr);
+    }
+
+    // Wrap sanitized song title cleanly across up to 2 lines (no '?' glyphs)
+    {
+        char line1[32] = {0}, line2[32] = {0};
+        size_t tlen = std::strlen(tr);
+        if (tlen <= 26) {
+            std::strncpy(line1, tr, 30);
+        } else {
+            size_t split = 26;
+            for (size_t i = 26; i > 10; --i) {
+                if (tr[i] == ' ' || tr[i] == '-') { split = i; break; }
+            }
+            std::strncpy(line1, tr, std::min<size_t>(split, 30));
+            const char* rest = tr + split;
+            while (*rest == ' ' || *rest == '-') ++rest;
+            std::strncpy(line2, rest, 30);
+        }
+        g.text(146, 50, line1, kPearl, 1, 164);
+        if (line2[0]) g.text(146, 63, line2, kPearl, 1, 164);
+    }
+    g.text(146, 80, ar, kLavender, 1, 164);
+    if (st.album && st.album[0]) g.text(146, 96, st.album, kMutedText, 1, 164);
+
+    // 3 crisp vector buttons: Prev | SINGLE coral-red Square (Playing) <-> green Triangle (Paused) | Next
+    g.card(146, 120, 44, 36, 10, false); // Prev
+    g.fillRect(160, 131, 3, 14, kPearl);
+    drawPlayTri(g, 172, 138, 14, kPearl, true);
+
+    bool ended = st.musicEnded || s_localEnded;
+    bool paused = st.musicPaused || s_localPaused || !hasSong;
+    g.card(198, 120, 58, 36, 10, true);  // Single Play/Pause/Replay toggle
+    if (ended && hasSong) {
+        // Crisp circular Replay arrow ("Play Again")
+        g.fillCircle(227, 138, 10, kSpotGreen);
+        g.fillCircle(227, 138, 7, kPlumGlass);
+        g.fillRect(227, 128, 7, 7, kPlumGlass);
+        drawPlayTri(g, 232, 131, 6, kSpotGreen, false);
+    } else if (paused) {
+        drawPlayTri(g, 227, 138, 18, kSpotGreen, false); // Green triangle -> resume
+    } else {
+        g.fillRoundRect(219, 130, 16, 16, 3, rgb565(255, 86, 98)); // Coral-red square -> pause/stop
+    }
+
+    g.card(264, 120, 44, 36, 10, false); // Next
+    drawPlayTri(g, 280, 138, 14, kPearl, false);
+    g.fillRect(291, 131, 3, 14, kPearl);
+
+    bool validDur = (st.durSec > 15U && st.durSec >= st.posSec);
+    uint32_t total = validDur ? st.durSec : std::max<uint32_t>(st.posSec + 1U, 210U);
+    uint32_t el = std::min(st.posSec, total);
+    char lts[16], rts[16];
+    snprintf(lts, sizeof(lts), "%lu:%02lu", static_cast<unsigned long>(el / 60), static_cast<unsigned long>(el % 60));
+    if (validDur) snprintf(rts, sizeof(rts), "%lu:%02lu", static_cast<unsigned long>(total / 60), static_cast<unsigned long>(total % 60));
+    else snprintf(rts, sizeof(rts), "LIVE");
+    g.text(14, 174, lts, kLavender, 1, 56);
+    if (ended && hasSong) {
+        g.text(118, 174, "PLAY AGAIN", kSpotGreen, 1, 88);
+    }
+    g.text(276, 174, rts, kLavender, 1, 40);
+    g.fillRoundRect(14, 188, 292, 6, 3, kPlumGlass);
+    g.fillRoundRect(14, 188, std::max(8, static_cast<int>((static_cast<uint64_t>(el) * 292U) / total)), 6, 3, kSpotGreen);
+    char vol[20]; snprintf(vol, sizeof(vol), "VOL %d%%+", st.volumePct);
+    drawFooter(g, st, vol, 0, 0);
+}
+
+static void drawTransfer(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    drawHeader(g, "WIRELESS TRANSFER", true, st);
+    auto a = nasha::anim::getStatus();
+    g.card(12, 46, 296, 66, 12, st.wifiConnected);
+    g.text(24, 58, st.wifiConnected ? "WIFI READY" : "WIFI OFFLINE", st.wifiConnected ? kMint : kAmber, 1, 200);
+    char ipLine[56]; snprintf(ipLine, sizeof(ipLine), "HTTP://%s/MEDIA/UPLOAD", st.ipStr);
+    g.text(24, 76, ipLine, kCyan, 1, 270);
+    g.text(24, 92, nasha::sd::isMounted() ? "DEST: /SDCARD/PHOTOS & GIFS" : "SD MISSING (PSRAM ONLY)", kMutedText, 1, 270);
+    g.card(12, 124, 296, 70, 12, s_txActive || a.rxActive);
+    char stLine[64]; int pct = 0;
+    if (s_txActive && s_txTotal > 0) { pct = static_cast<int>((s_txDone * 100ULL) / s_txTotal); snprintf(stLine, sizeof(stLine), "RX %s %d%%", s_txFile, pct); }
+    else if (s_txOk && s_txFile[0]) { pct = 100; snprintf(stLine, sizeof(stLine), "SAVED: %s", s_txFile); }
+    else if (a.rxActive && a.totalBytes > 0) { pct = static_cast<int>((a.rxBytes * 100ULL) / a.totalBytes); snprintf(stLine, sizeof(stLine), "ANIM RX %d%%", pct); }
+    else snprintf(stLine, sizeof(stLine), "WAITING FOR TRANSFER...");
+    g.text(24, 138, stLine, s_txOk ? kMint : kPearl, 1, 270);
+    g.fillRoundRect(24, 158, 272, 10, 5, kMidnight);
+    g.fillRoundRect(24, 158, std::max(10, (pct * 272) / 100), 10, 5, s_txOk ? kMint : kCyan);
+    g.text(24, 176, "320X240 PRE-RESIZED ON PHONE", kMutedText, 1, 270);
+    drawFooter(g, st, s_txActive ? "RX LIVE" : "READY", 0, 0);
+}
+
+static void drawGardenArt(const Gfx& g, int cx, int baseY, uint8_t stage) {
+    g.fillRoundRect(cx - 28, baseY - 22, 56, 22, 5, rgb565(172, 92, 68));
+    g.fillRect(cx - 32, baseY - 26, 64, 7, rgb565(198, 114, 86));
+    g.fillRect(cx - 26, baseY - 21, 52, 4, rgb565(92, 56, 36));
+    if (stage == 0) {
+        g.fillCircle(cx, baseY - 29, 5, kAmber);
+    } else {
+        int stemH = (stage == 1) ? 20 : (stage == 2) ? 34 : (stage == 3) ? 46 : 52;
+        g.fillRect(cx - 2, baseY - 24 - stemH, 4, stemH, kMint);
+        g.fillRoundRect(cx - 18, baseY - 36, 16, 8, 4, kMint);
+        if (stage >= 2) g.fillRoundRect(cx + 2, baseY - 42, 16, 8, 4, kMint);
+        int topY = baseY - 24 - stemH;
+        if (stage == 2) {
+            g.fillCircle(cx, topY - 4, 8, kRose);
+        } else if (stage >= 3) {
+            uint16_t petal = (stage == 4) ? kViolet : kRose;
+            g.fillCircle(cx - 10, topY, 8, petal);
+            g.fillCircle(cx + 10, topY, 8, petal);
+            g.fillCircle(cx, topY - 10, 8, petal);
+            g.fillCircle(cx, topY + 6, 8, petal);
+            if (stage == 4) {
+                g.fillCircle(cx - 8, topY - 8, 7, kRose);
+                g.fillCircle(cx + 8, topY - 8, 7, kRose);
+            }
+            g.fillCircle(cx, topY - 1, 7, kAmber);
+        }
+    }
+}
+
+static void drawFaceStudio(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    const auto& fs = nasha::face_studio::getState();
+
+    if (s_fsSub == 0) {
+        drawHeader(g, "EVOLUTION", true, st);
+        char lv[40]; snprintf(lv, sizeof(lv), "LV.%u %s", fs.level, nasha::face_studio::getLevelTitle(fs.level));
+        g.card(14, 46, 292, 102, 12, true);
+        g.textC(160, 58, lv, kCyan, 1, 270);
+        uint32_t inLvl = fs.xp % 100U;
+        char xpl[40]; snprintf(xpl, sizeof(xpl), "%lu XP  (%lu/100 NEXT)", static_cast<unsigned long>(fs.xp), static_cast<unsigned long>(inLvl));
+        g.textC(160, 76, xpl, kPearl, 1, 270);
+        g.fillRoundRect(30, 92, 260, 10, 5, kMidnight);
+        g.fillRoundRect(30, 92, std::max(8, static_cast<int>((inLvl * 260U) / 100U)), 10, 5, kMint);
+        char stats[64];
+        snprintf(stats, sizeof(stats), "CHATS:%lu  GAMES:%lu  PETS:%lu  REM:%lu",
+                 static_cast<unsigned long>(fs.chatsCount), static_cast<unsigned long>(fs.gamesCount),
+                 static_cast<unsigned long>(fs.petCount), static_cast<unsigned long>(fs.remindersDone));
+        g.textC(160, 118, stats, kLavender, 1, 272);
+        g.card(74, 158, 172, 34, 10, true);
+        g.textC(160, 171, "PET LOVEBOT (+5 XP)", kMint, 1, 158);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+
+    if (s_fsSub == 1) {
+        drawHeader(g, "BOT GARDEN", true, st);
+        g.card(14, 44, 292, 108, 12, true);
+        drawGardenArt(g, 92, 142, fs.gardenStage);
+        char stg[32]; snprintf(stg, sizeof(stg), "STAGE: %s", nasha::face_studio::getGardenName(fs.gardenStage));
+        char wd[32]; snprintf(wd, sizeof(wd), "WATERED: %u DAYS", fs.gardenWaterDays);
+        char md[32]; snprintf(md, sizeof(md), "MOOD: %u%%", fs.moodPct);
+        g.text(160, 66, stg, kMint, 1, 136);
+        g.text(160, 88, wd, kCyan, 1, 136);
+        g.text(160, 110, md, kRose, 1, 136);
+        g.card(74, 158, 172, 34, 10, true);
+        g.textC(160, 171, "WATER PLANT (+20 XP)", kCyan, 1, 158);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+
+    if (s_fsSub == 3) {
+        drawHeader(g, "REWARDS (8 BADGES)", true, st);
+        static const char* kB[8] = {"1ST CHAT", "25 CHATS", "BEST PAL", "GARDENER", "GAMER", "STREAK 3", "ORGANIZED", "EVOLVED"};
+        for (int i = 0; i < 8; ++i) {
+            bool on = (fs.badgeMask & (1U << i)) != 0;
+            int x = 10 + (i % 2) * 154, y = 44 + (i / 2) * 39;
+            g.card(x, y, 146, 33, 8, on);
+            g.fillCircle(x + 18, y + 16, 6, on ? kAmber : kMutedText, on ? 255 : 90);
+            g.text(x + 32, y + 12, kB[i], on ? kPearl : kMutedText, 1, 108);
+        }
+        char bc[24]; snprintf(bc, sizeof(bc), "%d/8 UNLOCKED", nasha::face_studio::getUnlockedBadgeCount());
+        drawFooter(g, st, bc, 0, 0);
+        return;
+    }
+
+    drawHeader(g, "FACE STUDIO", true, st);
+    char evo[36], grd[36], care[36], ach[36];
+    snprintf(evo, sizeof(evo), "LV.%u %luXP", fs.level, static_cast<unsigned long>(fs.xp));
+    snprintf(grd, sizeof(grd), "%s (%uD)", nasha::face_studio::getGardenName(fs.gardenStage), fs.gardenWaterDays);
+    snprintf(care, sizeof(care), "STRK:%u M:%u%%", fs.careStreak, fs.moodPct);
+    snprintf(ach, sizeof(ach), "%d/8 BADGES", nasha::face_studio::getUnlockedBadgeCount());
+    const char* kT[4] = {"EVOLUTION", "GARDEN", "CHECK IN", "REWARDS"};
+    const char* kS[4] = {evo, grd, care, ach};
+    const uint16_t kC[4] = {kCyan, kMint, kRose, kAmber};
+    for (int i = 0; i < 4; ++i) {
+        int x = 10 + (i % 2) * 154, y = 46 + (i / 2) * 78;
+        g.card(x, y, 146, 70, 12, i == 0);
+        g.fillCircle(x + 26, y + 35, 13, kC[i], 90);
+        g.text(x + 48, y + 20, kT[i], kPearl, 1, 92);
+        g.text(x + 48, y + 38, kS[i], kC[i], 1, 92);
+    }
+    drawFooter(g, st, nasha::face_studio::getLevelTitle(fs.level), 0, 0);
+}
+
+static void drawGameIcon(const Gfx& g, int cx, int cy, nasha::arcade::GameId gid) {
+    using G = nasha::arcade::GameId;
+    switch (gid) {
+        case G::SNAKE:
+            g.fillRoundRect(cx - 12, cy - 6, 14, 5, 2, kMint);
+            g.fillRoundRect(cx - 2, cy - 6, 5, 13, 2, kMint);
+            g.fillRoundRect(cx - 12, cy + 3, 15, 5, 2, kCyan);
+            g.fillCircle(cx + 9, cy - 2, 4, kRed);
+            break;
+        case G::TETRIS:
+            g.fillRect(cx - 10, cy - 8, 7, 7, kCyan);
+            g.fillRect(cx - 3, cy - 8, 7, 7, kCyan);
+            g.fillRect(cx + 4, cy - 8, 7, 7, kAmber);
+            g.fillRect(cx - 3, cy - 1, 7, 7, kViolet);
+            g.fillRect(cx + 4, cy - 1, 7, 7, kAmber);
+            g.fillRect(cx - 10, cy + 1, 7, 7, kRose);
+            break;
+        case G::FLAPPY:
+            g.fillRect(cx + 5, cy - 9, 6, 18, kMint);
+            g.fillCircle(cx - 4, cy, 7, kAmber);
+            g.fillRect(cx + 1, cy - 1, 5, 3, kRed);
+            g.fillCircle(cx - 1, cy - 2, 1, kMidnight);
+            break;
+        case G::GAME_2048:
+            g.fillRoundRect(cx - 11, cy - 9, 10, 9, 2, kViolet);
+            g.fillRoundRect(cx + 1, cy - 9, 10, 9, 2, kCyan);
+            g.fillRoundRect(cx - 11, cy + 1, 10, 9, 2, kRose);
+            g.fillRoundRect(cx + 1, cy + 1, 10, 9, 2, kAmber);
+            break;
+        case G::BREAKER:
+            g.fillRect(cx - 12, cy - 8, 7, 4, kRose);
+            g.fillRect(cx - 4, cy - 8, 7, 4, kAmber);
+            g.fillRect(cx + 4, cy - 8, 7, 4, kCyan);
+            g.fillCircle(cx, cy, 3, kPearl);
+            g.fillRoundRect(cx - 10, cy + 6, 20, 4, 2, kMint);
+            break;
+        case G::INVADERS:
+            g.fillRect(cx - 8, cy - 5, 16, 8, kRose);
+            g.fillRect(cx - 5, cy - 8, 3, 3, kRose);
+            g.fillRect(cx + 2, cy - 8, 3, 3, kRose);
+            g.fillRect(cx - 5, cy - 3, 3, 3, kMidnight);
+            g.fillRect(cx + 2, cy - 3, 3, 3, kMidnight);
+            g.fillRect(cx - 1, cy + 5, 2, 5, kAmber);
+            break;
+        case G::MEMORY:
+            g.fillRoundRect(cx - 11, cy - 8, 10, 16, 2, kViolet);
+            g.fillRoundRect(cx + 1, cy - 8, 10, 16, 2, kCyan);
+            g.heart(cx - 6, cy, 2, kRose, 255);
+            g.fillCircle(cx + 6, cy, 2, kAmber);
+            break;
+        case G::TICTACTOE:
+            g.fillRect(cx - 10, cy - 3, 20, 1, kLavender);
+            g.fillRect(cx - 10, cy + 3, 20, 1, kLavender);
+            g.fillRect(cx - 3, cy - 9, 1, 18, kLavender);
+            g.fillRect(cx + 3, cy - 9, 1, 18, kLavender);
+            g.fillCircle(cx - 7, cy - 6, 2, kCyan);
+            g.fillCircle(cx + 7, cy + 6, 2, kRose);
+            break;
+        case G::RUNNER:
+            g.fillRect(cx - 13, cy + 7, 26, 2, kLavender);
+            g.fillCircle(cx - 4, cy - 5, 3, kCyan);
+            g.fillRect(cx - 6, cy - 1, 5, 7, kCyan);
+            g.fillRect(cx + 4, cy + 1, 6, 6, kRose);
+            break;
+        case G::RHYTHM:
+            g.fillRect(cx - 10, cy + 2, 4, 6, kCyan);
+            g.fillRect(cx - 4, cy - 4, 4, 12, kViolet);
+            g.fillRect(cx + 2, cy - 7, 4, 15, kRose);
+            g.fillRect(cx + 8, cy - 1, 4, 9, kMint);
+            break;
+        case G::SIMON:
+            g.fillRoundRect(cx - 10, cy - 8, 9, 8, 3, kCyan);
+            g.fillRoundRect(cx + 1, cy - 8, 9, 8, 3, kAmber);
+            g.fillRoundRect(cx - 10, cy + 1, 9, 8, 3, kMint);
+            g.fillRoundRect(cx + 1, cy + 1, 9, 8, 3, kRose);
+            break;
+        case G::RACING:
+            g.fillRect(cx - 10, cy - 9, 20, 18, kPlumGlass);
+            g.fillRect(cx - 1, cy - 7, 2, 5, kPearl);
+            g.fillRect(cx - 1, cy + 2, 2, 5, kPearl);
+            g.fillRoundRect(cx - 5, cy - 5, 10, 12, 3, kCyan);
+            g.fillRect(cx - 3, cy - 2, 6, 3, kMidnight);
+            break;
+        case G::CHESS:
+            g.fillRect(cx - 8, cy + 5, 16, 4, kAmber);
+            g.fillRect(cx - 6, cy - 2, 12, 7, kPearl);
+            g.fillRect(cx - 8, cy - 7, 3, 5, kAmber);
+            g.fillRect(cx - 1, cy - 9, 3, 7, kAmber);
+            g.fillRect(cx + 5, cy - 7, 3, 5, kAmber);
+            break;
+        case G::SUDOKU:
+        default:
+            g.strokeRoundRect(cx - 10, cy - 9, 20, 18, 2, kPearl);
+            g.fillRect(cx - 3, cy - 9, 1, 18, kCyan);
+            g.fillRect(cx + 3, cy - 9, 1, 18, kCyan);
+            g.fillRect(cx - 10, cy - 3, 20, 1, kCyan);
+            g.fillRect(cx - 10, cy + 3, 20, 1, kCyan);
+            break;
+    }
+}
+
+static void drawArcade(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    char hdr[32]; snprintf(hdr, sizeof(hdr), "ARCADE (%u/3)", s_page + 1);
+    drawHeader(g, hdr, true, st);
+    int start = s_page * 6;
+    for (int i = 0; i < 6 && (start + i) < 14; ++i) {
+        auto gid = static_cast<nasha::arcade::GameId>(start + i + 1);
+        int x = 10 + (i % 3) * 102, y = 46 + (i / 3) * 78;
+        g.card(x, y, 96, 68, 12, i == 0);
+        drawGameIcon(g, x + 48, y + 22, gid);
+        g.textC(x + 48, y + 40, nasha::arcade::getGameName(gid), kPearl, 1, 88);
+        char hi[20]; snprintf(hi, sizeof(hi), "HI:%lu", static_cast<unsigned long>(nasha::arcade::getHighScore(gid)));
+        g.textC(x + 48, y + 54, hi, kMutedText, 1, 88);
+    }
+    drawFooter(g, st, "14 GAMES", s_page, 3);
+}
+
+static void drawMonthCalendarGrid(const Gfx& g, int x, int y, int cellW, int cellH, bool showDow) {
+    time_t now = 0; time(&now);
+    if (now <= 1700000000) {
+        g.textC(x + cellW * 3 + cellW / 2, y + 48, "SYNCING DATE...", kMutedText, 1, 128);
+        return;
+    }
+    struct tm ti = {}; localtime_r(&now, &ti);
+    int year = ti.tm_year + 1900;
+    int mon = ti.tm_mon + 1;
+    int today = ti.tm_mday;
+    int dim = daysInMonth(year, mon);
+    int firstCol = firstWeekdayOfMonth(year, mon);
+    static const char* kM[12] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
+    char mh[24]; snprintf(mh, sizeof(mh), "%s %d", kM[ti.tm_mon % 12], year);
+    g.textC(x + (cellW * 7) / 2, y, mh, kCyan, 1, cellW * 7);
+    int gridY = y + 14;
+    if (showDow) {
+        static const char* kD[7] = {"S","M","T","W","T","F","S"};
+        for (int c = 0; c < 7; ++c) g.text(x + c * cellW + 4, gridY, kD[c], kLavender, 1, cellW);
+        gridY += 14;
+    }
+    for (int d = 1; d <= dim; ++d) {
+        int slot = firstCol + (d - 1);
+        int col = slot % 7, row = slot / 7;
+        int dx = x + col * cellW, dy = gridY + row * cellH;
+        if (d == today) g.fillRoundRect(dx - 1, dy - 2, cellW - 2, cellH - 3, 4, kCyan, 230);
+        char ds[12]; snprintf(ds, sizeof(ds), "%d", d);
+        g.text(dx + (d < 10 ? 4 : 1), dy + 1, ds, d == today ? kMidnight : kPearl, 1, cellW);
+    }
+}
+
+static void drawPlannerSubList(const Gfx& g, const RuntimeStatus& st) {
+    if (s_plannerSub == 7) {
+        drawHeader(g, "CALENDAR", true, st);
+        g.card(18, 44, 284, 156, 12, true);
+        drawMonthCalendarGrid(g, 36, 52, 36, 20, true);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+    if (s_plannerSub == 0) {
+        auto rems = nasha::sync::listActiveReminders();
+        int pages = std::max(1, static_cast<int>((rems.size() + 3) / 4));
+        if (s_plannerSubPage >= pages) s_plannerSubPage = pages - 1;
+        drawHeader(g, "REMINDERS (TAP=DONE)", true, st);
+        if (rems.empty()) {
+            g.card(28, 70, 264, 78, 12, false);
+            g.textC(160, 102, "NO ACTIVE REMINDERS", kMint, 1, 240);
+        } else {
+            int start = s_plannerSubPage * 4;
+            for (int i = 0; i < 4 && (start + i) < static_cast<int>(rems.size()); ++i) {
+                const auto& r = rems[start + i];
+                int y = 44 + i * 39;
+                g.card(12, y, 296, 33, 8, i == 0);
+                g.fillCircle(26, y + 16, 5, kCyan, 210);
+                g.text(38, y + 7, r.title.c_str(), kPearl, 1, 254);
+                char dt[48]; snprintf(dt, sizeof(dt), "%s %s", r.date.c_str(), r.timeStr.c_str());
+                g.text(38, y + 19, dt, kLavender, 1, 254);
+            }
+        }
+        drawFooter(g, st, "TAP DONE", s_plannerSubPage, pages);
+        return;
+    }
+    std::vector<nasha::hub::PlannerItem> items;
+    const char* title = "LIST";
+    if (s_plannerSub == 1) { title = "ALERTS"; items = nasha::hub::getAlerts(); }
+    else if (s_plannerSub == 2) { title = "MISSED CALLS"; items = nasha::hub::getMissedCalls(); }
+    else if (s_plannerSub == 3) { title = "BIRTHDAYS"; items = nasha::hub::getBirthdays(); }
+    else if (s_plannerSub == 4) { title = "ANNIVERSARY"; items = nasha::hub::getAnniversaries(); }
+    else if (s_plannerSub == 5) { title = "NOTES"; items = nasha::hub::getNotes(); }
+    else if (s_plannerSub == 6) { title = "TO-DO LIST"; items = nasha::hub::getTodos(); }
+    int pages = std::max(1, static_cast<int>((items.size() + 3) / 4));
+    if (s_plannerSubPage >= pages) s_plannerSubPage = pages - 1;
+    drawHeader(g, title, true, st);
+    if (items.empty()) {
+        g.card(28, 70, 264, 78, 12, false);
+        g.textC(160, 102, "NO SYNCED ITEMS YET", kMutedText, 1, 240);
+    } else {
+        int start = s_plannerSubPage * 4;
+        for (int i = 0; i < 4 && (start + i) < static_cast<int>(items.size()); ++i) {
+            const auto& it = items[start + i];
+            int y = 44 + i * 39;
+            g.card(12, y, 296, 33, 8, i == 0);
+            g.text(24, y + 7, it.title.c_str(), kPearl, 1, 268);
+            if (!it.sub.empty()) g.text(24, y + 19, it.sub.c_str(), kCyan, 1, 268);
+        }
+    }
+    drawFooter(g, st, "BACK", s_plannerSubPage, pages);
+}
+
+static void drawPlanner(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    if (s_plannerSub >= 0) { drawPlannerSubList(g, st); return; }
+    drawHeader(g, "PLANNER", true, st);
+    g.card(10, 46, 148, 150, 12, true);
+    drawMonthCalendarGrid(g, 18, 54, 19, 17, true);
+    static const char* kR0[4] = {"REMINDERS", "ALERTS", "MISSED CALLS", "BIRTHDAYS"};
+    static const char* kR1[4] = {"ANNIVERSARY", "NOTES", "TO-DO LIST", "CALENDAR"};
+    const char* const* rows = (s_page == 0) ? kR0 : kR1;
+    for (int i = 0; i < 4; ++i) {
+        int y = 46 + i * 38;
+        g.card(168, y, 142, 32, 8, false);
+        g.text(180, y + 12, rows[i], kPearl, 1, 120);
+    }
+    drawFooter(g, st, "TAP ROW", s_page, 2);
+}
+
+static void drawDeviceCentre(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    if (s_dcSub == 0) {
+        drawHeader(g, "SYSTEM DETAILS", true, st);
+        uint8_t mac[6] = {}; esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        char l1[48], l2[48], l3[48], l4[48];
+        uint32_t up = static_cast<uint32_t>(esp_timer_get_time() / 1000000LL);
+        snprintf(l1, sizeof(l1), "MAC %02X:%02X:%02X:%02X:%02X:%02X", mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+        snprintf(l2, sizeof(l2), "IP %s  (%ddBm)", st.wifiConnected ? st.ipStr : "OFF", nasha::wifi::getRssi());
+        snprintf(l3, sizeof(l3), "UP %luh %lum %lus", static_cast<unsigned long>(up / 3600), static_cast<unsigned long>((up % 3600) / 60), static_cast<unsigned long>(up % 60));
+        snprintf(l4, sizeof(l4), "INT:%uKB DMA:%uKB PS:%uKB",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024U),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) / 1024U),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024U));
+        g.card(12, 46, 296, 150, 12, true);
+        g.text(24, 62, l1, kCyan, 1, 272);
+        g.text(24, 86, l2, kPearl, 1, 272);
+        std::string ssid = nasha::wifi::getSsid();
+        char lssid[48]; snprintf(lssid, sizeof(lssid), "SSID: %s", ssid.empty() ? "--" : ssid.c_str());
+        g.text(24, 110, lssid, kLavender, 1, 272);
+        g.text(24, 134, l3, kMint, 1, 272);
+        g.text(24, 158, l4, kAmber, 1, 272);
+        drawFooter(g, st, "FIND PHN", 0, 0);
+        return;
+    }
+    drawHeader(g, "DEVICE CENTRE", true, st);
+    const auto& ph = nasha::hub::getPhoneInfo();
+    auto sd = nasha::sd::getSpaceInfo();
+    float chipT = 0; bool hasT = nasha::hub::getChipTempC(chipT);
+    char phBatt[24], sdStr[24], tStr[24], rssi[24], psram[24];
+    if (ph.valid && ph.batteryPct >= 0) snprintf(phBatt, sizeof(phBatt), "%d%%%s", ph.batteryPct, ph.charging ? "+" : "");
+    else snprintf(phBatt, sizeof(phBatt), "--");
+    if (sd.mounted) snprintf(sdStr, sizeof(sdStr), "%lluMB", static_cast<unsigned long long>((sd.totalBytes - sd.usedBytes) / (1024ULL * 1024ULL)));
+    else snprintf(sdStr, sizeof(sdStr), "NO SD");
+    if (hasT) snprintf(tStr, sizeof(tStr), "%.1fC", chipT);
+    else snprintf(tStr, sizeof(tStr), "N/A");
+    snprintf(rssi, sizeof(rssi), st.wifiConnected ? "%ddBm" : "OFF", nasha::wifi::getRssi());
+    snprintf(psram, sizeof(psram), "%.1fMB", heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / (1024.0f * 1024.0f));
+    const char* labels[6] = {"PHONE BATT", "CHIP TEMP", "WIFI RSSI", "SD FREE", "PSRAM FREE", "RELAY"};
+    const char* vals[6] = {phBatt, tStr, rssi, sdStr, psram, st.relayConnected ? "ONLINE" : "OFFLINE"};
+    uint16_t cols[6] = {ph.valid ? kMint : kMutedText, hasT ? kCyan : kMutedText, st.wifiConnected ? kCyan : kAmber, sd.mounted ? kMint : kAmber, kLavender, st.relayConnected ? kMint : kAmber};
+    for (int i = 0; i < 6; ++i) {
+        int x = 10 + (i % 3) * 102, y = 46 + (i / 3) * 76;
+        g.card(x, y, 96, 68, 12, false);
+        g.textC(x + 48, y + 18, labels[i], kLavender, 1, 88);
+        g.textC(x + 48, y + 38, vals[i], cols[i], 1, 88);
+    }
+    drawFooter(g, st, "FIND PHN", 0, 0);
+}
+
+static void drawEnvironment(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    const auto& env = nasha::hub::getEnvInfo();
+    char hdr[36];
+    if (env.valid && !env.city.empty()) snprintf(hdr, sizeof(hdr), "ENV: %s (%u/2)", env.city.c_str(), s_page + 1);
+    else snprintf(hdr, sizeof(hdr), "ENVIRONMENT (%u/2)", s_page + 1);
+    drawHeader(g, hdr, true, st);
+    char vTemp[24], vHum[24], vSun[32], vMoon[24], vUv[24], vAqi[24];
+    if (env.valid) {
+        snprintf(vTemp, sizeof(vTemp), "%.1f C", env.tempC);
+        snprintf(vHum, sizeof(vHum), "%d%%", env.humidityPct);
+        snprintf(vSun, sizeof(vSun), "%s/%s", env.sunrise.empty() ? "--" : env.sunrise.c_str(), env.sunset.empty() ? "--" : env.sunset.c_str());
+        snprintf(vMoon, sizeof(vMoon), "%s", env.moonPhase.empty() ? "--" : env.moonPhase.c_str());
+        if (env.uvIndex >= 0) snprintf(vUv, sizeof(vUv), "UV %.1f", env.uvIndex); else snprintf(vUv, sizeof(vUv), "--");
+        if (env.aqi >= 0) snprintf(vAqi, sizeof(vAqi), "AQI %d", env.aqi); else snprintf(vAqi, sizeof(vAqi), "--");
+    } else {
+        std::strcpy(vTemp, "--"); std::strcpy(vHum, "--"); std::strcpy(vSun, "--");
+        std::strcpy(vMoon, "--"); std::strcpy(vUv, "--"); std::strcpy(vAqi, "--");
+    }
+    const char* labels[8] = {"TEMP (OUT)", "HUMIDITY", "LIGHT SENS", "MOTION", "SUNRISE/SET", "MOON PHASE", "UV INDEX", "AIR QUALITY"};
+    const char* vals[8] = {vTemp, vHum, "NO SENSOR", "NO SENSOR", vSun, vMoon, vUv, vAqi};
+    int start = s_page * 4;
+    for (int i = 0; i < 4; ++i) {
+        int idx = start + i, x = 10 + (i % 2) * 154, y = 46 + (i / 2) * 78;
+        g.card(x, y, 146, 70, 12, false);
+        g.textC(x + 73, y + 18, labels[idx], kLavender, 1, 134);
+        bool live = env.valid && idx != 2 && idx != 3;
+        g.textC(x + 73, y + 38, vals[idx], live ? kMint : kMutedText, 1, 134);
+    }
+    drawFooter(g, st, "REFRESH", s_page, 2);
+}
+
+static void drawSettingsSub(const Gfx& g, const RuntimeStatus& st) {
+    if (s_settingsSub == 0) {
+        drawHeader(g, "WIFI & SCAN", true, st);
+        std::string ssid = nasha::wifi::getSsid();
+        char cur[56]; snprintf(cur, sizeof(cur), "%s | %s (%ddBm)", ssid.empty() ? "OFFLINE" : ssid.c_str(), st.wifiConnected ? st.ipStr : "NO IP", nasha::wifi::getRssi());
+        g.card(12, 44, 296, 28, 8, st.wifiConnected);
+        g.text(22, 54, cur, st.wifiConnected ? kMint : kAmber, 1, 276);
+        if (s_wifiCount == 0) {
+            g.card(12, 78, 296, 82, 10, false);
+            g.textC(160, 114, s_wifiScanned ? "NO 2.4GHZ NETWORKS FOUND" : "TAP SCAN BELOW", kMutedText, 1, 270);
+        } else {
+            for (int i = 0; i < s_wifiCount && i < 4; ++i) {
+                int y = 78 + i * 21;
+                g.card(12, y, 296, 19, 5, false);
+                g.text(22, y + 6, s_wifiList[i].ssid, kPearl, 1, 188);
+                char sig[24]; snprintf(sig, sizeof(sig), "%ddBm %s", s_wifiList[i].rssi, s_wifiList[i].open ? "OPEN" : "SEC");
+                g.text(214, y + 6, sig, s_wifiList[i].rssi > -68 ? kMint : kAmber, 1, 88);
+            }
+        }
+        g.card(12, 168, 142, 30, 8, true); g.textC(83, 179, "SCAN WIFI", kCyan, 1, 128);
+        g.card(166, 168, 142, 30, 8, false); g.textC(237, 179, "START AP MODE", kAmber, 1, 128);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+    if (s_settingsSub == 1) {
+        drawHeader(g, "BLUETOOTH", true, st);
+        const auto& ph = nasha::hub::getPhoneInfo();
+        g.card(14, 56, 292, 118, 12, ph.valid && ph.btConnected);
+        g.textC(160, 80, (ph.valid && ph.btConnected) ? "PHONE BT: CONNECTED" : "PHONE BT: NOT LINKED", (ph.valid && ph.btConnected) ? kMint : kMutedText, 1, 260);
+        g.textC(160, 108, ph.btName.empty() ? "NO DEVICE NAME" : ph.btName.c_str(), kCyan, 1, 260);
+        g.textC(160, 136, "ESP32 USES WIFI + RELAY", kLavender, 1, 260);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+    if (s_settingsSub == 4) {
+        drawHeader(g, "AI BACKEND", true, st);
+        g.card(14, 56, 292, 118, 12, st.relayConnected);
+        g.textC(160, 80, "TRANSPORT: CLOUDFLARE WSS", kCyan, 1, 260);
+        g.textC(160, 106, st.relayConnected ? "STATUS: CONNECTED" : "STATUS: RECONNECTING", st.relayConnected ? kMint : kAmber, 1, 260);
+        g.textC(160, 134, "TTS: KOKORO ADPCM 4:1", kLavender, 1, 260);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+    if (s_settingsSub == 5) {
+        drawHeader(g, "WAKE WORD", true, st);
+        auto d = nasha::wake::getDiagnostics();
+        auto c = nasha::wake::getConfig();
+        char l1[48], l2[48], l3[48];
+        snprintf(l1, sizeof(l1), "PHRASE: \"NASHA\" (MULTINET6)");
+        snprintf(l2, sizeof(l2), "TRIGGERS: %lu   CONT: %s", static_cast<unsigned long>(d.triggerCount), c.continuousListening ? "ON" : "OFF");
+        snprintf(l3, sizeof(l3), "NOISE: %.0f  MIN RMS: %.0f", d.noiseFloorRms, c.minTriggerRms);
+        g.card(14, 56, 292, 118, 12, true);
+        g.textC(160, 82, l1, kCyan, 1, 268);
+        g.textC(160, 110, l2, kMint, 1, 268);
+        g.textC(160, 138, l3, kLavender, 1, 268);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+    if (s_settingsSub == 11) {
+        drawHeader(g, "RELAY STATUS", true, st);
+        g.card(14, 56, 292, 118, 12, st.relayConnected);
+        g.textC(160, 80, st.relayConnected ? "NASHA RELAY: ONLINE" : "NASHA RELAY: OFFLINE", st.relayConnected ? kMint : kAmber, 1, 260);
+        g.textC(160, 108, st.appOnline ? "PHONE APP: ONLINE" : "PHONE APP: STANDBY", st.appOnline ? kCyan : kMutedText, 1, 260);
+        g.textC(160, 136, "AUTO LAN <-> RELAY ENABLED", kLavender, 1, 260);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+    if (s_settingsSub == 12) {
+        drawHeader(g, "SD STORAGE", true, st);
+        if (!s_sdCacheValid) refreshSdStorageCache(false);
+        const auto& sd = s_sdSpaceCache;
+        if (!sd.mounted) {
+            g.card(14, 52, 292, 108, 12, false);
+            g.textC(160, 74, "NO MICROSD CARD MOUNTED", kAmber, 1, 260);
+            char eb[48]; snprintf(eb, sizeof(eb), "ERR: %s", esp_err_to_name(s_sdLastErr));
+            g.textC(160, 98, eb, kRed, 1, 260);
+            g.textC(160, 122, "SPI3: CS15 SCK21 MOSI47 MISO2", kLavender, 1, 268);
+        } else {
+            uint64_t freeMb = (sd.totalBytes > sd.usedBytes) ? (sd.totalBytes - sd.usedBytes) / (1024ULL * 1024ULL) : 0;
+            uint64_t totMb = sd.totalBytes / (1024ULL * 1024ULL);
+            uint64_t usedMb = sd.usedBytes / (1024ULL * 1024ULL);
+            char sum[72]; snprintf(sum, sizeof(sum), "FREE %lluMB / %lluMB (USED %lluMB)",
+                                   static_cast<unsigned long long>(freeMb), static_cast<unsigned long long>(totMb), static_cast<unsigned long long>(usedMb));
+            g.card(12, 44, 296, 28, 8, true);
+            g.textC(160, 54, sum, kMint, 1, 280);
+            static const char* kDirs[6] = {"photos", "gifs", "tones", "replies", "themes", "games"};
+            for (int i = 0; i < 6; ++i) {
+                const auto& fs = s_sdFolderCache[i];
+                int x = 12 + (i % 2) * 151, y = 78 + (i / 2) * 29;
+                char row[36];
+                uint64_t kb = fs.totalBytes / 1024ULL;
+                if (kb >= 1024) snprintf(row, sizeof(row), "%s:%lu (%.1fM)", kDirs[i], static_cast<unsigned long>(fs.fileCount), kb / 1024.0f);
+                else snprintf(row, sizeof(row), "%s:%lu (%lluK)", kDirs[i], static_cast<unsigned long>(fs.fileCount), static_cast<unsigned long long>(kb));
+                g.card(x, y, 145, 25, 6, false);
+                g.text(x + 8, y + 9, row, kPearl, 1, 130);
+            }
+        }
+        g.card(80, 170, 160, 30, 8, true);
+        g.textC(160, 181, "RESCAN SD CARD", kCyan, 1, 146);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+    drawHeader(g, "ABOUT LOVEBOT", true, st);
+    uint8_t mac[6] = {}; esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    const auto& id = nasha::sync::getIdentity();
+    char lm[48], lf[48], lb[48], lp[48];
+    snprintf(lm, sizeof(lm), "MAC %02X:%02X:%02X:%02X:%02X:%02X", mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+    snprintf(lf, sizeof(lf), "ESP-IDF %s", IDF_VER);
+    snprintf(lb, sizeof(lb), "BOT: %s  USER: %s", id.botName.c_str(), id.userNickname.c_str());
+    snprintf(lp, sizeof(lp), "FW BUILD: %s", __DATE__);
+    g.card(12, 46, 296, 148, 12, true);
+    g.text(24, 64, "LOVEBOT ESP32-S3 N16R8", kCyan, 1, 272);
+    g.text(24, 88, lf, kPearl, 1, 272);
+    g.text(24, 112, lp, kLavender, 1, 272);
+    g.text(24, 136, lm, kMint, 1, 272);
+    g.text(24, 160, lb, kAmber, 1, 272);
+    drawFooter(g, st, "BACK", 0, 0);
+}
+
+static void drawSettings(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    if (s_settingsSub >= 0) { drawSettingsSub(g, st); return; }
+    char hdr[32]; snprintf(hdr, sizeof(hdr), "SETTINGS (%u/4)", s_page + 1);
+    drawHeader(g, hdr, true, st);
+    const auto& ph = nasha::hub::getPhoneInfo();
+    auto sd = nasha::sd::getSpaceInfo();
+    char vWifi[40], vBt[24], vVol[24], vBrt[24], vCont[24], vSlp[20], vSd[24];
+    snprintf(vWifi, sizeof(vWifi), "%s", st.wifiConnected ? st.ipStr : "OFFLINE");
+    snprintf(vBt, sizeof(vBt), "%s", (ph.valid && ph.btConnected) ? "PHONE BT" : "N/A");
+    snprintf(vVol, sizeof(vVol), "%d%%", st.volumePct);
+    snprintf(vBrt, sizeof(vBrt), "%u%%", s_cfg.brightnessPct);
+    snprintf(vCont, sizeof(vCont), "%s", nasha::wake::getConfig().continuousListening ? "ON" : "OFF");
+    if (s_sleepMin == 0) std::strcpy(vSlp, "ALWAYS ON");
+    else snprintf(vSlp, sizeof(vSlp), "%u MIN", s_sleepMin);
+    if (sd.mounted) {
+        uint64_t freeMb = (sd.totalBytes > sd.usedBytes) ? (sd.totalBytes - sd.usedBytes) / (1024ULL * 1024ULL) : 0;
+        if (freeMb >= 1024) snprintf(vSd, sizeof(vSd), "%.1f GB FREE", freeMb / 1024.0f);
+        else snprintf(vSd, sizeof(vSd), "%llu MB FREE", static_cast<unsigned long long>(freeMb));
+    } else snprintf(vSd, sizeof(vSd), "NO SD (TAP)");
+    const char* keys[14] = {"WIFI","BLUETOOTH","BRIGHTNESS","AUDIO VOL","AI BACKEND","WAKE WORD","CONT LISTEN","LANGUAGE","THEMES","SLEEP MODE","TOUCH CAL","RELAY","STORAGE","ABOUT"};
+    const char* vals[14] = {vWifi, vBt, vBrt, vVol, "RELAY WSS", "NASHA", vCont, "EN", getWallpaperName(s_cfg.wallpaper), vSlp, nasha::touch::isReady() ? "TAP CAL" : "NO TOUCH", st.relayConnected ? "ONLINE" : "OFFLINE", vSd, "INFO >"};
+    int start = s_page * 4;
+    for (int i = 0; i < 4 && (start + i) < 14; ++i) {
+        int y = 44 + i * 39;
+        g.card(12, y, 296, 33, 8, false);
+        g.text(24, y + 13, keys[start + i], kPearl, 1, 140);
+        int vw = static_cast<int>(std::strlen(vals[start + i])) * 6;
+        g.text(296 - vw, y + 13, vals[start + i], kCyan, 1, 130);
+    }
+    drawFooter(g, st, "TAP ROW", s_page, 4);
+}
+
+static void drawAlerts(const Gfx& g, const RuntimeStatus& st) {
+    renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
+    g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
+    auto alerts = nasha::hub::getAlerts();
+    if (s_alertSel >= 0 && static_cast<size_t>(s_alertSel) < alerts.size()) {
+        const auto& a = alerts[s_alertSel];
+        drawHeader(g, "ALERT DETAIL", true, st);
+        g.card(12, 46, 296, 104, 12, true);
+        g.text(24, 56, a.title.c_str(), kCyan, 1, 272);
+        g.fillRectA(24, 70, 272, 1, kCyan, 90);
+        g.textWrapped(24, 78, a.sub.c_str(), kPearl, 2, 272, 3, 21);
+        g.card(80, 160, 160, 34, 10, true);
+        g.textC(160, 173, "DISMISS ALERT", kRed, 1, 146);
+        drawFooter(g, st, "BACK", 0, 0);
+        return;
+    }
+    drawHeader(g, "ALERTS", true, st);
+    if (!alerts.empty()) {
+        // Dedicated top-right X Clear-All pill (never collides with center Home button!)
+        g.fillRoundRect(272, 7, 38, 22, 6, rgb565(92, 26, 42), 230);
+        g.strokeRoundRect(272, 7, 38, 22, 6, kRed, 220);
+        g.textC(291, 14, "X", kRed, 1, 20);
+    }
+    if (alerts.empty()) {
+        char rem[40]; snprintf(rem, sizeof(rem), "ACTIVE REMINDERS: %d", nasha::sync::getActiveReminderCount());
+        g.card(12, 48, 296, 56, 12, true);
+        g.text(24, 62, rem, kCyan, 1, 270);
+        g.text(24, 82, "FILTERED BY CONTROL MANAGER", kLavender, 1, 270);
+        g.card(12, 118, 296, 56, 12, false);
+        g.text(24, 132, st.relayConnected ? "RELAY: CONNECTED" : "RELAY: OFFLINE", kPearl, 1, 270);
+        g.text(24, 152, "SWIPE HOME ANYTIME", kMutedText, 1, 270);
+        drawFooter(g, st, "0/0", 0, 0);
+    } else {
+        int pages = std::max(1, static_cast<int>((alerts.size() + 3) / 4));
+        if (s_alertsPage >= pages) s_alertsPage = pages - 1;
+        int start = s_alertsPage * 4;
+        for (int i = 0; i < 4 && (start + i) < static_cast<int>(alerts.size()); ++i) {
+            const auto& a = alerts[start + i];
+            int y = 44 + i * 39;
+            uint16_t tCol = kCyan;
+            if (a.title.rfind("Missed Call", 0) == 0) tCol = kAmber;
+            else if (a.title.rfind("WhatsApp", 0) == 0) tCol = kMint;
+            g.card(12, y, 296, 33, 8, i == 0);
+            g.text(24, y + 7, a.title.c_str(), tCol, 1, 232);
+            g.text(24, y + 19, a.sub.c_str(), kPearl, 1, 232);
+            // Crisp per-row X dismiss pill
+            g.fillRoundRect(272, y + 6, 26, 21, 5, kMidnight, 210);
+            g.strokeRoundRect(272, y + 6, 26, 21, 5, kRed, 160);
+            g.textC(285, y + 13, "X", kRed, 1, 16);
+        }
+        char pg[24]; snprintf(pg, sizeof(pg), "%d/%d", s_alertsPage + 1, pages);
+        drawFooter(g, st, pg, s_alertsPage, pages);
+        if (pages > 1) {
+            // Visible < and > paging arrows flanking the Home icon
+            g.fillRoundRect(68, 213, 38, 22, 6, kPlumGlass, 230);
+            g.textC(87, 220, "<", kCyan, 1, 20);
+            g.fillRoundRect(214, 213, 38, 22, 6, kPlumGlass, 230);
+            g.textC(233, 220, ">", kCyan, 1, 20);
+        }
+    }
+}
+
+static void drawToast(const Gfx& g) {
+    if (!s_toastMsg[0]) return;
+    if ((esp_timer_get_time() / 1000LL) >= s_toastUntilMs) { s_toastMsg[0] = '\0'; return; }
+    int tw = std::min(280, static_cast<int>(std::strlen(s_toastMsg)) * 6 + 24);
+    int tx = (g.w - tw) / 2;
+    g.fillRoundRect(tx, 174, tw, 24, 8, kMidnight, 235);
+    g.strokeRoundRect(tx, 174, tw, 24, 8, kCyan, 220);
+    g.textC(g.w / 2, 182, s_toastMsg, kCyan, 1, tw - 12);
+}
+
+void renderScreen(uint16_t* fb, uint16_t w, uint16_t h, const RuntimeStatus& st) {
+    if (!fb) return;
+    if (nasha::arcade::isActive()) {
+        nasha::arcade::tickAndRender(fb, w, h, static_cast<uint32_t>(esp_timer_get_time() / 1000LL));
+        return;
+    }
+    const Gfx g{fb, w, h};
+    switch (s_screen) {
+        case Screen::HOME:          drawHomeDashboard(g, st); break;
+        case Screen::MAIN_MENU:     drawMainMenu(g, st); break;
+        case Screen::MEDIA_CENTRE:  drawMediaCentre(g, st); break;
+        case Screen::PHOTO_GALLERY: drawGallery(g, st, false); break;
+        case Screen::GIF_GALLERY:   drawGallery(g, st, true); break;
+        case Screen::WALLPAPERS:    drawWallpapers(g, st); break;
+        case Screen::SPOTIFY:       drawSpotify(g, st); break;
+        case Screen::TRANSFER:      drawTransfer(g, st); break;
+        case Screen::FACE_STUDIO:   drawFaceStudio(g, st); break;
+        case Screen::ARCADE:        drawArcade(g, st); break;
+        case Screen::PLANNER:       drawPlanner(g, st); break;
+        case Screen::DEVICE_CENTRE: drawDeviceCentre(g, st); break;
+        case Screen::ENVIRONMENT:   drawEnvironment(g, st); break;
+        case Screen::SETTINGS:      drawSettings(g, st); break;
+        case Screen::ALERTS:        drawAlerts(g, st); break;
+    }
+    drawToast(g);
+    uint32_t effBrt = s_cfg.brightnessPct;
+    if (s_sleepMin > 0 && s_lastInputMs > 0 && !nasha::arcade::isActive() && s_screen != Screen::SPOTIFY) {
+        int64_t idleMs = (esp_timer_get_time() / 1000LL) - s_lastInputMs;
+        if (idleMs > static_cast<int64_t>(s_sleepMin) * 60000LL) {
+            effBrt = 12;
+        }
+    }
+    if (effBrt < 100) {
+        uint32_t sc = effBrt;
+        size_t n = static_cast<size_t>(w) * h;
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t c = be565(fb[i]);
+            fb[i] = be565(static_cast<uint16_t>(((((c >> 11) & 0x1F) * sc) / 100U << 11) |
+                                                ((((c >> 5) & 0x3F) * sc) / 100U << 5) |
+                                                (((c & 0x1F) * sc) / 100U)));
+        }
+    }
+}
+
+}  // namespace nasha::ui

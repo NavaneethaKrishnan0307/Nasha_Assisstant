@@ -14,7 +14,13 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
-CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+# Avoid esp-aes DMA internal-RAM bounce-buffer OOM when decrypting large PSRAM TLS records
+# CONFIG_MBEDTLS_HARDWARE_AES is not set
+# CONFIG_MBEDTLS_DYNAMIC_BUFFER is not set
+
+# Long filenames on microSD so /sdcard/photos, /sdcard/gifs (.rgb565/.lbg/.jpg), and /sdcard/replies work reliably
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=128
 
 # Custom 16MB partition table with 5MB SPIFFS 'model' partition for ESP-SR MultiNet
 CONFIG_PARTITION_TABLE_CUSTOM=y
@@ -25,16 +31,21 @@ CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
 CONFIG_MODEL_IN_FLASH=y
 CONFIG_SR_MN_EN_MULTINET6_QUANT=y
 
-# FreeRTOS / stack sizing
+# FreeRTOS / stack sizing & keep lwIP TCP/IP stack off CPU 1 (reserved for MultiNet6 + audio)
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_FREERTOS_HZ=1000
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+
+# Keep 64 KB internal DMA SRAM free for Wi-Fi, lwIP & dual TLS WebSockets (move >4 KB allocations into 8 MB PSRAM!)
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
 
 # Separate TX mutex so send_text/telemetry NEVER contends with busy RX audio streams
 CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK=y
 CONFIG_ESP_WS_CLIENT_BUFFERS_IN_EXT_RAM=y
-# Larger TCP receive/send window for smooth 24 kHz continuous music streaming
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
-CONFIG_LWIP_TCP_WND_DEFAULT=32768
+# Balanced TCP windows for smooth 64 kbps ADPCM music streaming without starving internal DMA RAM
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=8192
+CONFIG_LWIP_TCP_WND_DEFAULT=16384
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
 CONFIG_LWIP_MAX_SOCKETS=16
 # CRITICAL: 48 kHz 20ms LBAU UDP packets are 1976 bytes (>1500 MTU = 2 IPv4 fragments!)

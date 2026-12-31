@@ -30,6 +30,13 @@ void stop();
 // Requests a fresh 6-character pairing code from nasha-ai (prints to log + TFT).
 bool requestPairingCode(bool forceRefresh = true);
 
+// Wakes the paused LBRA poller on demand (e.g. when media_control "play" arrives)
+// without enabling noisy polling at boot.
+void wakePolling();
+
+// Notifies LBRA of Wi-Fi link changes so it pauses TLS polling cleanly during reconnects.
+void onWifiStateChanged(bool up);
+
 Stats getStats();
 
 }  // namespace nasha::lbra_audio

@@ -1,6 +1,10 @@
 #include "lbra_audio_receiver.h"
 #include "audio_output.h"
 #include "display_ili9341.h"
+#include "ima_adpcm.h"
+#include "relay_client.h"
+#include "udp_audio_receiver.h"
+#include "wake_word.h"
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
@@ -29,14 +33,16 @@ static constexpr uint8_t  kTypeAudioPcm     = 1;
 static constexpr uint8_t  kTypeSilence      = 2;
 static constexpr uint8_t  kTypeSync         = 3;
 static constexpr uint8_t  kTypeStop         = 4;
+static constexpr uint8_t  kCodecPcmS16Le    = 0;
+static constexpr uint8_t  kCodecImaAdpcm    = 1;
 static constexpr uint8_t  kFlagNonSilent    = 0x01;
 static constexpr uint8_t  kFlagSync         = 0x02;
 static constexpr uint32_t kTargetRateHz     = 24000;
 static constexpr size_t   kMaxBinFrameBytes = 24576; // Supports 48 kHz 200 ms (19224 B)
 static constexpr size_t   kMaxOutSamples    = 6144;  // Supports 48->24 kHz 200 ms (4800 samples)
-static constexpr int64_t  kStreamTimeoutMs  = 4500;  // Exact match to CloudflareAudioReceiverClient.kt
-static constexpr int64_t  kTelemetryMs      = 1200;  // Exact match to CloudflareAudioReceiverClient.kt
-static constexpr uint32_t kJoinPollMs       = 2500;  // Exact match to CloudflareAudioReceiverClient.kt
+static constexpr int64_t  kStreamTimeoutMs  = 20000; // Tolerate 5-15 s cellular stalls without cutting playback
+static constexpr int64_t  kTelemetryMs      = 3000;  // Gentler telemetry TX to reduce TLS contention on slow hotspots
+static constexpr uint32_t kJoinPollMs       = 3500;  // Slightly gentler poll interval to reduce TLS churn
 
 static std::string s_baseHost = "nasha-ai.navaneethakrishnan0307.workers.dev";
 static std::string s_deviceId;
@@ -57,15 +63,27 @@ static volatile uint32_t s_lastSeq = 0;
 static volatile uint32_t s_sampleRateHz = 48000;
 static volatile uint32_t s_packetsRx = 0;
 static volatile uint32_t s_packetsDropped = 0;
+static volatile uint32_t s_nonSilentRx = 0;
+static volatile uint32_t s_silentRx = 0;
+static volatile uint32_t s_statsWireBytes = 0;
+static volatile uint32_t s_statsPcmBytes = 0;
+static volatile uint32_t s_statsPrevRx = 0;
+static volatile uint8_t  s_lastCodec = 0;
+static volatile int64_t s_lastStatsLogMs = 0;
 static volatile int64_t s_lastPacketMs = 0;
 static volatile bool s_forcePairFlag = false;
+static volatile bool s_wifiUp = true;
+// Paused at boot to avoid 5s blocking TLS handshake watchdog & 403 churn; run serial 'audiopair' to link.
+static volatile bool s_authDisabled = true;
 
 static uint8_t* s_binReasmBuf = nullptr;
 static size_t s_binReasmLen = 0;
-static char s_txtReasmBuf[2048];
+static constexpr size_t kTxtReasmCap = 2048;
+static char* s_txtReasmBuf = nullptr;
 static size_t s_txtReasmLen = 0;
 static uint8_t s_lastOpCode = 0;
 static int16_t* s_outBuf = nullptr;
+static int16_t* s_resampleBuf = nullptr;
 
 static inline uint16_t readU16Le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -76,6 +94,35 @@ static inline uint32_t readU32Le(const uint8_t* p) {
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+static void rotateCredentials() {
+    uint8_t idRnd[4];
+    esp_fill_random(idRnd, sizeof(idRnd));
+    char idBuf[40];
+    snprintf(idBuf, sizeof(idBuf), "lovebot-esp32-%02x%02x%02x%02x",
+             idRnd[0], idRnd[1], idRnd[2], idRnd[3]);
+    s_deviceId = idBuf;
+
+    uint8_t tokRnd[24];
+    esp_fill_random(tokRnd, sizeof(tokRnd));
+    char hex[49];
+    for (size_t i = 0; i < sizeof(tokRnd); ++i) {
+        snprintf(hex + i * 2, 3, "%02x", tokRnd[i]);
+    }
+    hex[48] = '\0';
+    s_deviceToken = hex;
+
+    nvs_handle_t h;
+    if (nvs_open(kNvsNs, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_str(h, "dev_id", s_deviceId.c_str());
+        nvs_set_str(h, "dev_tok", s_deviceToken.c_str());
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    s_paired = false;
+    s_pairingCode = "------";
+    ESP_LOGI(TAG, "Generated fresh Mobile-2-style LBRA credentials: deviceId=%s", s_deviceId.c_str());
 }
 
 static void loadOrCreateCredentials() {
@@ -101,28 +148,10 @@ static void loadOrCreateCredentials() {
         nvs_close(h);
     }
 
-    if (!gotId) {
-        uint8_t mac[6] = {0};
-        esp_read_mac(mac, ESP_MAC_WIFI_STA);
-        char buf[40];
-        snprintf(buf, sizeof(buf), "lovebot-esp32-%02x%02x%02x%02x", mac[2], mac[3], mac[4], mac[5]);
-        s_deviceId = buf;
-    }
-    if (!gotTok) {
-        uint8_t rnd[24];
-        esp_fill_random(rnd, sizeof(rnd));
-        char hex[49];
-        for (size_t i = 0; i < sizeof(rnd); ++i) {
-            snprintf(hex + i * 2, 3, "%02x", rnd[i]);
-        }
-        hex[48] = '\0';
-        s_deviceToken = hex;
-    }
-    if ((!gotId || !gotTok) && nvs_open(kNvsNs, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, "dev_id", s_deviceId.c_str());
-        nvs_set_str(h, "dev_tok", s_deviceToken.c_str());
-        nvs_commit(h);
-        nvs_close(h);
+    if (!gotId || !gotTok) {
+        // Match Mobile 2 (CloudflareAudioReceiverClient.kt): generate a random deviceId
+        // together with its random token so NVS erases never collide with an old server hash.
+        rotateCredentials();
     }
 }
 
@@ -168,7 +197,8 @@ static int httpPostJson(const std::string& path, const std::string& body, std::s
     return status;
 }
 
-static bool doPairRequest(bool refreshCode) {
+static bool doPairRequest(bool refreshCode, int* outHttpStatus = nullptr) {
+    if (outHttpStatus) *outHttpStatus = -1;
     cJSON* req = cJSON_CreateObject();
     cJSON_AddStringToObject(req, "deviceId", s_deviceId.c_str());
     cJSON_AddStringToObject(req, "deviceName", "Nasha ESP32-S3");
@@ -180,8 +210,31 @@ static bool doPairRequest(bool refreshCode) {
     std::string resp;
     int status = httpPostJson("/audio/pair", body, resp);
     cJSON_free(body);
+    if (outHttpStatus) *outHttpStatus = status;
+    if (status == 403) {
+        ESP_LOGW(TAG, "POST /audio/pair HTTP 403 for '%s' (stale server token) — rotating to fresh Mobile-2-style deviceId+token",
+                 s_deviceId.c_str());
+        rotateCredentials();
+        cJSON* retryReq = cJSON_CreateObject();
+        cJSON_AddStringToObject(retryReq, "deviceId", s_deviceId.c_str());
+        cJSON_AddStringToObject(retryReq, "deviceName", "Nasha ESP32-S3");
+        cJSON_AddBoolToObject(retryReq, "refreshCode", true);
+        char* retryBody = cJSON_PrintUnformatted(retryReq);
+        cJSON_Delete(retryReq);
+        if (retryBody) {
+            resp.clear();
+            status = httpPostJson("/audio/pair", retryBody, resp);
+            cJSON_free(retryBody);
+            if (outHttpStatus) *outHttpStatus = status;
+        }
+        refreshCode = true; // Ensure the fresh 6-char code is displayed on TFT
+    }
     if (status != 200) {
-        ESP_LOGW(TAG, "POST /audio/pair failed (http=%d)", status);
+        if (status == 403) {
+            ESP_LOGW(TAG, "POST /audio/pair HTTP 403 (DEVICE_AUTH_FAILED) after rotation — disabling auto-retry until 'audiopair'");
+        } else {
+            ESP_LOGW(TAG, "POST /audio/pair failed (http=%d)", status);
+        }
         return false;
     }
 
@@ -228,12 +281,19 @@ static SessionJoin doSessionJoin() {
     cJSON_free(body);
     if (status == 404) {
         out.notRegistered = true;
+        ESP_LOGW(TAG, "POST /audio/session/join HTTP 404 (not registered) — re-pairing");
         return out;
     }
-    if (status != 200) return out;
+    if (status != 200) {
+        ESP_LOGW(TAG, "POST /audio/session/join failed (http=%d body=%.100s)", status, resp.c_str());
+        return out;
+    }
 
     cJSON* json = cJSON_Parse(resp.c_str());
-    if (!json) return out;
+    if (!json) {
+        ESP_LOGW(TAG, "POST /audio/session/join invalid JSON: %.100s", resp.c_str());
+        return out;
+    }
     if (cJSON_IsTrue(cJSON_GetObjectItem(json, "hasActiveSession"))) {
         const cJSON* jSid = cJSON_GetObjectItem(json, "sessionId");
         const cJSON* jPath = cJSON_GetObjectItem(json, "wsPath");
@@ -249,6 +309,13 @@ static SessionJoin doSessionJoin() {
                 if (cJSON_IsNumber(jSr)) out.sampleRate = static_cast<uint32_t>(jSr->valueint);
             }
             s_paired = true;
+        }
+    } else {
+        static int64_t s_lastNoSessLogMs = 0;
+        int64_t nowMs = esp_timer_get_time() / 1000LL;
+        if (nowMs - s_lastNoSessLogMs >= 15000) {
+            s_lastNoSessLogMs = nowMs;
+            ESP_LOGI(TAG, "Polling /audio/session/join (id=%s): no active session yet", s_deviceId.c_str());
         }
     }
     cJSON_Delete(json);
@@ -317,6 +384,7 @@ static void handleLbraBinary(const uint8_t* data, size_t len) {
     uint32_t seq       = readU32Le(data + 8);
     uint32_t rate      = readU32Le(data + 12);
     uint16_t pLen      = readU16Le(data + 20);
+    uint8_t codec      = data[22];
     uint8_t flags      = data[23];
     if (ver != kVersion || kHeaderSize + pLen > len) {
         s_packetsDropped = s_packetsDropped + 1;
@@ -347,29 +415,107 @@ static void handleLbraBinary(const uint8_t* data, size_t len) {
     s_lastSeq = seq;
     s_hasLastSeq = true;
     s_sampleRateHz = rate;
-    s_lastPacketMs = esp_timer_get_time() / 1000LL;
+    s_lastCodec = codec;
+    int64_t nowRxMs = esp_timer_get_time() / 1000LL;
+    if (s_lastPacketMs > 0) {
+        int64_t gapMs = nowRxMs - s_lastPacketMs;
+        if (gapMs > 1500) {
+            ESP_LOGW(TAG, "LBRA RX gap=%lldms (after rx=%lu seq=%lu ring=%lu%% intFree=%u B)",
+                     static_cast<long long>(gapMs),
+                     static_cast<unsigned long>(s_packetsRx),
+                     static_cast<unsigned long>(seq),
+                     static_cast<unsigned long>(nasha::audio_out::getBufferFillPct()),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+        }
+    }
+    s_lastPacketMs = nowRxMs;
     if (!s_receiving) {
         s_receiving = true;
-        ESP_LOGI(TAG, "Cloudflare LBRA audio ACTIVE (%lu Hz, %u ch, exact Mobile-2 protocol)",
-                 static_cast<unsigned long>(rate), ch);
+        ESP_LOGI(TAG, "Cloudflare LBRA audio ACTIVE (%lu Hz, %u ch, codec=%s)",
+                 static_cast<unsigned long>(rate), ch,
+                 (codec == kCodecImaAdpcm) ? "IMA-ADPCM 4:1" : "PCM16");
     }
     s_packetsRx = s_packetsRx + 1;
+    s_statsWireBytes = s_statsWireBytes + static_cast<uint32_t>(len);
+    if (isNonSilent) {
+        s_nonSilentRx = s_nonSilentRx + 1;
+    } else {
+        s_silentRx = s_silentRx + 1;
+    }
 
     if (pLen > 0 && s_outBuf) {
         if (!isNonSilent) {
-            // Exact Mobile-2 receiver: never queue silence, flush promptly after 3 silent frames!
+            // Exact Mobile-2 receiver: never queue silence, flush promptly after sustained silent frames!
             nasha::audio_out::pushMusicPcm24k(data + kHeaderSize, 2, /*isNonSilent=*/false, /*isLanUdp=*/false);
         } else {
-            size_t outSamples = convertTo24kMono(data + kHeaderSize, pLen, rate, ch, s_outBuf, kMaxOutSamples);
+            size_t outSamples = 0;
+            if (codec == kCodecImaAdpcm) {
+                outSamples = nasha::ima_adpcm::decode(data + kHeaderSize, pLen, s_outBuf, kMaxOutSamples);
+                if (outSamples > 0 && rate != kTargetRateHz && rate >= 8000) {
+                    if (rate == 48000) {
+                        size_t n = outSamples / 2;
+                        for (size_t i = 0; i < n; ++i) {
+                            s_outBuf[i] = static_cast<int16_t>((static_cast<int32_t>(s_outBuf[i * 2]) + s_outBuf[i * 2 + 1]) / 2);
+                        }
+                        outSamples = n;
+                    } else if (rate == 16000 && s_resampleBuf) {
+                        // Clean linear 2:3 upsample (16 kHz -> 24 kHz native I2S) into separate PSRAM buffer (zero overlap!)
+                        size_t outN = (outSamples * 3U) / 2U;
+                        if (outN > kMaxOutSamples) outN = kMaxOutSamples;
+                        for (size_t k = 0; k < outN; ++k) {
+                            size_t pair = k / 3U;
+                            size_t rem = k % 3U;
+                            size_t i0 = pair * 2U;
+                            if (i0 >= outSamples) i0 = outSamples - 1;
+                            size_t i1 = (i0 + 1 < outSamples) ? (i0 + 1) : i0;
+                            size_t i2 = (i0 + 2 < outSamples) ? (i0 + 2) : i1;
+                            if (rem == 0) {
+                                s_resampleBuf[k] = s_outBuf[i0];
+                            } else if (rem == 1) {
+                                s_resampleBuf[k] = static_cast<int16_t>((static_cast<int32_t>(s_outBuf[i0]) + 2 * static_cast<int32_t>(s_outBuf[i1])) / 3);
+                            } else {
+                                s_resampleBuf[k] = static_cast<int16_t>((2 * static_cast<int32_t>(s_outBuf[i1]) + static_cast<int32_t>(s_outBuf[i2])) / 3);
+                            }
+                        }
+                        std::memcpy(s_outBuf, s_resampleBuf, outN * sizeof(int16_t));
+                        outSamples = outN;
+                    }
+                }
+            } else {
+                outSamples = convertTo24kMono(data + kHeaderSize, pLen, rate, ch, s_outBuf, kMaxOutSamples);
+            }
             if (outSamples > 0) {
+                size_t outBytes = outSamples * sizeof(int16_t);
+                s_statsPcmBytes = s_statsPcmBytes + static_cast<uint32_t>(outBytes);
                 nasha::audio_out::pushMusicPcm24k(
                     reinterpret_cast<const uint8_t*>(s_outBuf),
-                    outSamples * sizeof(int16_t),
+                    outBytes,
                     /*isNonSilent=*/true,
                     /*isLanUdp=*/false
                 );
             }
         }
+    }
+
+    int64_t nowLogMs = s_lastPacketMs;
+    int64_t elapsedMs = nowLogMs - s_lastStatsLogMs;
+    if (elapsedMs >= 10000) {
+        uint32_t dRx = s_packetsRx - s_statsPrevRx;
+        uint32_t wireKbps = static_cast<uint32_t>((static_cast<uint64_t>(s_statsWireBytes) * 8ULL) / static_cast<uint64_t>(elapsedMs));
+        uint32_t pcmKbps = static_cast<uint32_t>((static_cast<uint64_t>(s_statsPcmBytes) * 8ULL) / static_cast<uint64_t>(elapsedMs));
+        s_lastStatsLogMs = nowLogMs;
+        s_statsPrevRx = s_packetsRx;
+        s_statsWireBytes = 0;
+        s_statsPcmBytes = 0;
+        ESP_LOGI(TAG, "LBRA stats: rx=%lu (+%lu = %lu kbps wire, %lu kbps pcm, %s) drop=%lu ring=%lu%% ur=%lu",
+                 static_cast<unsigned long>(s_packetsRx),
+                 static_cast<unsigned long>(dRx),
+                 static_cast<unsigned long>(wireKbps),
+                 static_cast<unsigned long>(pcmKbps),
+                 (s_lastCodec == kCodecImaAdpcm) ? "ADPCM" : "PCM",
+                 static_cast<unsigned long>(s_packetsDropped),
+                 static_cast<unsigned long>(nasha::audio_out::getBufferFillPct()),
+                 static_cast<unsigned long>(nasha::audio_out::getUnderrunCount()));
     }
 }
 
@@ -407,6 +553,12 @@ static void onWsEvent(void*, esp_event_base_t, int32_t eventId, void* eventData)
             s_lastPacketMs = 0;
             s_packetsRx = 0;
             s_packetsDropped = 0;
+            s_nonSilentRx = 0;
+            s_silentRx = 0;
+            s_statsWireBytes = 0;
+            s_statsPcmBytes = 0;
+            s_statsPrevRx = 0;
+            s_lastStatsLogMs = esp_timer_get_time() / 1000LL;
             ESP_LOGI(TAG, "LBRA WSS connected to nasha-ai (/audio/connect)! (DMA free=%u B, int=%u B)",
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
@@ -425,7 +577,7 @@ static void onWsEvent(void*, esp_event_base_t, int32_t eventId, void* eventData)
                 size_t total = static_cast<size_t>(data->payload_len);
                 size_t off   = static_cast<size_t>(data->payload_offset);
                 size_t chunk = static_cast<size_t>(data->data_len);
-                if (total > 0 && total < sizeof(s_txtReasmBuf) && off + chunk <= total) {
+                if (s_txtReasmBuf && total > 0 && total < kTxtReasmCap && off + chunk <= total) {
                     if (off == 0) s_txtReasmLen = 0;
                     std::memcpy(s_txtReasmBuf + off, data->data_ptr, chunk);
                     if (off + chunk > s_txtReasmLen) s_txtReasmLen = off + chunk;
@@ -463,11 +615,19 @@ static void onWsEvent(void*, esp_event_base_t, int32_t eventId, void* eventData)
     }
 }
 
+static bool isVoiceTurnActive() {
+    return nasha::relay::isTtsDownloading() ||
+           nasha::audio_out::isTtsBusy() ||
+           nasha::wake::getState() != nasha::wake::State::LOCAL_LISTENING;
+}
+
 static void lbraTask(void*) {
     loadOrCreateCredentials();
     s_binReasmBuf = static_cast<uint8_t*>(heap_caps_malloc(kMaxBinFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    s_txtReasmBuf = static_cast<char*>(heap_caps_malloc(kTxtReasmCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     s_outBuf = static_cast<int16_t*>(heap_caps_malloc(kMaxOutSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!s_binReasmBuf || !s_outBuf) {
+    s_resampleBuf = static_cast<int16_t*>(heap_caps_malloc(kMaxOutSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!s_binReasmBuf || !s_txtReasmBuf || !s_outBuf || !s_resampleBuf) {
         ESP_LOGE(TAG, "Failed to allocate PSRAM buffers for LBRA receiver");
         s_running = false;
         s_task = nullptr;
@@ -475,26 +635,44 @@ static void lbraTask(void*) {
         return;
     }
 
-    ESP_LOGI(TAG, "LBRA Cloudflare receiver starting (deviceId=%s, host=%s)",
-             s_deviceId.c_str(), s_baseHost.c_str());
+    ESP_LOGI(TAG, "LBRA Cloudflare receiver idle (paused at boot to avoid TLS watchdog — type 'audiopair' to link)");
 
     bool registered = false;
     while (s_running) {
         if (s_forcePairFlag) {
             s_forcePairFlag = false;
+            s_authDisabled = false;
             registered = doPairRequest(true);
         }
+        if (s_authDisabled || !s_wifiUp) {
+            vTaskDelay(pdMS_TO_TICKS(s_wifiUp ? 5000 : 1500));
+            continue;
+        }
         if (!registered) {
-            registered = doPairRequest(false);
+            if ((nasha::udp_audio::getStats().receiving || isVoiceTurnActive()) && !s_forcePairFlag) {
+                vTaskDelay(pdMS_TO_TICKS(kJoinPollMs));
+                continue;
+            }
+            int httpStatus = -1;
+            registered = doPairRequest(false, &httpStatus);
             if (!registered) {
-                vTaskDelay(pdMS_TO_TICKS(5000));
+                if (httpStatus == 403) {
+                    s_authDisabled = true;
+                    continue;
+                }
+                vTaskDelay(pdMS_TO_TICKS(15000U));
                 continue;
             }
         }
 
         // Poll POST /audio/session/join every 2.5 s (exact Mobile-2 behavior)
+        // Pause TLS polling while a direct LAN UDP stream or voice/TTS turn is active to avoid jitter & TX bursts.
         SessionJoin join;
-        while (s_running && !join.hasSession) {
+        while (s_running && s_wifiUp && !join.hasSession) {
+            if ((nasha::udp_audio::getStats().receiving || isVoiceTurnActive()) && !s_forcePairFlag) {
+                vTaskDelay(pdMS_TO_TICKS(kJoinPollMs));
+                continue;
+            }
             if (s_forcePairFlag) {
                 s_forcePairFlag = false;
                 doPairRequest(true);
@@ -527,42 +705,62 @@ static void lbraTask(void*) {
         wsCfg.headers = s_authHeader.c_str();
         wsCfg.crt_bundle_attach = esp_crt_bundle_attach;
         wsCfg.buffer_size = 8192;
-        wsCfg.task_stack = 8192;
-        wsCfg.network_timeout_ms = 8000;
-        wsCfg.ping_interval_sec = 15;
+        wsCfg.task_stack = 5120;
+        wsCfg.task_prio = 4;
+        wsCfg.task_core_id_set = true;
+        wsCfg.task_core_id = 0;
+        wsCfg.network_timeout_ms = 30000; // Prevents errno=11 EAGAIN read timeout from killing live WSS!
+        wsCfg.ping_interval_sec = 20;
         wsCfg.keep_alive_enable = true;
-        wsCfg.keep_alive_idle = 15;
-        wsCfg.keep_alive_interval = 5;
-        wsCfg.keep_alive_count = 3;
+        wsCfg.keep_alive_idle = 30;
+        wsCfg.keep_alive_interval = 10;
+        wsCfg.keep_alive_count = 4;
         wsCfg.disable_auto_reconnect = true; // Session join loop fetches fresh wsTicket cleanly
 
+        ESP_LOGI(TAG, "Starting LBRA WSS (intFree=%u B largest=%u B dmaFree=%u B)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
         s_ws = esp_websocket_client_init(&wsCfg);
         if (!s_ws) {
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
         esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, onWsEvent, nullptr);
         if (esp_websocket_client_start(s_ws) != ESP_OK) {
+            ESP_LOGW(TAG, "LBRA WSS start failed (intFree=%u B largest=%u B) — retrying in 10s",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
             esp_websocket_client_destroy(s_ws);
             s_ws = nullptr;
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            vTaskDelay(pdMS_TO_TICKS(10000));
             continue;
         }
 
         int64_t lastTelemetry = 0;
         while (s_running && !s_wsClosed) {
+            if (nasha::udp_audio::getStats().receiving) {
+                ESP_LOGI(TAG, "Direct LAN UDP detected -> yielding LBRA WSS to LAN");
+                s_wsClosed = true;
+                break;
+            }
             int64_t nowMs = esp_timer_get_time() / 1000LL;
             if (s_receiving && s_lastPacketMs > 0 && (nowMs - s_lastPacketMs > kStreamTimeoutMs)) {
                 s_receiving = false;
                 nasha::audio_out::endMusicStream();
                 ESP_LOGI(TAG, "LBRA stream idle/stalled -> waiting for Mobile 1 packets");
             }
-            if (s_wsOpen && s_lastPacketMs > 0 && (nowMs - s_lastPacketMs > 12000)) {
-                ESP_LOGW(TAG, "LBRA WSS stalled >12s -> reconnecting session cleanly");
+            if (s_wsOpen && !isVoiceTurnActive() && s_lastPacketMs > 0 && (nowMs - s_lastPacketMs > 30000)) {
+                ESP_LOGW(TAG, "LBRA WSS stalled >30s (rx=%lu nonSilent=%lu ring=%lu%% intFree=%u B) -> reconnecting",
+                         static_cast<unsigned long>(s_packetsRx),
+                         static_cast<unsigned long>(s_nonSilentRx),
+                         static_cast<unsigned long>(nasha::audio_out::getBufferFillPct()),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
                 s_wsClosed = true;
                 break;
             }
-            if (s_wsOpen && (nowMs - lastTelemetry >= kTelemetryMs)) {
+            // Pause Cloudflare music receiver telemetry TX during active voice/TTS turns
+            if (s_wsOpen && !isVoiceTurnActive() && (nowMs - lastTelemetry >= kTelemetryMs)) {
                 lastTelemetry = nowMs;
                 bool playingNow = s_receiving && nasha::audio_out::isPlaying() && !nasha::audio_out::isMusicPaused();
                 char tel[256];
@@ -589,7 +787,9 @@ static void lbraTask(void*) {
         s_ws = nullptr;
         s_wsOpen = false;
         s_receiving = false;
-        nasha::audio_out::endMusicStream();
+        if (!nasha::udp_audio::getStats().receiving) {
+            nasha::audio_out::endMusicStream();
+        }
         if (s_running) {
             vTaskDelay(pdMS_TO_TICKS(1500));
         }
@@ -603,7 +803,8 @@ esp_err_t start(const char* baseHost) {
     if (s_running) return ESP_OK;
     if (baseHost && baseHost[0] != '\0') s_baseHost = baseHost;
     s_running = true;
-    BaseType_t ok = xTaskCreatePinnedToCore(lbraTask, "nasha_lbra", 8192, nullptr, 3, &s_task, 1);
+    // Run on CPU 0 so TLS handshakes never trigger IDLE1 task_wdt against MultiNet6 on CPU 1
+    BaseType_t ok = xTaskCreatePinnedToCore(lbraTask, "nasha_lbra", 6144, nullptr, 2, &s_task, 0);
     if (ok != pdPASS) {
         s_running = false;
         return ESP_ERR_NO_MEM;
@@ -620,6 +821,21 @@ bool requestPairingCode(bool forceRefresh) {
     if (!s_running) return false;
     if (forceRefresh) s_forcePairFlag = true;
     return true;
+}
+
+void wakePolling() {
+    if (!s_running) return;
+    if (s_authDisabled) {
+        s_authDisabled = false;
+        ESP_LOGI(TAG, "LBRA polling woken on demand (media_control play)");
+    }
+}
+
+void onWifiStateChanged(bool up) {
+    s_wifiUp = up;
+    if (!up) {
+        s_wsClosed = true;
+    }
 }
 
 Stats getStats() {

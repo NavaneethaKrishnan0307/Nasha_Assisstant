@@ -33,8 +33,11 @@ bool startWebSocket(
 );
 
 void stopWebSocket();
+void onWifiStateChanged(bool up);
 bool isConnected();
+bool isTtsDownloading();
 bool sendControlJson(const std::string& json);
 bool sendBinaryFrame(const uint8_t* data, size_t len);
+bool downloadTtsClip(const std::string& url, const std::string& sessionId, const std::string& codec = "");
 
 }  // namespace nasha::relay

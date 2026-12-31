@@ -25,15 +25,25 @@ constexpr gpio_num_t NASHA_TFT_MOSI_PIN = GPIO_NUM_11;
 constexpr gpio_num_t NASHA_TFT_SCK_PIN  = GPIO_NUM_12;
 constexpr gpio_num_t NASHA_TFT_MISO_PIN = GPIO_NUM_13;
 constexpr gpio_num_t NASHA_TFT_RST_PIN  = GPIO_NUM_8;
-constexpr uint8_t    NASHA_TFT_MADCTL   = 0x48; // Verified native 320x240 landscape (MV=0, MX=1, BGR=1) matching Nasha_Voice_Assistant.ino & Stage 3/4/5/6
+constexpr uint8_t    NASHA_TFT_MADCTL   = 0x40; // Verified native 320x240 landscape (MV=0, MX=1, BGR=0 = true RGB order)
 
 // Shared SPI chip selects kept HIGH when unused
 constexpr gpio_num_t NASHA_TOUCH_SPI_CS = GPIO_NUM_14;
-constexpr gpio_num_t NASHA_SD_SPI_CS    = GPIO_NUM_15;
 
-// 4x TTP223 Capacitive Touch Pads (active HIGH)
+// Dedicated SPI3_HOST for external blue microSD module (non-JTAG, non-PSRAM, non-strapping GPIOs)
+constexpr gpio_num_t NASHA_SD_SPI_CS    = GPIO_NUM_15;
+constexpr gpio_num_t NASHA_SD_SPI_SCK   = GPIO_NUM_21;
+constexpr gpio_num_t NASHA_SD_SPI_MOSI  = GPIO_NUM_47;
+constexpr gpio_num_t NASHA_SD_SPI_MISO  = GPIO_NUM_2;
+
+// Dedicated Home button (Touch Pad 1 / TTP223 on GPIO 42, active HIGH) — returns to Home from any screen/game
+// Moved off GPIO 0 because GPIO 0 is the ESP32-S3 boot-mode strapping pin (LOW forces download mode).
+constexpr gpio_num_t NASHA_HOME_BTN_PIN = GPIO_NUM_42;
+
+// 4x TTP223 Capacitive Touch Pads (active HIGH, currently disabled to avoid false triggers)
+constexpr bool       NASHA_ENABLE_TOUCH_PADS = false;
 constexpr gpio_num_t NASHA_TOUCH_HAPPY  = GPIO_NUM_1;
-constexpr gpio_num_t NASHA_TOUCH_ANGRY  = GPIO_NUM_2;
+constexpr gpio_num_t NASHA_TOUCH_ANGRY  = GPIO_NUM_39; // Moved off GPIO 2 (now used by microSD MISO!)
 constexpr gpio_num_t NASHA_TOUCH_CRY    = GPIO_NUM_7;
 constexpr gpio_num_t NASHA_TOUCH_LOOK   = GPIO_NUM_3;
 

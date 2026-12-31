@@ -1,5 +1,7 @@
 #include "sync_store.h"
 #include "audio_output.h"
+#include "sd_store.h"
+#include "tone_store.h"
 #include "wifi_manager.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -71,11 +73,20 @@ static void persistNotif() {
     if (nvs_open(kSyncNs, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u8(h, "ntf_en", s_notif.enabled ? 1 : 0);
     nvs_set_str(h, "ntf_tone", s_notif.tonePreset.c_str());
-    nvs_set_u8(h, "ntf_vol", static_cast<uint8_t>(s_notif.volumePct));
+    nvs_set_str(h, "ntf_ctid", s_notif.customToneId.c_str());
+    nvs_set_u8(h, "ntf_vol", static_cast<uint8_t>(std::max(0, std::min(100, s_notif.volumePct))));
     nvs_set_u8(h, "ntf_rem", s_notif.reminderAlerts ? 1 : 0);
     nvs_set_u8(h, "ntf_qh", s_notif.quietHoursEnabled ? 1 : 0);
     nvs_set_u8(h, "ntf_qhs", static_cast<uint8_t>(s_notif.quietStartHour));
     nvs_set_u8(h, "ntf_qhe", static_cast<uint8_t>(s_notif.quietEndHour));
+    nvs_set_str(h, "ntf_r_t", s_notif.reminderTone.tonePreset.c_str());
+    nvs_set_str(h, "ntf_r_c", s_notif.reminderTone.customToneId.c_str());
+    nvs_set_str(h, "ntf_w_t", s_notif.whatsappTone.tonePreset.c_str());
+    nvs_set_str(h, "ntf_w_c", s_notif.whatsappTone.customToneId.c_str());
+    nvs_set_str(h, "ntf_m_t", s_notif.missedCallTone.tonePreset.c_str());
+    nvs_set_str(h, "ntf_m_c", s_notif.missedCallTone.customToneId.c_str());
+    nvs_set_str(h, "ntf_b_t", s_notif.batteryTone.tonePreset.c_str());
+    nvs_set_str(h, "ntf_b_c", s_notif.batteryTone.customToneId.c_str());
     nvs_commit(h);
     nvs_close(h);
 }
@@ -174,12 +185,28 @@ void init() {
         uint8_t u8 = 0;
         if (nvs_get_u8(h, "ntf_en", &u8) == ESP_OK) s_notif.enabled = u8 != 0;
         loadNvsStr(h, "ntf_tone", s_notif.tonePreset);
-        if (nvs_get_u8(h, "ntf_vol", &u8) == ESP_OK) s_notif.volumePct = u8;
+        loadNvsStr(h, "ntf_ctid", s_notif.customToneId);
+        if (nvs_get_u8(h, "ntf_vol", &u8) == ESP_OK) {
+            s_notif.volumePct = std::min<int>(u8, 100);
+            nasha::audio_out::setToneVolume(static_cast<float>(s_notif.volumePct) / 100.0f);
+        }
         if (nvs_get_u8(h, "ntf_rem", &u8) == ESP_OK) s_notif.reminderAlerts = u8 != 0;
         if (nvs_get_u8(h, "ntf_qh", &u8) == ESP_OK) s_notif.quietHoursEnabled = u8 != 0;
         if (nvs_get_u8(h, "ntf_qhs", &u8) == ESP_OK) s_notif.quietStartHour = u8;
         if (nvs_get_u8(h, "ntf_qhe", &u8) == ESP_OK) s_notif.quietEndHour = u8;
+        loadNvsStr(h, "ntf_r_t", s_notif.reminderTone.tonePreset);
+        loadNvsStr(h, "ntf_r_c", s_notif.reminderTone.customToneId);
+        loadNvsStr(h, "ntf_w_t", s_notif.whatsappTone.tonePreset);
+        loadNvsStr(h, "ntf_w_c", s_notif.whatsappTone.customToneId);
+        loadNvsStr(h, "ntf_m_t", s_notif.missedCallTone.tonePreset);
+        loadNvsStr(h, "ntf_m_c", s_notif.missedCallTone.customToneId);
+        loadNvsStr(h, "ntf_b_t", s_notif.batteryTone.tonePreset);
+        loadNvsStr(h, "ntf_b_c", s_notif.batteryTone.customToneId);
         if (nvs_get_u8(h, "bright", &u8) == ESP_OK) s_brightness = u8;
+        if (nvs_get_u8(h, "vol", &u8) == ESP_OK) {
+            uint8_t clamped = std::min<uint8_t>(u8, 100);
+            nasha::audio_out::setVolume(static_cast<float>(clamped) / 100.0f);
+        }
 
         std::string remsJson;
         loadNvsStr(h, "rems_json", remsJson);
@@ -193,9 +220,14 @@ void init() {
         }
         nvs_close(h);
     }
-    ESP_LOGI(TAG, "Sync store ready: bot='%s' nick='%s' rems=%u",
+    ESP_LOGI(TAG, "Sync store ready: bot='%s' nick='%s' rems=%u ntf_en=%d vol=%d%% rem='%s' wa='%s' call='%s' bat='%s'",
              s_identity.botName.c_str(), s_identity.userNickname.c_str(),
-             static_cast<unsigned>(s_reminders.size()));
+             static_cast<unsigned>(s_reminders.size()),
+             s_notif.enabled ? 1 : 0, s_notif.volumePct,
+             s_notif.reminderTone.tonePreset.c_str(),
+             s_notif.whatsappTone.tonePreset.c_str(),
+             s_notif.missedCallTone.tonePreset.c_str(),
+             s_notif.batteryTone.tonePreset.c_str());
 }
 
 void startSntp() {
@@ -236,26 +268,63 @@ bool handleControlMessage(const char* type, const cJSON* doc, std::string& outRe
         if (const cJSON* j = cJSON_GetObjectItem(doc, "greeting"); cJSON_IsString(j)) s_identity.greeting = j->valuestring;
         if (const cJSON* j = cJSON_GetObjectItem(doc, "tzOffsetMin"); cJSON_IsNumber(j)) s_identity.tzOffsetMin = j->valueint;
         persistIdentity();
-        ESP_LOGI(TAG, "Identity updated -> bot='%s' nick='%s'", s_identity.botName.c_str(), s_identity.userNickname.c_str());
+        nasha::sd::syncPredefinedReplies(s_identity.userNickname);
+        ESP_LOGI(TAG, "Identity updated -> bot='%s' nick='%s' (SD replies synced)", s_identity.botName.c_str(), s_identity.userNickname.c_str());
         return true;
     }
 
     if (std::strcmp(type, "notification_prefs_sync") == 0) {
         if (const cJSON* j = cJSON_GetObjectItem(doc, "enabled"); cJSON_IsBool(j)) s_notif.enabled = cJSON_IsTrue(j);
         if (const cJSON* j = cJSON_GetObjectItem(doc, "tonePreset"); cJSON_IsString(j)) s_notif.tonePreset = j->valuestring;
-        if (const cJSON* j = cJSON_GetObjectItem(doc, "volume"); cJSON_IsNumber(j)) s_notif.volumePct = j->valueint;
+        if (const cJSON* j = cJSON_GetObjectItem(doc, "customToneId"); cJSON_IsString(j)) s_notif.customToneId = j->valuestring;
+        if (const cJSON* j = cJSON_GetObjectItem(doc, "volume"); cJSON_IsNumber(j)) {
+            int v = static_cast<int>(j->valuedouble + 0.5);
+            s_notif.volumePct = std::max(0, std::min(100, v));
+            nasha::audio_out::setToneVolume(static_cast<float>(s_notif.volumePct) / 100.0f);
+        }
         if (const cJSON* j = cJSON_GetObjectItem(doc, "reminderAlerts"); cJSON_IsBool(j)) s_notif.reminderAlerts = cJSON_IsTrue(j);
         if (const cJSON* j = cJSON_GetObjectItem(doc, "quietHoursEnabled"); cJSON_IsBool(j)) s_notif.quietHoursEnabled = cJSON_IsTrue(j);
         if (const cJSON* j = cJSON_GetObjectItem(doc, "quietStartHour"); cJSON_IsNumber(j)) s_notif.quietStartHour = j->valueint;
         if (const cJSON* j = cJSON_GetObjectItem(doc, "quietEndHour"); cJSON_IsNumber(j)) s_notif.quietEndHour = j->valueint;
+        if (const cJSON* jCats = cJSON_GetObjectItem(doc, "categoryTones"); cJSON_IsObject(jCats)) {
+            auto loadCat = [&](const char* key, CategoryTone& dst) {
+                const cJSON* jc = cJSON_GetObjectItem(jCats, key);
+                if (!cJSON_IsObject(jc)) return;
+                if (const cJSON* jt = cJSON_GetObjectItem(jc, "tonePreset"); cJSON_IsString(jt)) dst.tonePreset = jt->valuestring;
+                if (const cJSON* jid = cJSON_GetObjectItem(jc, "customToneId"); cJSON_IsString(jid)) dst.customToneId = jid->valuestring;
+            };
+            loadCat("reminder", s_notif.reminderTone);
+            loadCat("whatsapp", s_notif.whatsappTone);
+            loadCat("missed_call", s_notif.missedCallTone);
+            loadCat("battery", s_notif.batteryTone);
+        }
         persistNotif();
+        ESP_LOGI(TAG, "Notif prefs synced: en=%d vol=%d%% rem='%s' wa='%s' call='%s' bat='%s'",
+                 s_notif.enabled ? 1 : 0, s_notif.volumePct,
+                 s_notif.reminderTone.tonePreset.empty() ? s_notif.tonePreset.c_str() : s_notif.reminderTone.tonePreset.c_str(),
+                 s_notif.whatsappTone.tonePreset.empty() ? s_notif.tonePreset.c_str() : s_notif.whatsappTone.tonePreset.c_str(),
+                 s_notif.missedCallTone.tonePreset.empty() ? s_notif.tonePreset.c_str() : s_notif.missedCallTone.tonePreset.c_str(),
+                 s_notif.batteryTone.tonePreset.empty() ? s_notif.tonePreset.c_str() : s_notif.batteryTone.tonePreset.c_str());
         return true;
     }
 
     if (std::strcmp(type, "notification_alert") == 0) {
         bool urgent = cJSON_IsTrue(cJSON_GetObjectItem(doc, "urgent"));
-        if (s_notif.enabled && (urgent || !isQuietHourNow())) {
-            nasha::audio_out::playChime(s_notif.tonePreset.c_str());
+        const cJSON* jCat = cJSON_GetObjectItem(doc, "category");
+        const cJSON* jPreset = cJSON_GetObjectItem(doc, "tonePreset");
+        const cJSON* jCustom = cJSON_GetObjectItem(doc, "customToneId");
+        const cJSON* jVol = cJSON_GetObjectItem(doc, "volume");
+        const char* catStr = cJSON_IsString(jCat) ? jCat->valuestring : "";
+        const char* presetStr = cJSON_IsString(jPreset) ? jPreset->valuestring : nullptr;
+        const char* customStr = cJSON_IsString(jCustom) ? jCustom->valuestring : nullptr;
+        int vol = cJSON_IsNumber(jVol) ? static_cast<int>(jVol->valuedouble + 0.5) : -1;
+        bool quietSkip = (!urgent && isQuietHourNow());
+        ESP_LOGI(TAG, "Alert tone req: cat='%s' preset='%s' custom='%s' vol=%d en=%d quietSkip=%d muted=%d",
+                 catStr, presetStr ? presetStr : "", customStr ? customStr : "",
+                 vol, s_notif.enabled ? 1 : 0, quietSkip ? 1 : 0,
+                 nasha::audio_out::isMuted() ? 1 : 0);
+        if (s_notif.enabled && !quietSkip) {
+            playNotificationToneForCategory(catStr, presetStr, customStr, vol);
         }
         return true;
     }
@@ -281,8 +350,20 @@ bool handleControlMessage(const char* type, const cJSON* doc, std::string& outRe
         if (cJSON_IsString(jId)) {
             std::string id = jId->valuestring;
             bool done = cJSON_IsTrue(cJSON_GetObjectItem(doc, "completed"));
+            int64_t updatedAt = 0;
+            if (const cJSON* ju = cJSON_GetObjectItem(doc, "updatedAtMs"); cJSON_IsNumber(ju)) {
+                updatedAt = static_cast<int64_t>(ju->valuedouble);
+            }
             for (auto& r : s_reminders) {
-                if (r.id == id) { r.completed = done; break; }
+                if (r.id == id) {
+                    if (updatedAt <= 0 || updatedAt >= r.updatedAtMs) {
+                        r.completed = done;
+                        if (done) r.fired = true;
+                        else r.fired = false;
+                        if (updatedAt > 0) r.updatedAtMs = updatedAt;
+                    }
+                    break;
+                }
             }
             persistReminders();
         }
@@ -295,6 +376,30 @@ bool handleControlMessage(const char* type, const cJSON* doc, std::string& outRe
             std::string id = jId->valuestring;
             s_reminders.erase(std::remove_if(s_reminders.begin(), s_reminders.end(), [&](const ReminderRec& r) { return r.id == id; }), s_reminders.end());
             persistReminders();
+        }
+        return true;
+    }
+
+    if (std::strcmp(type, "reminder_fired") == 0) {
+        const cJSON* jId = cJSON_GetObjectItem(doc, "id");
+        bool alreadyFired = false;
+        time_t now = 0;
+        time(&now);
+        if (cJSON_IsString(jId)) {
+            std::string id = jId->valuestring;
+            for (auto& r : s_reminders) {
+                if (r.id == id) {
+                    alreadyFired = r.fired;
+                    r.fired = true;
+                    r.completed = true;
+                    if (now > 1700000000) r.updatedAtMs = static_cast<int64_t>(now) * 1000LL;
+                    break;
+                }
+            }
+            persistReminders();
+        }
+        if (!alreadyFired) {
+            outReplyAction = "reminder_fired_alert";
         }
         return true;
     }
@@ -338,17 +443,52 @@ bool handleControlMessage(const char* type, const cJSON* doc, std::string& outRe
         const char* cmd = jCmd->valuestring;
         if (std::strcmp(cmd, "set_volume") == 0) {
             if (const cJSON* jv = cJSON_GetObjectItem(doc, "volume"); cJSON_IsNumber(jv)) {
-                nasha::audio_out::setVolume(static_cast<float>(jv->valueint) / 100.0f);
+                int pct = static_cast<int>(jv->valuedouble + 0.5);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                nasha::audio_out::setVolume(static_cast<float>(pct) / 100.0f);
+                nvs_handle_t h;
+                if (nvs_open(kSyncNs, NVS_READWRITE, &h) == ESP_OK) {
+                    nvs_set_u8(h, "vol", static_cast<uint8_t>(pct));
+                    nvs_commit(h);
+                    nvs_close(h);
+                }
+                ESP_LOGI(TAG, "Volume -> %d%%", pct);
+                outReplyAction = "send_status";
+            }
+        } else if (std::strcmp(cmd, "set_tone_volume") == 0) {
+            if (const cJSON* jv = cJSON_GetObjectItem(doc, "volume"); cJSON_IsNumber(jv)) {
+                setToneVolumePct(static_cast<int>(jv->valuedouble + 0.5));
             }
         } else if (std::strcmp(cmd, "set_mute") == 0) {
-            nasha::audio_out::setMuted(cJSON_IsTrue(cJSON_GetObjectItem(doc, "muted")));
+            bool muted = cJSON_IsTrue(cJSON_GetObjectItem(doc, "muted"));
+            nasha::audio_out::setMuted(muted);
+            ESP_LOGI(TAG, "Muted -> %d", muted ? 1 : 0);
+            outReplyAction = "send_status";
         } else if (std::strcmp(cmd, "set_brightness") == 0) {
             if (const cJSON* jb = cJSON_GetObjectItem(doc, "brightness"); cJSON_IsNumber(jb)) {
                 setBrightness(static_cast<uint8_t>(std::max(10, std::min(100, jb->valueint))));
+                outReplyAction = "send_status";
             }
         } else if (std::strcmp(cmd, "test_chime") == 0) {
-            nasha::audio_out::playChime(s_notif.tonePreset.c_str());
+            playActiveNotificationTone();
+        } else if (std::strcmp(cmd, "preview_tone") == 0) {
+            const cJSON* jPreset = cJSON_GetObjectItem(doc, "tonePreset");
+            const cJSON* jCustom = cJSON_GetObjectItem(doc, "customToneId");
+            const cJSON* jVol = cJSON_GetObjectItem(doc, "volume");
+            playActiveNotificationTone(
+                cJSON_IsString(jPreset) ? jPreset->valuestring : nullptr,
+                cJSON_IsString(jCustom) ? jCustom->valuestring : nullptr,
+                cJSON_IsNumber(jVol) ? static_cast<int>(jVol->valuedouble + 0.5) : -1
+            );
+        } else if (std::strcmp(cmd, "delete_tone") == 0) {
+            if (const cJSON* jId = cJSON_GetObjectItem(doc, "id"); cJSON_IsString(jId)) {
+                std::string err;
+                nasha::tone_store::deleteTone(jId->valuestring, err);
+                onCustomToneDeleted(jId->valuestring);
+            }
         } else if (std::strcmp(cmd, "stop_audio") == 0) {
+            nasha::tone_store::stopPlayback();
             nasha::audio_out::cancelAndClear();
         } else if (std::strcmp(cmd, "reboot") == 0) {
             outReplyAction = "reboot";
@@ -361,9 +501,15 @@ bool handleControlMessage(const char* type, const cJSON* doc, std::string& outRe
         if (cJSON_IsString(ja)) {
             if (std::strcmp(ja->valuestring, "duck") == 0) nasha::audio_out::setDucking(true);
             else if (std::strcmp(ja->valuestring, "resume") == 0) nasha::audio_out::setDucking(false);
-            else if (std::strcmp(ja->valuestring, "pause") == 0) nasha::audio_out::pauseMusicStream();
+            else if (std::strcmp(ja->valuestring, "pause") == 0) {
+                // Do not flush the music ring buffer on remote metadata pause ticks (YouTube seek/buffer blips);
+                // true pauses already flush via LBRA source_silence, and local TFT Pause still flushes immediately.
+            }
             else if (std::strcmp(ja->valuestring, "play") == 0) nasha::audio_out::setDucking(false);
-            else if (std::strcmp(ja->valuestring, "stop") == 0) nasha::audio_out::cancelAndClear();
+            else if (std::strcmp(ja->valuestring, "stop") == 0) {
+                nasha::tone_store::stopPlayback();
+                nasha::audio_out::cancelAndClear();
+            }
         }
         return true;
     }
@@ -386,18 +532,30 @@ bool checkDueReminders(std::string& outId, std::string& outTitle, std::string& o
     if (!isTimeSynced()) return false;
     time_t now = 0;
     time(&now);
+    bool expiredAny = false;
     for (auto& r : s_reminders) {
-        if (!r.deleted && !r.completed && !r.fired && r.triggerAtSec > 0 && now >= r.triggerAtSec && now - r.triggerAtSec < 120) {
-            r.fired = true;
-            outId = r.id;
-            outTitle = r.title;
-            outTime = r.timeStr;
-            if (s_notif.enabled && s_notif.reminderAlerts) {
-                nasha::audio_out::playChime(s_notif.tonePreset.c_str());
+        if (r.deleted || r.completed || r.triggerAtSec <= 0) continue;
+        if (now >= r.triggerAtSec) {
+            if (!r.fired && (now - r.triggerAtSec) < 120) {
+                r.fired = true;
+                r.completed = true;
+                r.updatedAtMs = static_cast<int64_t>(now) * 1000LL;
+                outId = r.id;
+                outTitle = r.title;
+                outTime = r.timeStr;
+                persistReminders();
+                return true;
+            } else {
+                // Past due (>120s overdue, e.g. offline/rebooted): auto-complete silently
+                r.fired = true;
+                r.completed = true;
+                r.updatedAtMs = static_cast<int64_t>(now) * 1000LL;
+                expiredAny = true;
+                ESP_LOGI(TAG, "Auto-completed overdue reminder: '%s' (%s)", r.title.c_str(), r.timeStr.c_str());
             }
-            return true;
         }
     }
+    if (expiredAny) persistReminders();
     return false;
 }
 
@@ -425,6 +583,116 @@ void setBrightness(uint8_t pct) {
     }
 }
 
+void setToneVolumePct(int pct) {
+    int clamped = std::max(0, std::min(100, pct));
+    s_notif.volumePct = clamped;
+    nasha::audio_out::setToneVolume(static_cast<float>(clamped) / 100.0f);
+    persistNotif();
+    ESP_LOGI(TAG, "Tone volume -> %d%%", clamped);
+}
+
+void dumpRemindersToLog() {
+    int active = 0, done = 0;
+    for (const auto& r : s_reminders) {
+        if (r.deleted) continue;
+        if (r.completed) done++; else active++;
+        ESP_LOGI(TAG, "  [%s] %s %s — %s",
+                 r.completed ? "DONE" : "ACTIVE",
+                 r.date.c_str(), r.timeStr.c_str(), r.title.c_str());
+    }
+    ESP_LOGI(TAG, "Reminders total: %d active, %d completed", active, done);
+}
+
+std::vector<ReminderSummary> listActiveReminders() {
+    std::vector<ReminderSummary> out;
+    for (const auto& r : s_reminders) {
+        if (r.deleted || r.completed) continue;
+        out.push_back(ReminderSummary{r.id, r.title, r.date, r.timeStr});
+    }
+    return out;
+}
+
+bool markReminderCompleted(const std::string& id) {
+    for (auto& r : s_reminders) {
+        if (!r.deleted && r.id == id) {
+            r.completed = true;
+            r.updatedAtMs = esp_timer_get_time() / 1000LL;
+            persistReminders();
+            return true;
+        }
+    }
+    return false;
+}
+
+void onCustomToneDeleted(const std::string& id) {
+    if (id.empty()) return;
+    bool changed = false;
+    auto clearIfMatch = [&](std::string& preset, std::string& cid) {
+        if (cid == id) {
+            cid.clear();
+            preset = "LoveBot Chime";
+            changed = true;
+        }
+    };
+    clearIfMatch(s_notif.tonePreset, s_notif.customToneId);
+    clearIfMatch(s_notif.reminderTone.tonePreset, s_notif.reminderTone.customToneId);
+    clearIfMatch(s_notif.whatsappTone.tonePreset, s_notif.whatsappTone.customToneId);
+    clearIfMatch(s_notif.missedCallTone.tonePreset, s_notif.missedCallTone.customToneId);
+    clearIfMatch(s_notif.batteryTone.tonePreset, s_notif.batteryTone.customToneId);
+    if (changed) {
+        persistNotif();
+        ESP_LOGI(TAG, "Active custom tone '%s' deleted -> fallback to 'LoveBot Chime'", id.c_str());
+    }
+}
+
+void playActiveNotificationTone(const char* presetOverride, const char* customIdOverride, int volumeOverride) {
+    int vol = (volumeOverride >= 0) ? std::max(0, std::min(100, volumeOverride)) : s_notif.volumePct;
+    const char* preset = (presetOverride && presetOverride[0] != '\0') ? presetOverride : s_notif.tonePreset.c_str();
+    const char* customId = customIdOverride ? customIdOverride : s_notif.customToneId.c_str();
+
+    if (preset && std::strcmp(preset, "Silent") == 0 && (!customId || customId[0] == '\0')) {
+        ESP_LOGI(TAG, "Alert tone skipped (Silent)");
+        return;
+    }
+    if (customId && customId[0] != '\0') {
+        if (nasha::tone_store::playToneAsync(customId, vol)) {
+            ESP_LOGI(TAG, "Playing custom SD tone '%s' vol=%d%%", customId, vol);
+            return;
+        }
+        ESP_LOGW(TAG, "Custom SD tone '%s' not found on SD (mounted=%d) -> fallback to preset '%s'",
+                 customId, nasha::tone_store::isMounted() ? 1 : 0, preset ? preset : "");
+    }
+    nasha::audio_out::playChime(preset, vol);
+}
+
+void playNotificationToneForCategory(const char* category, const char* presetOverride, const char* customIdOverride, int volumeOverride) {
+    // 1. Prefer explicit tune sent inside the live alert message (always fresh from Android)
+    const bool hasExplicit = (presetOverride && presetOverride[0] != '\0') ||
+                             (customIdOverride && customIdOverride[0] != '\0');
+    if (hasExplicit) {
+        playActiveNotificationTone(presetOverride, customIdOverride, volumeOverride);
+        return;
+    }
+    // 2. Otherwise use the synced per-category tune stored in ESP32 NVS (e.g. on-device reminder alarm)
+    const CategoryTone* ct = nullptr;
+    if (category && category[0] != '\0') {
+        if (std::strcmp(category, "reminder") == 0) ct = &s_notif.reminderTone;
+        else if (std::strcmp(category, "whatsapp") == 0) ct = &s_notif.whatsappTone;
+        else if (std::strcmp(category, "missed_call") == 0) ct = &s_notif.missedCallTone;
+        else if (std::strcmp(category, "battery") == 0) ct = &s_notif.batteryTone;
+    }
+    if (ct && (!ct->tonePreset.empty() || !ct->customToneId.empty())) {
+        playActiveNotificationTone(
+            ct->tonePreset.empty() ? "LoveBot Chime" : ct->tonePreset.c_str(),
+            ct->customToneId.c_str(),
+            volumeOverride
+        );
+        return;
+    }
+    // 3. Global fallback
+    playActiveNotificationTone(nullptr, nullptr, volumeOverride);
+}
+
 std::string buildDeviceStatusJson(const std::string& deviceId, const std::string& stateName) {
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "device_status");
@@ -437,7 +705,7 @@ std::string buildDeviceStatusJson(const std::string& deviceId, const std::string
     cJSON_AddNumberToObject(root, "freeHeapBytes", static_cast<double>(esp_get_free_heap_size()));
     cJSON_AddNumberToObject(root, "freePsramBytes", static_cast<double>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     cJSON_AddNumberToObject(root, "uptimeSec", static_cast<double>(esp_timer_get_time() / 1000000LL));
-    cJSON_AddNumberToObject(root, "volume", static_cast<int>(nasha::audio_out::getVolume() * 100.0f));
+    cJSON_AddNumberToObject(root, "volume", static_cast<int>(nasha::audio_out::getVolume() * 100.0f + 0.5f));
     cJSON_AddNumberToObject(root, "brightness", s_brightness);
     cJSON_AddBoolToObject(root, "muted", nasha::audio_out::isMuted());
     cJSON_AddStringToObject(root, "state", stateName.c_str());

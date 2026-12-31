@@ -1,6 +1,8 @@
 #include "audio_output.h"
+#include "display_ili9341.h"
 #include "nasha_config.h"
 #include "protocol.h"
+#include "tone_store.h"
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -14,15 +16,21 @@
 namespace nasha::audio_out {
 
 static const char* TAG = "nasha_spk";
-static constexpr size_t kRingCapacityBytes     = 1024 * 1024; // ~21.8 s @ 24 kHz mono s16le in 8 MB PSRAM
-static constexpr size_t kPrebufferBytes        = 24000;       // 0.5 s initial cushion for fast TTS voice start
+static constexpr size_t kRingCapacityBytes     = 2 * 1024 * 1024; // ~43.7 s @ 24 kHz mono s16le in 8 MB PSRAM
+static constexpr size_t kPrebufferBytes        = 38400;       // 0.8 s default cushion
+static constexpr size_t kLanPrebufferBytes     = 19200;       // 0.4 s fast start for direct LAN HTTP /audio/tts
+static constexpr size_t kRemoteTtsPrebufBytes  = 96000;       // 2.0 s cushion for remote HTTPS TTS downloads over hotspots
+static constexpr size_t kFullUtterCapBytes     = 576000;      // 12.0 s full-utterance buffer for remote WSS (zero stops!)
+static constexpr size_t kTtsRebufferBytes      = 24000;       // 0.5 s re-prebuffer after true DMA-grace underrun
 static constexpr size_t kMusicLanPrebufBytes   = 28800;       // 0.6 s cushion (>2x the 12 KB I2S DMA -> zero false underruns)
-static constexpr size_t kMusicWssPrebufBytes   = 72000;       // 1.5 s cushion for dedicated nasha-ai LBRA WSS (matches Mobile-2)
-static constexpr size_t kMusicWarmResumeBytes  = 19200;       // 0.4 s warm resume (>12 KB DMA -> never drains dry in 10 ms)
+static constexpr size_t kMusicWssPrebufBytes   = 480000;      // 10.0 s cushion in 2 MB PSRAM (absorbs 5-9 s cellular stalls cleanly!)
+static constexpr size_t kMusicWarmResumeBytes  = 480000;      // 10.0 s warm resume cushion (Option A keeps TFT clock synced)
 static constexpr int64_t kUnderrunGraceMs      = 180;         // DMA still holds 256 ms; ignore brief ring-empty dips
-static constexpr uint32_t kSilentWssFlushCount = 3;           // ~300 ms silence @ 100 ms packets -> immediate stop/flush
-static constexpr uint32_t kSilentUdpFlushCount = 15;          // ~300 ms silence @ 20 ms packets -> exact SILENT_CHUNKS_TO_REPORT
-static constexpr size_t kFadeInSamples         = 64;          // ~2.6 ms pop-free start ramp
+static constexpr int64_t kDmaTailDrainMs       = 260;         // Wait for 12x512 I2S DMA tail to drain before marking TTS done
+static constexpr uint32_t kSilentWssFlushCount = 15;          // ~3.0 s sustained silence @ 200 ms packets before flushing (keeps quiet song breaks intact!)
+static constexpr uint32_t kSilentUdpFlushCount = 30;          // ~0.6 s sustained silence @ 20 ms packets
+static constexpr size_t kFadeInSamples         = 96;          // 4 ms pop-free start ramp @ 24 kHz
+static constexpr size_t kFadeOutSamples        = 96;          // 4 ms pop-free stop/tail ramp @ 24 kHz
 
 static i2s_chan_handle_t s_txChan = nullptr;
 static uint8_t* s_ringBuf = nullptr;
@@ -33,22 +41,36 @@ static volatile bool s_prebuffering = true;
 static volatile size_t s_prebufferTarget = kPrebufferBytes;
 static volatile bool s_streaming = false;
 static volatile bool s_playing = false;
-static volatile float s_volume = 1.00f; // 100% volume with soft-knee limiter above 26000
+static volatile float s_volume = 0.85f; // Safe clean headroom on 5V MAX98357A + 1W speaker (zero rail-sag crackle)
+static volatile float s_toneVolume = 0.80f; // Live notification tone volume (independent from media/TTS)
+static volatile bool s_toneActive = false;
 static volatile bool s_muted = false;
 static volatile bool s_ducked = false;
 static volatile bool s_currentStreamIsMusic = false;
 static volatile bool s_ttsActive = false;
+static volatile bool s_ttsEndPending = false;
+static volatile bool s_fadeOutRequested = false;
+static volatile int64_t s_lastAudioWriteMs = 0;
 static volatile bool s_musicIsLanUdp = false;
 static volatile bool s_musicPaused = false;
+static volatile int64_t s_toneGuardUntilMs = 0;
+static volatile int64_t s_chimeUntilMs = 0;
 static volatile uint32_t s_consecutiveSilentChunks = 0;
 static volatile int64_t s_emptySinceMs = 0;
 static volatile float s_audioLevel = 0.0f;
 static volatile uint32_t s_packetsRx = 0;
 static volatile uint32_t s_packetsDropped = 0;
 static volatile uint32_t s_underrunCount = 0;
+static volatile size_t   s_minRingBytes = kRingCapacityBytes;
+static volatile int64_t  s_lastTtsRxMs = 0;
+static volatile uint32_t s_maxPacketGapMs = 0;
+static volatile uint32_t s_ttsUtterPackets = 0;
+static volatile uint32_t s_ttsUtterDropped = 0;
+static volatile uint32_t s_ttsUtterUnderruns = 0;
 static uint32_t s_utteranceBytesPlayed = 0;
 static int32_t s_utterancePeak = 0;
 static size_t s_fadeInLeft = kFadeInSamples;
+static int16_t s_lastSample = 0;
 static uint32_t s_lastSeq = 0;
 static bool s_hasLastSeq = false;
 static ReferenceCallback s_refCb = nullptr;
@@ -116,8 +138,8 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
             if (avail > 0) {
                 s_emptySinceMs = 0;
             }
-            if (s_count == 0 && s_streaming && !s_currentStreamIsMusic) {
-                s_underrunCount = s_underrunCount + 1;
+            if (s_streaming && !s_currentStreamIsMusic && s_count < s_minRingBytes) {
+                s_minRingBytes = s_count;
             }
         }
     }
@@ -125,10 +147,10 @@ static size_t ringPop(uint8_t* out, size_t maxLen) {
     return popped;
 }
 
-// Gentle soft-knee limiter above 26000 so 100% volume stays loud, clean & crack-free
+// Gentle soft-knee limiter above 22000 (ceiling 28500) so MAX98357A stays loud, clean & crack-free
 static inline int16_t softLimit(float x) {
-    constexpr float kKnee = 26000.0f;
-    constexpr float kMax  = 32000.0f;
+    constexpr float kKnee = 22000.0f;
+    constexpr float kMax  = 28500.0f;
     float ax = std::fabs(x);
     if (ax <= kKnee) return static_cast<int16_t>(x);
     float excess = (ax - kKnee) / (kMax - kKnee);
@@ -137,16 +159,41 @@ static inline int16_t softLimit(float x) {
     return static_cast<int16_t>((x < 0.0f) ? -compressed : compressed);
 }
 
+static void writeFadeOutTail() {
+    if (!s_txChan || s_lastSample == 0) return;
+    int16_t ramp[kFadeOutSamples];
+    float startVal = static_cast<float>(s_lastSample);
+    for (size_t i = 0; i < kFadeOutSamples; ++i) {
+        float w = 1.0f - (static_cast<float>(i + 1) / static_cast<float>(kFadeOutSamples));
+        ramp[i] = static_cast<int16_t>(startVal * w);
+    }
+    s_lastSample = 0;
+    size_t written = 0;
+    i2s_channel_write(s_txChan, ramp, sizeof(ramp), &written, pdMS_TO_TICKS(50));
+}
+
 static void playbackTask(void*) {
     uint8_t chunk[1024];
     int16_t scaled[512];
     while (true) {
+        if (s_fadeOutRequested) {
+            s_fadeOutRequested = false;
+            writeFadeOutTail();
+            s_playing = false;
+            s_toneActive = false;
+            s_toneGuardUntilMs = 0;
+            s_audioLevel = 0.0f;
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
         size_t got = ringPop(chunk, sizeof(chunk));
         if (got >= 2 && s_txChan) {
             size_t samples = got / 2;
             const auto* src = reinterpret_cast<const int16_t*>(chunk);
-            // Duck ONLY music streams — never duck Kokoro TTS voice replies or chimes!
-            float vol = s_muted ? 0.0f : ((s_ducked && s_currentStreamIsMusic) ? s_volume * 0.2f : s_volume);
+            // Apply live tone volume while a notification tone/chime is playing; duck ONLY music streams.
+            float activeScale = s_toneActive ? (s_volume * s_toneVolume) : s_volume;
+            float vol = s_muted ? 0.0f : ((s_ducked && s_currentStreamIsMusic && !s_toneActive) ? activeScale * 0.2f : activeScale);
             if (!s_playing) {
                 s_utteranceBytesPlayed = 0;
                 s_utterancePeak = 0;
@@ -168,9 +215,11 @@ static void playbackTask(void*) {
                 if (av > s_utterancePeak) s_utterancePeak = av;
                 sumSq += static_cast<double>(v) * static_cast<double>(v);
             }
+            s_lastSample = scaled[samples - 1];
             float rms = std::sqrt(static_cast<float>(sumSq / static_cast<double>(samples)));
             s_audioLevel = s_audioLevel * 0.4f + std::fmin(rms / 6500.0f, 1.0f) * 0.6f;
             s_playing = true;
+            s_lastAudioWriteMs = esp_timer_get_time() / 1000LL;
             s_utteranceBytesPlayed += static_cast<uint32_t>(samples * sizeof(int16_t));
 
             if (s_refCb) {
@@ -181,28 +230,74 @@ static void playbackTask(void*) {
         } else {
             // While DMA holds 256 ms of audio, only treat ring-empty as a true underrun
             // if the ring buffer stays dry longer than kUnderrunGraceMs (180 ms).
-            if (s_streaming && s_currentStreamIsMusic && !s_musicPaused && !s_prebuffering && s_count == 0) {
-                int64_t nowMs = esp_timer_get_time() / 1000LL;
-                if (s_emptySinceMs == 0) {
-                    s_emptySinceMs = nowMs;
-                } else if (nowMs - s_emptySinceMs >= kUnderrunGraceMs) {
-                    s_emptySinceMs = 0;
-                    s_underrunCount = s_underrunCount + 1;
-                    size_t target = s_musicIsLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes;
-                    ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering %.1f s (%s) for smooth playback",
-                             static_cast<unsigned long>(s_underrunCount),
-                             static_cast<double>(target) / 48000.0,
-                             s_musicIsLanUdp ? "LAN UDP" : "WSS");
-                    s_prebufferTarget = target;
-                    s_prebuffering = true;
+            if (s_streaming && !s_prebuffering && s_count == 0) {
+                if (s_currentStreamIsMusic && !s_musicPaused) {
+                    int64_t nowMs = esp_timer_get_time() / 1000LL;
+                    if (s_emptySinceMs == 0) {
+                        s_emptySinceMs = nowMs;
+                    } else if (nowMs - s_emptySinceMs >= kUnderrunGraceMs) {
+                        s_emptySinceMs = 0;
+                        s_underrunCount = s_underrunCount + 1;
+                        size_t target = s_musicIsLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes;
+                        ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering %.1f s (%s) for smooth playback",
+                                 static_cast<unsigned long>(s_underrunCount),
+                                 static_cast<double>(target) / 48000.0,
+                                 s_musicIsLanUdp ? "LAN UDP" : "WSS");
+                        s_prebufferTarget = target;
+                        s_prebuffering = true;
+                    }
+                } else if (!s_currentStreamIsMusic && !s_toneActive) {
+                    int64_t nowMs = esp_timer_get_time() / 1000LL;
+                    if (s_emptySinceMs == 0) {
+                        s_emptySinceMs = nowMs;
+                    } else if (nowMs - s_emptySinceMs >= kUnderrunGraceMs) {
+                        s_emptySinceMs = 0;
+                        s_underrunCount = s_underrunCount + 1;
+                        s_ttsUtterUnderruns = s_ttsUtterUnderruns + 1;
+                        ESP_LOGW(TAG, "TTS buffer underrun #%lu — rebuffering %.2f s",
+                                 static_cast<unsigned long>(s_ttsUtterUnderruns),
+                                 static_cast<double>(kTtsRebufferBytes) / 48000.0);
+                        s_prebufferTarget = kTtsRebufferBytes;
+                        s_prebuffering = true;
+                    }
                 }
             }
-            if (!s_streaming && s_count == 0 && s_playing) {
-                ESP_LOGI(TAG, "Playback done (%lu bytes, peak=%ld)",
-                         static_cast<unsigned long>(s_utteranceBytesPlayed),
-                         static_cast<long>(s_utterancePeak));
-                s_playing = false;
-                s_audioLevel = 0.0f;
+            if (!s_streaming && s_count == 0 && (s_playing || s_ttsEndPending)) {
+                int64_t nowMs = esp_timer_get_time() / 1000LL;
+                // Keep s_playing / s_ttsActive high until the hardware I2S DMA tail actually finishes!
+                if (s_lastAudioWriteMs == 0 || (nowMs - s_lastAudioWriteMs) >= kDmaTailDrainMs) {
+                    if (s_lastSample != 0) {
+                        writeFadeOutTail();
+                    }
+                    if (!s_currentStreamIsMusic && !s_toneActive) {
+                        size_t minRing = (s_minRingBytes == kRingCapacityBytes) ? 0 : s_minRingBytes;
+                        ESP_LOGI(TAG,
+                                 "TTS done: %lu B (%.2fs) peak=%ld | rx=%lu drop=%lu ur=%lu minRing=%u B maxGap=%lums",
+                                 static_cast<unsigned long>(s_utteranceBytesPlayed),
+                                 static_cast<double>(s_utteranceBytesPlayed) / 48000.0,
+                                 static_cast<long>(s_utterancePeak),
+                                 static_cast<unsigned long>(s_ttsUtterPackets),
+                                 static_cast<unsigned long>(s_ttsUtterDropped),
+                                 static_cast<unsigned long>(s_ttsUtterUnderruns),
+                                 static_cast<unsigned>(minRing),
+                                 static_cast<unsigned long>(s_maxPacketGapMs));
+                    } else {
+                        ESP_LOGI(TAG, "Playback done (%lu bytes, peak=%ld)",
+                                 static_cast<unsigned long>(s_utteranceBytesPlayed),
+                                 static_cast<long>(s_utterancePeak));
+                    }
+                    s_playing = false;
+                    s_ttsActive = false;
+                    s_ttsEndPending = false;
+                    s_toneActive = false;
+                    s_toneGuardUntilMs = 0;
+                    s_audioLevel = 0.0f;
+                    s_lastAudioWriteMs = 0;
+                    // Restore Spotify Now Playing screen automatically after TTS announcements finish!
+                    if (!s_currentStreamIsMusic) {
+                        nasha::display::restoreMusicIfActive();
+                    }
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(5));
         }
@@ -285,6 +380,14 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
     if (hdr.streamType == nasha::protocol::kStreamSync) {
         // Yield if a real Kokoro TTS voice utterance is actively playing
         if (s_ttsActive) return;
+        // Preserve in-progress notification chime / SD custom tone so TTS appends seamlessly!
+        if (isToneGuardActive()) {
+            s_hasLastSeq = false;
+            s_consecutiveSilentChunks = 0;
+            s_musicPaused = false;
+            s_streaming = false;
+            return;
+        }
         // Clear buffer and wait for the next frame (type=2 TTS or type=5 Music) to select mode.
         // Never leave s_streaming=true with s_currentStreamIsMusic=false, or type=5 gets dropped!
         ringClear();
@@ -323,18 +426,32 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
                 /*isLanUdp=*/false
             );
         } else {
+            int64_t nowMs = esp_timer_get_time() / 1000LL;
+            if (s_lastTtsRxMs > 0) {
+                uint32_t gap = static_cast<uint32_t>(nowMs - s_lastTtsRxMs);
+                if (gap > s_maxPacketGapMs) s_maxPacketGapMs = gap;
+            }
+            s_lastTtsRxMs = nowMs;
+            if (s_hasLastSeq && hdr.sequenceNumber > s_lastSeq + 1) {
+                s_ttsUtterDropped += (hdr.sequenceNumber - s_lastSeq - 1);
+            }
+            s_ttsUtterPackets = s_ttsUtterPackets + 1;
             s_ttsActive = true;
+            s_ttsEndPending = false;
             s_currentStreamIsMusic = false;
             s_musicPaused = false;
             s_consecutiveSilentChunks = 0;
             s_streaming = true;
             ringPush(data + nasha::protocol::kBinaryHeaderSize, hdr.payloadBytes);
             if ((hdr.flags & nasha::protocol::kFlagEndOfUtterance) != 0) {
-                ESP_LOGI(TAG, "TTS utterance complete (rx=%lu dropped=%lu)",
-                         static_cast<unsigned long>(s_packetsRx),
-                         static_cast<unsigned long>(s_packetsDropped));
+                ESP_LOGI(TAG, "TTS utterance packets complete (rx=%lu dropped=%lu ring=%u B maxGap=%lums) — draining tail",
+                         static_cast<unsigned long>(s_ttsUtterPackets),
+                         static_cast<unsigned long>(s_ttsUtterDropped),
+                         static_cast<unsigned>(s_count),
+                         static_cast<unsigned long>(s_maxPacketGapMs));
+                // Stop accepting new stream chunks, but keep s_ttsActive=true until playbackTask drains ring + DMA!
                 s_streaming = false;
-                s_ttsActive = false;
+                s_ttsEndPending = true;
             }
         }
     }
@@ -342,22 +459,126 @@ void handleBinaryFrame(const uint8_t* data, size_t len) {
 
 void startUtterance() {
     ringClear();
+    // Full-utterance buffering for remote WSS: wait until endUtterance() / kFlagEndOfUtterance
+    // (or 12 s safety cap) so even severe cloud/hotspot stalls NEVER stop voice mid-sentence!
+    s_prebufferTarget = kFullUtterCapBytes;
+    s_prebuffering = true;
     s_hasLastSeq = false;
     s_currentStreamIsMusic = false;
     s_ttsActive = true;
+    s_ttsEndPending = false;
     s_streaming = true;
+    s_lastAudioWriteMs = 0;
+    s_lastTtsRxMs = 0;
+    s_maxPacketGapMs = 0;
+    s_minRingBytes = kRingCapacityBytes;
+    s_ttsUtterPackets = 0;
+    s_ttsUtterDropped = 0;
+    s_ttsUtterUnderruns = 0;
+    ESP_LOGI(TAG, "TTS utterance started (full-utterance buffering up to 12s)");
+}
+
+void startLanTts() {
+    ringClear();
+    s_prebufferTarget = kLanPrebufferBytes;
+    s_prebuffering = true;
+    s_hasLastSeq = false;
+    s_currentStreamIsMusic = false;
+    s_ttsActive = true;
+    s_ttsEndPending = false;
+    s_streaming = true;
+    s_lastAudioWriteMs = 0;
+    s_lastTtsRxMs = 0;
+    s_maxPacketGapMs = 0;
+    s_minRingBytes = kRingCapacityBytes;
+    s_ttsUtterPackets = 0;
+    s_ttsUtterDropped = 0;
+    s_ttsUtterUnderruns = 0;
+    ESP_LOGI(TAG, "LAN HTTP TTS started (0.4s fast prebuffer)");
+}
+
+void startRemoteTts(size_t expectedBytes) {
+    ringClear();
+    // Wait for the whole clip (up to 12 s) when Content-Length is known so slow mobile hotspots
+    // NEVER underrun mid-sentence; otherwise fall back to a 2.0 s prebuffer.
+    if (expectedBytes > 0 && expectedBytes <= kFullUtterCapBytes) {
+        s_prebufferTarget = expectedBytes;
+    } else if (expectedBytes > kFullUtterCapBytes) {
+        s_prebufferTarget = kFullUtterCapBytes;
+    } else {
+        s_prebufferTarget = kRemoteTtsPrebufBytes;
+    }
+    s_prebuffering = true;
+    s_hasLastSeq = false;
+    s_currentStreamIsMusic = false;
+    s_ttsActive = true;
+    s_ttsEndPending = false;
+    s_streaming = true;
+    s_lastAudioWriteMs = 0;
+    s_lastTtsRxMs = 0;
+    s_maxPacketGapMs = 0;
+    s_minRingBytes = kRingCapacityBytes;
+    s_ttsUtterPackets = 0;
+    s_ttsUtterDropped = 0;
+    s_ttsUtterUnderruns = 0;
+    ESP_LOGI(TAG, "Remote HTTPS TTS started (prebuffer=%u B / %.2fs)",
+             static_cast<unsigned>(s_prebufferTarget),
+             static_cast<double>(s_prebufferTarget) / 48000.0);
+}
+
+void pushTtsPcm24k(const uint8_t* pcm24k, size_t len) {
+    if (!pcm24k || len < 2) return;
+    s_ttsActive = true;
+    s_ttsEndPending = false;
+    s_currentStreamIsMusic = false;
+    s_musicPaused = false;
+    s_consecutiveSilentChunks = 0;
+    s_streaming = true;
+    s_ttsUtterPackets = s_ttsUtterPackets + 1;
+
+    // Backpressure loop so long replies (>43s) wait for playback drain instead of dropping audio.
+    size_t offset = 0;
+    int64_t waitStartMs = esp_timer_get_time() / 1000LL;
+    while (offset + 2 <= len && s_ttsActive) {
+        size_t pushed = ringPush(pcm24k + offset, len - offset);
+        if (pushed > 0) {
+            offset += pushed;
+            waitStartMs = esp_timer_get_time() / 1000LL;
+        } else {
+            if ((esp_timer_get_time() / 1000LL) - waitStartMs > 5000) {
+                ESP_LOGW(TAG, "TTS ring push timed out after 5s — dropped %u B",
+                         static_cast<unsigned>(len - offset));
+                s_ttsUtterDropped = s_ttsUtterDropped + 1;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+}
+
+void endLanTts() {
+    endUtterance();
 }
 
 void endUtterance() {
+    // Allow queued ring buffer + DMA tail to play out smoothly before clearing s_ttsActive.
     s_streaming = false;
-    s_ttsActive = false;
+    if (s_ttsActive || s_count > 0 || s_playing) {
+        s_ttsEndPending = true;
+    }
 }
 
 void cancelAndClear() {
     s_streaming = false;
     s_ttsActive = false;
+    s_ttsEndPending = false;
     s_playing = false;
+    s_toneActive = false;
+    s_toneGuardUntilMs = 0;
+    s_chimeUntilMs = 0;
     s_audioLevel = 0.0f;
+    s_fadeOutRequested = (s_lastSample != 0);
+    nasha::tone_store::stopPlayback();
     ringClear();
 }
 
@@ -375,8 +596,8 @@ void startMusicStream(bool isLanUdp) {
 
 void pushMusicPcm24k(const uint8_t* pcm24k, size_t len, bool isNonSilent, bool isLanUdp) {
     if (!pcm24k || len < 2) return;
-    // Yield cleanly ONLY while real Kokoro TTS voice is actively speaking
-    if (s_ttsActive) return;
+    // Yield cleanly while a Kokoro TTS voice reply or notification tone is playing
+    if (s_ttsActive || isToneGuardActive()) return;
 
     if (!isNonSilent) {
         // Exact Mobile-2 receiver behavior: never push silent music chunks into the ring buffer.
@@ -406,6 +627,8 @@ void pushMusicPcm24k(const uint8_t* pcm24k, size_t len, bool isNonSilent, bool i
                      isLanUdp ? "LAN UDP" : "WSS",
                      static_cast<double>(s_prebufferTarget) / 48000.0);
         }
+        // Always bring Spotify Now Playing screen back whenever live music audio starts/resumes!
+        nasha::display::restoreMusicIfActive();
     }
     ringPush(pcm24k, len);
 }
@@ -441,42 +664,249 @@ void endMusicStream() {
 
 bool isPlaying() { return s_playing; }
 bool isStreaming() { return s_streaming; }
+bool isTtsBusy() {
+    return s_ttsActive || s_ttsEndPending || s_toneActive ||
+           (!s_currentStreamIsMusic && (s_playing || s_count > 0));
+}
 bool isMusicPaused() { return s_musicPaused; }
+bool isMusicLanUdp() { return s_currentStreamIsMusic && s_musicIsLanUdp; }
 float getAudioLevel() { return s_audioLevel; }
 uint32_t getBufferFillPct() {
     size_t c = s_count;
     size_t pct = (c * 100U) / kRingCapacityBytes;
     return static_cast<uint32_t>((pct > 100U) ? 100U : pct);
 }
+uint32_t getBufferedMs() {
+    size_t c = s_count;
+    return static_cast<uint32_t>((static_cast<uint64_t>(c) * 1000ULL) / 48000ULL);
+}
 void setVolume(float vol) { s_volume = (vol < 0.0f) ? 0.0f : ((vol > 1.0f) ? 1.0f : vol); }
 float getVolume() { return s_volume; }
+void setToneVolume(float vol) { s_toneVolume = (vol < 0.0f) ? 0.0f : ((vol > 1.0f) ? 1.0f : vol); }
+float getToneVolume() { return s_toneVolume; }
 void setMuted(bool muted) { s_muted = muted; }
 bool isMuted() { return s_muted; }
 void setDucking(bool ducked) { s_ducked = ducked; }
 
-void playChime(const char* presetName) {
-    if (s_muted || !s_ringBuf) return;
-    if (presetName && std::strcmp(presetName, "Silent") == 0) return;
-    float f1 = 660.0f, f2 = 880.0f;
-    if (presetName && std::strcmp(presetName, "Sweet Bells") == 0) { f1 = 784.0f; f2 = 1046.5f; }
-    else if (presetName && std::strcmp(presetName, "Cyber Bubble") == 0) { f1 = 523.25f; f2 = 1318.5f; }
-    else if (presetName && std::strcmp(presetName, "Heartbeat Ping") == 0) { f1 = 440.0f; f2 = 440.0f; }
-    else if (presetName && std::strcmp(presetName, "Gentle Whistle") == 0) { f1 = 987.77f; f2 = 1174.66f; }
-    else if (presetName && std::strcmp(presetName, "Cosmic Pulse") == 0) { f1 = 587.33f; f2 = 880.0f; }
-
-    constexpr size_t kSamplesPerTone = 2400; // 100 ms @ 24 kHz
-    int16_t buf[kSamplesPerTone];
-    for (int tone = 0; tone < 2; ++tone) {
-        float freq = (tone == 0) ? f1 : f2;
-        for (size_t i = 0; i < kSamplesPerTone; ++i) {
-            float env = 1.0f - (static_cast<float>(i) / static_cast<float>(kSamplesPerTone));
-            float s = std::sin(2.0f * 3.1415926f * freq * static_cast<float>(i) / 24000.0f);
-            buf[i] = static_cast<int16_t>(s * env * 18000.0f);
-        }
-        ringPush(reinterpret_cast<const uint8_t*>(buf), sizeof(buf));
+void beginTonePlayback(uint32_t durationMs) {
+    if (!s_ringBuf) return;
+    int64_t nowMs = esp_timer_get_time() / 1000LL;
+    uint32_t guardMs = (durationMs > 0 ? durationMs : 800U) + 350U;
+    if (guardMs > 12000U) guardMs = 12000U;
+    s_toneGuardUntilMs = nowMs + static_cast<int64_t>(guardMs);
+    if (!s_ttsActive) {
+        ringClear();
+        s_currentStreamIsMusic = false;
+        s_musicPaused = false;
+        s_consecutiveSilentChunks = 0;
     }
-    s_currentStreamIsMusic = false;
+    s_toneActive = true;
+    // Prebuffer cleanly before starting DMA playback so short 128-sample chunks never stutter!
+    s_prebufferTarget = kPrebufferBytes;
+    s_prebuffering = true;
+    s_streaming = true;
+}
+
+void pushTonePcm24k(const int16_t* pcm, size_t samples) {
+    if (!s_ringBuf || !pcm || samples == 0) return;
+    ringPush(reinterpret_cast<const uint8_t*>(pcm), samples * sizeof(int16_t));
+}
+
+void endTonePlayback() {
     s_streaming = false;
+    s_prebuffering = false;
+}
+
+bool isToneGuardActive() {
+    int64_t nowMs = esp_timer_get_time() / 1000LL;
+    return s_toneGuardUntilMs > nowMs;
+}
+
+void playChime(const char* presetName, int volumePct) {
+    if (s_muted || !s_ringBuf) {
+        ESP_LOGW(TAG, "Chime '%s' skipped (muted=%d ring=%d)",
+                 presetName ? presetName : "", s_muted ? 1 : 0, s_ringBuf ? 1 : 0);
+        return;
+    }
+    if (presetName && std::strcmp(presetName, "Silent") == 0) return;
+
+    float vol = (volumePct >= 0)
+        ? (static_cast<float>(volumePct) / 100.0f)
+        : 1.0f;
+    if (vol < 0.0f) vol = 0.0f;
+    if (vol > 1.0f) vol = 1.0f;
+    if (vol <= 0.01f) {
+        ESP_LOGW(TAG, "Chime '%s' skipped (vol=0)", presetName ? presetName : "");
+        return;
+    }
+
+    // Exact note recipes matching Android NotificationToneSynth.kt (24 kHz mono s16le).
+    struct ChimeNote {
+        float freqHz;
+        uint16_t durationMs;
+        uint16_t gapAfterMs;
+        float amplitude;
+    };
+    static const ChimeNote kLoveBotChime[] = {
+        {587.33f, 140, 40, 0.85f},
+        {880.00f, 180, 40, 0.90f},
+        {1174.66f, 260, 0, 0.85f},
+    };
+    static const ChimeNote kSweetBells[] = {
+        {783.99f, 150, 35, 0.85f},
+        {1046.50f, 150, 35, 0.90f},
+        {1318.51f, 280, 0, 0.85f},
+    };
+    static const ChimeNote kCyberBubble[] = {
+        {523.25f, 90, 25, 0.80f},
+        {783.99f, 90, 25, 0.85f},
+        {1318.51f, 130, 0, 0.90f},
+    };
+    static const ChimeNote kHeartbeatPing[] = {
+        {440.00f, 110, 90, 0.90f},
+        {440.00f, 140, 220, 0.70f},
+        {440.00f, 110, 90, 0.90f},
+        {440.00f, 140, 0, 0.70f},
+    };
+    static const ChimeNote kGentleWhistle[] = {
+        {987.77f, 160, 45, 0.75f},
+        {1174.66f, 220, 50, 0.80f},
+        {1318.51f, 280, 0, 0.75f},
+    };
+    static const ChimeNote kCosmicPulse[] = {
+        {392.00f, 180, 40, 0.80f},
+        {587.33f, 180, 40, 0.85f},
+        {880.00f, 220, 40, 0.85f},
+        {1174.66f, 300, 0, 0.80f},
+    };
+
+    const ChimeNote* notes = kLoveBotChime;
+    size_t noteCount = sizeof(kLoveBotChime) / sizeof(kLoveBotChime[0]);
+    if (presetName) {
+        if (std::strcmp(presetName, "Sweet Bells") == 0) {
+            notes = kSweetBells;
+            noteCount = sizeof(kSweetBells) / sizeof(kSweetBells[0]);
+        } else if (std::strcmp(presetName, "Cyber Bubble") == 0) {
+            notes = kCyberBubble;
+            noteCount = sizeof(kCyberBubble) / sizeof(kCyberBubble[0]);
+        } else if (std::strcmp(presetName, "Heartbeat Ping") == 0) {
+            notes = kHeartbeatPing;
+            noteCount = sizeof(kHeartbeatPing) / sizeof(kHeartbeatPing[0]);
+        } else if (std::strcmp(presetName, "Gentle Whistle") == 0) {
+            notes = kGentleWhistle;
+            noteCount = sizeof(kGentleWhistle) / sizeof(kGentleWhistle[0]);
+        } else if (std::strcmp(presetName, "Cosmic Pulse") == 0) {
+            notes = kCosmicPulse;
+            noteCount = sizeof(kCosmicPulse) / sizeof(kCosmicPulse[0]);
+        }
+    }
+
+    constexpr size_t kChunkSamples = 128; // 256 B stack buffer (safe for small tasks)
+    constexpr size_t kAttackSamples = (NASHA_TTS_SAMPLE_RATE_HZ * 8U) / 1000U;
+    setToneVolume(vol);
+    const float peakScale = 22000.0f;
+    int16_t buf[kChunkSamples];
+
+    uint32_t totalDurMs = 0;
+    for (size_t n = 0; n < noteCount; ++n) {
+        totalDurMs += notes[n].durationMs + notes[n].gapAfterMs;
+    }
+    beginTonePlayback(totalDurMs);
+    for (size_t n = 0; n < noteCount; ++n) {
+        const ChimeNote& note = notes[n];
+        const size_t noteSamples = (static_cast<size_t>(NASHA_TTS_SAMPLE_RATE_HZ) * note.durationMs) / 1000U;
+        const size_t gapSamples = (static_cast<size_t>(NASHA_TTS_SAMPLE_RATE_HZ) * note.gapAfterMs) / 1000U;
+        const float omega = 2.0f * 3.14159265f * note.freqHz / static_cast<float>(NASHA_TTS_SAMPLE_RATE_HZ);
+
+        for (size_t base = 0; base < noteSamples; base += kChunkSamples) {
+            size_t count = noteSamples - base;
+            if (count > kChunkSamples) count = kChunkSamples;
+            for (size_t j = 0; j < count; ++j) {
+                size_t i = base + j;
+                float attack = (i < kAttackSamples) ? (static_cast<float>(i) / static_cast<float>(kAttackSamples)) : 1.0f;
+                float progress = static_cast<float>(i) / static_cast<float>(noteSamples ? noteSamples : 1U);
+                float remain = 1.0f - progress;
+                if (remain < 0.0f) remain = 0.0f;
+                float decay = remain * std::sqrt(remain); // (1 - t)^1.5 matching Kotlin
+                float env = attack * decay;
+                float phase = omega * static_cast<float>(i);
+                float wave = 0.82f * std::sin(phase) + 0.18f * std::sin(phase * 2.0f);
+                float sampleF = wave * env * note.amplitude * peakScale;
+                if (sampleF > 32767.0f) sampleF = 32767.0f;
+                if (sampleF < -32768.0f) sampleF = -32768.0f;
+                buf[j] = static_cast<int16_t>(sampleF);
+            }
+            ringPush(reinterpret_cast<const uint8_t*>(buf), count * sizeof(int16_t));
+        }
+
+        if (gapSamples > 0) {
+            std::memset(buf, 0, sizeof(buf));
+            for (size_t rem = gapSamples; rem > 0; ) {
+                size_t count = (rem > kChunkSamples) ? kChunkSamples : rem;
+                ringPush(reinterpret_cast<const uint8_t*>(buf), count * sizeof(int16_t));
+                rem -= count;
+            }
+        }
+    }
+
+    endTonePlayback();
+    ESP_LOGI(TAG, "Chime played: '%s' vol=%d%%", presetName ? presetName : "LoveBot Chime",
+             static_cast<int>(vol * 100.0f + 0.5f));
+}
+
+static void playSimpleBeep(const float* freqs, const uint16_t* dursMs, size_t count, float peakScale) {
+    if (s_muted || !s_ringBuf || s_ttsActive) return;
+    constexpr size_t kChunkSamples = 128;
+    constexpr size_t kAttackSamples = (NASHA_TTS_SAMPLE_RATE_HZ * 5U) / 1000U;
+    int16_t buf[kChunkSamples];
+
+    uint32_t totalDurMs = 0;
+    for (size_t n = 0; n < count; ++n) totalDurMs += dursMs[n];
+
+    int64_t nowMs = esp_timer_get_time() / 1000LL;
+    s_chimeUntilMs = nowMs + static_cast<int64_t>(totalDurMs) + 220LL;
+    beginTonePlayback(totalDurMs);
+    // Short low-latency prebuffer for crisp wake beep
+    s_prebufferTarget = 1920; // 40 ms @ 24 kHz
+
+    for (size_t n = 0; n < count; ++n) {
+        const size_t noteSamples = (static_cast<size_t>(NASHA_TTS_SAMPLE_RATE_HZ) * dursMs[n]) / 1000U;
+        const float omega = 2.0f * 3.14159265f * freqs[n] / static_cast<float>(NASHA_TTS_SAMPLE_RATE_HZ);
+        for (size_t base = 0; base < noteSamples; base += kChunkSamples) {
+            size_t cnt = noteSamples - base;
+            if (cnt > kChunkSamples) cnt = kChunkSamples;
+            for (size_t j = 0; j < cnt; ++j) {
+                size_t i = base + j;
+                float attack = (i < kAttackSamples) ? (static_cast<float>(i) / static_cast<float>(kAttackSamples)) : 1.0f;
+                float rem = 1.0f - (static_cast<float>(i) / static_cast<float>(noteSamples ? noteSamples : 1U));
+                if (rem < 0.0f) rem = 0.0f;
+                float env = attack * rem * std::sqrt(rem);
+                float sampleF = std::sin(omega * static_cast<float>(i)) * env * peakScale;
+                buf[j] = static_cast<int16_t>(sampleF);
+            }
+            ringPush(reinterpret_cast<const uint8_t*>(buf), cnt * sizeof(int16_t));
+        }
+    }
+    endTonePlayback();
+}
+
+void playWakeChime() {
+    static const float kFreqs[] = {659.25f, 987.77f}; // Crisp E5 -> B5 rising ping
+    static const uint16_t kDurs[] = {65, 85};
+    setToneVolume(0.75f);
+    playSimpleBeep(kFreqs, kDurs, 2, 16000.0f);
+}
+
+void playExitChime() {
+    static const float kFreqs[] = {783.99f, 523.25f}; // Gentle G5 -> C5 falling cue
+    static const uint16_t kDurs[] = {60, 90};
+    setToneVolume(0.60f);
+    playSimpleBeep(kFreqs, kDurs, 2, 12000.0f);
+}
+
+bool isChimePlaying() {
+    int64_t nowMs = esp_timer_get_time() / 1000LL;
+    return s_chimeUntilMs > nowMs;
 }
 uint32_t getPacketsReceived() { return s_packetsRx; }
 uint32_t getPacketsDropped() { return s_packetsDropped; }

@@ -16,8 +16,19 @@ struct FrameStats {
 struct Config {
     uint32_t sampleRateHz = 16000;
     size_t frameSamples = 320;    // 20 ms @ 16 kHz (batched 5x = 100 ms / 10 pkt/sec over WSS)
-    int bitShift = 14;            // Verified clean INMP441 shift (matches Arduino; zero clipping)
-    float vadRmsThreshold = 900.0f;
+    int bitShift = 13;            // Clean INMP441 sensitivity (2x stronger than >>14, clipping-safe)
+    float vadRmsThreshold = 650.0f;
+};
+
+struct Diagnostics {
+    float lastFrameRms = 0.0f;
+    int16_t lastFramePeak = 0;
+    bool lastFrameClipped = false;
+    uint32_t lastCmdDurationMs = 0;
+    float lastCmdRms = 0.0f;
+    int16_t lastCmdPeak = 0;
+    float lastCmdGain = 1.0f;
+    bool uploading = false;
 };
 
 esp_err_t init(const Config& cfg = Config());
@@ -31,9 +42,13 @@ void setGainShift(int shift);
 void setVadThreshold(float rms);
 int getGainShift();
 float getVadThreshold();
+Diagnostics getDiagnostics();
 
 // Strictly gate cloud upload: NEVER upload continuous mic audio when false.
-void setCloudUploadActive(bool active, const char* sessionId = nullptr);
+// When starting, includePreRoll=true prepends the last ~400 ms so the opening syllable isn't clipped.
+// When stopping, sendAudioEnd=true sends "audio_end" AFTER the async upload task finishes all chunks.
+void setCloudUploadActive(bool active, const char* sessionId = nullptr, bool includePreRoll = true, bool sendAudioEnd = false);
 bool isCloudUploadActive();
+bool isUploadInProgress();
 
 }  // namespace nasha::audio_in

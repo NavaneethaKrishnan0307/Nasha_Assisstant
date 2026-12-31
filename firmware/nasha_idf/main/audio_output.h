@@ -17,6 +17,12 @@ void startUtterance();
 void endUtterance();
 void cancelAndClear();
 
+// Direct local Wi-Fi HTTP TTS API (POST /audio/tts -> 24 kHz mono s16le PSRAM ring buffer).
+void startLanTts();
+void startRemoteTts(size_t expectedBytes = 0);
+void pushTtsPcm24k(const uint8_t* pcm24k, size_t len);
+void endLanTts();
+
 // Direct local Wi-Fi UDP music stream API (LBAU receiver -> 24 kHz mono s16le ring buffer).
 // Automatically yields to Kokoro TTS voice replies so Nasha's voice is never interrupted.
 void startMusicStream(bool isLanUdp = true);
@@ -26,15 +32,28 @@ void endMusicStream();
 
 bool isPlaying();
 bool isStreaming();
+bool isTtsBusy();
 bool isMusicPaused();
+bool isMusicLanUdp();
 float getAudioLevel();
 uint32_t getBufferFillPct();
+uint32_t getBufferedMs();
 void setVolume(float vol); // 0.0 .. 1.0
 float getVolume();
+void setToneVolume(float vol); // Live 0.0 .. 1.0 applied during notification tones
+float getToneVolume();
 void setMuted(bool muted);
 bool isMuted();
 void setDucking(bool ducked);
-void playChime(const char* presetName);
+void playChime(const char* presetName, int volumePct = -1);
+void playWakeChime();
+void playExitChime();
+bool isChimePlaying();
+// Streaming custom SD-card notification tone playback (24 kHz mono s16le).
+void beginTonePlayback(uint32_t durationMs);
+void pushTonePcm24k(const int16_t* pcm, size_t samples);
+void endTonePlayback();
+bool isToneGuardActive();
 uint32_t getPacketsReceived();
 uint32_t getPacketsDropped();
 uint32_t getUnderrunCount();

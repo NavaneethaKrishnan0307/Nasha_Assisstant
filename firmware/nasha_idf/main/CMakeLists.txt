@@ -8,10 +8,18 @@ idf_component_register(
         "audio_output.cpp"
         "wake_word.cpp"
         "sync_store.cpp"
+        "anim_player.cpp"
+        "tone_store.cpp"
         "http_server.cpp"
         "udp_audio_receiver.cpp"
         "lbra_audio_receiver.cpp"
         "display_ili9341.cpp"
+        "lovebot_ui.cpp"
+        "touch_xpt2046.cpp"
+        "sd_store.cpp"
+        "face_studio.cpp"
+        "arcade_games.cpp"
+        "telemetry_hub.cpp"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
@@ -25,7 +33,11 @@ idf_component_register(
         json
         driver
         esp_driver_usb_serial_jtag
+        fatfs
+        sdmmc
+        vfs
         freertos
         esp_websocket_client
         espressif__esp-sr
+        espressif__esp_new_jpeg
 )
