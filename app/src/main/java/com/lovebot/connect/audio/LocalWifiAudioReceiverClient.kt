@@ -421,7 +421,63 @@ class LocalWifiAudioReceiverClient(
                         if (chunk.pcmBytes.isNotEmpty()) {
                             lastChunkSilent = chunk.isSilent
                             sink.configure(chunk.sampleRateHz, chunk.channels)
-                            sink.writePcm(chunk.pcmBytes)
+                            // Batch up to 3 consecutive non-silent chunks into one AudioTrack.write()
+                            // to reduce JNI/lock overhead on MediaTek Android 8.1 and drain bursts smoothly.
+                            var writeBytes = chunk.pcmBytes
+                            var sawTrailingSilent = false
+                            if (!chunk.isSilent) {
+                                val extras = mutableListOf<ByteArray>()
+                                var totalLen = chunk.pcmBytes.size
+                                while (extras.size < 2) {
+                                    val next = jitterQueue.poll(timeoutMs = 0L) ?: break
+                                    if (next.isSilent) {
+                                        sawTrailingSilent = true
+                                        break
+                                    }
+                                    if (next.sampleRateHz != chunk.sampleRateHz ||
+                                        next.channels != chunk.channels ||
+                                        next.pcmBytes.isEmpty()
+                                    ) {
+                                        if (extras.isNotEmpty()) {
+                                            val merged = ByteArray(totalLen)
+                                            System.arraycopy(chunk.pcmBytes, 0, merged, 0, chunk.pcmBytes.size)
+                                            var off = chunk.pcmBytes.size
+                                            for (e in extras) {
+                                                System.arraycopy(e, 0, merged, off, e.size)
+                                                off += e.size
+                                            }
+                                            sink.writePcm(merged)
+                                        } else {
+                                            sink.writePcm(writeBytes)
+                                        }
+                                        extras.clear()
+                                        writeBytes = ByteArray(0)
+                                        if (next.pcmBytes.isNotEmpty()) {
+                                            sink.configure(next.sampleRateHz, next.channels)
+                                            sink.writePcm(next.pcmBytes)
+                                        }
+                                        break
+                                    }
+                                    extras.add(next.pcmBytes)
+                                    totalLen += next.pcmBytes.size
+                                }
+                                if (extras.isNotEmpty() && writeBytes.isNotEmpty()) {
+                                    val merged = ByteArray(totalLen)
+                                    System.arraycopy(chunk.pcmBytes, 0, merged, 0, chunk.pcmBytes.size)
+                                    var off = chunk.pcmBytes.size
+                                    for (e in extras) {
+                                        System.arraycopy(e, 0, merged, off, e.size)
+                                        off += e.size
+                                    }
+                                    writeBytes = merged
+                                }
+                            }
+                            if (writeBytes.isNotEmpty()) {
+                                sink.writePcm(writeBytes)
+                            }
+                            if (sawTrailingSilent) {
+                                consecutiveSilentChunks++
+                            }
                             if (chunk.isSilent) {
                                 // Keep feeding the speaker (timing), but do not claim
                                 // audible playback: the source app is likely blocking
@@ -442,7 +498,7 @@ class LocalWifiAudioReceiverClient(
                                     emitState()
                                 }
                             } else {
-                                consecutiveSilentChunks = 0
+                                if (!sawTrailingSilent) consecutiveSilentChunks = 0
                                 playing.set(true)
                                 if (latestStatus != ReceiverStatus.PLAYING) {
                                     latestStatus = ReceiverStatus.PLAYING
@@ -454,6 +510,10 @@ class LocalWifiAudioReceiverClient(
                     } else if (receiving.get()) {
                         if (playing.get()) {
                             underruns.incrementAndGet()
+                            android.util.Log.w(
+                                "LocalWifiAudioRx",
+                                "Underrun #${underruns.get()} (rx=${packetsRx.get()} drop=${packetsDropped.get() + jitterQueue.droppedCount()} poll=${cfgPollTimeoutMs}ms prebuf=$cfgPrebufferChunks)"
+                            )
                         }
                         playing.set(false)
                         prebuffering.set(true)

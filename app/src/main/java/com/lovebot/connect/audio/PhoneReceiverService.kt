@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -30,6 +31,7 @@ import com.lovebot.connect.MainActivity
 class PhoneReceiverService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -153,6 +155,26 @@ class PhoneReceiverService : Service() {
             wakeLock = lock
         } catch (_: Exception) {
         }
+        // Critical on MediaTek Android 8.1 (vivo 1814): without a high-perf / low-latency WifiLock,
+        // the Wi-Fi radio enters power-save sleep bursts causing 1-3 s freezes and HTTP/UDP drops.
+        try {
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wifiManager != null) {
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val wLock = wifiManager.createWifiLock(mode, "LoveBotConnect:PhoneReceiverWifi")
+                wLock.setReferenceCounted(false)
+                if (!wLock.isHeld) wLock.acquire()
+                wifiLock = wLock
+                Log.i(TAG, "Acquired WifiLock (mode=$mode) for smooth LAN/Cloud reception")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to acquire WifiLock: ${e.message}")
+        }
     }
 
     private fun releaseWakeLock() {
@@ -161,6 +183,11 @@ class PhoneReceiverService : Service() {
         } catch (_: Exception) {
         }
         wakeLock = null
+        try {
+            wifiLock?.release()
+        } catch (_: Exception) {
+        }
+        wifiLock = null
     }
 
     companion object {
