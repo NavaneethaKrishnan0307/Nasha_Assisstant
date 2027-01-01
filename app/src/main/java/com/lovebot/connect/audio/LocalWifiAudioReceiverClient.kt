@@ -121,9 +121,9 @@ class LocalWifiAudioReceiverClient(
         phone: PhoneReceiverProfile,
         lan: LanStreamProfile
     ) {
-        cfgPrebufferChunks = phone.prebufferChunks.coerceIn(2, 20)
+        cfgPrebufferChunks = phone.prebufferChunks.coerceIn(2, 120)
         cfgPollTimeoutMs = phone.pollTimeoutMs.toLong().coerceIn(80L, 500L)
-        cfgSilentFlushChunks = ((phone.silentFlushMs + 10) / 20).coerceIn(10, 100)
+        cfgSilentFlushChunks = ((phone.silentFlushMs + 10) / 20).coerceIn(10, 120)
         cfgIdleTimeoutMs = lan.streamIdleTimeoutMs.toLong().coerceIn(2000L, 8000L)
         cfgCacheLocalIp = phone.cacheLocalIp
         (activeSink as? AndroidAudioTrackSink)?.updateBufferMs(phone.bufferMs)
@@ -143,17 +143,17 @@ class LocalWifiAudioReceiverClient(
 
         val phoneCfg = AudioTuningStore.activeLanPhoneProfile()
         val lanCfg = AudioTuningStore.current().lan
-        cfgPrebufferChunks = prebufferChunks.coerceIn(2, 20)
+        cfgPrebufferChunks = prebufferChunks.coerceIn(2, 120)
         cfgPollTimeoutMs = phoneCfg.pollTimeoutMs.toLong().coerceIn(80L, 500L)
-        cfgSilentFlushChunks = ((phoneCfg.silentFlushMs + 10) / 20).coerceIn(10, 100)
+        cfgSilentFlushChunks = ((phoneCfg.silentFlushMs + 10) / 20).coerceIn(10, 120)
         cfgIdleTimeoutMs = lanCfg.streamIdleTimeoutMs.toLong().coerceIn(2000L, 8000L)
         cfgCacheLocalIp = phoneCfg.cacheLocalIp
 
-        // Internal headroom (>=200 chunks = 4.0 s @ 24 kHz / 2.0 s @ 48 kHz) keeps fill well below 100%
-        // so Wi-Fi bursts never hit queue overflow and drop live audio packets.
-        val queueCap = maxOf(phoneCfg.capacityChunks.coerceIn(12, 80) * 2, 200)
+        // Generous internal headroom (>=240 chunks = 4.8 s @ 24 kHz) ensures Anti-Stall mode
+        // (up to 120 pcs prebuffer) + 2 s hotspot bursts NEVER overflow or drop live music!
+        val queueCap = maxOf(phoneCfg.capacityChunks.coerceIn(12, 200), cfgPrebufferChunks + 120, 240)
         val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = queueCap)
-        val trimTargetChunks = phoneCfg.capacityChunks.coerceIn(24, 80)
+        val trimTargetChunks = maxOf(phoneCfg.capacityChunks.coerceIn(24, 200), cfgPrebufferChunks + 40)
         val sink = sinkFactory()
         (sink as? AndroidAudioTrackSink)?.updateBufferMs(phoneCfg.bufferMs)
         activeSink = sink
@@ -334,10 +334,9 @@ class LocalWifiAudioReceiverClient(
                     if (!parsed.isNonSilent) packetsSilent.incrementAndGet()
 
                     if (parsed.payload.isNotEmpty()) {
-                        // Gentle clock-drift protection: if the queue climbs past the user's target
-                        // capacity (e.g. sender crystal runs 0.05% faster than receiver), prefer
-                        // skipping a silent packet instead of letting the queue hit 100% and drop live music.
-                        if (!parsed.isNonSilent && jitterQueue.size() >= (trimTargetChunks * 3) / 4) {
+                        // Gentle clock-drift protection: only trim silent packets when well above
+                        // the user's anti-stall cushion so we never shrink the stall buffer.
+                        if (!parsed.isNonSilent && jitterQueue.size() >= trimTargetChunks) {
                             continue
                         }
                         jitterQueue.offer(

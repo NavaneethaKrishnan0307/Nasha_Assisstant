@@ -62,8 +62,8 @@ static void loadTuningFromNvs() {
     nvs_handle_t h;
     if (nvs_open(kTuneNvsNs, NVS_READONLY, &h) == ESP_OK) {
         uint32_t val = 0;
-        if (nvs_get_u32(h, "lan_pre", &val) == ESP_OK) t.musicLanPrebufMs = clampU32(val, 100U, 1200U);
-        if (nvs_get_u32(h, "lan_warm", &val) == ESP_OK) t.musicLanWarmResumeMs = clampU32(val, 80U, 800U);
+        if (nvs_get_u32(h, "lan_pre", &val) == ESP_OK) t.musicLanPrebufMs = clampU32(val, 100U, 3000U);
+        if (nvs_get_u32(h, "lan_warm", &val) == ESP_OK) t.musicLanWarmResumeMs = clampU32(val, 80U, 2500U);
         if (nvs_get_u32(h, "ur_grace", &val) == ESP_OK) t.underrunGraceMs = clampU32(val, 50U, 400U);
         if (nvs_get_u32(h, "udp_sil", &val) == ESP_OK) t.silentUdpFlushMs = clampU32(val, 200U, 2000U);
         if (nvs_get_u32(h, "wss_pre", &val) == ESP_OK) t.musicWssPrebufMs = clampU32(val, 2000U, 15000U);
@@ -978,8 +978,8 @@ AudioTuning getTuning() {
 
 void setTuning(const AudioTuning& raw, bool persistNvs) {
     AudioTuning t;
-    t.musicLanPrebufMs     = clampU32(raw.musicLanPrebufMs, 100U, 1200U);
-    t.musicLanWarmResumeMs = clampU32(raw.musicLanWarmResumeMs, 80U, 800U);
+    t.musicLanPrebufMs     = clampU32(raw.musicLanPrebufMs, 100U, 3000U);
+    t.musicLanWarmResumeMs = clampU32(raw.musicLanWarmResumeMs, 80U, 2500U);
     t.underrunGraceMs      = clampU32(raw.underrunGraceMs, 50U, 400U);
     t.silentUdpFlushMs     = clampU32(raw.silentUdpFlushMs, 200U, 2000U);
     t.musicWssPrebufMs     = clampU32(raw.musicWssPrebufMs, 2000U, 15000U);

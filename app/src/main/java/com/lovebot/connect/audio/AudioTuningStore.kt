@@ -40,8 +40,8 @@ data class PhoneReceiverProfile(
     val displayName: String,
     val modelMatch: String = "",             // e.g. "vivo 1814" (case-insensitive substring)
     val bufferMs: Int = 240,                 // 120..1000 ms
-    val prebufferChunks: Int = 8,            // 2..20 (LAN) or 1..10 (Cloud)
-    val capacityChunks: Int = 40,            // 12..80 chunks
+    val prebufferChunks: Int = 8,            // 2..120 (LAN anti-stall!) or 1..10 (Cloud)
+    val capacityChunks: Int = 40,            // 12..200 chunks
     val pollTimeoutMs: Int = 200,            // 80..500 ms
     val silentFlushMs: Int = 700,            // 200..2000 ms
     val cacheLocalIp: Boolean = true
@@ -51,8 +51,8 @@ data class PhoneReceiverProfile(
  * Nasha ESP32-S3 speaker & memory rules (saved in Android + ESP32 NVS "nasha_tune").
  */
 data class Esp32SpeakerProfile(
-    val musicLanPrebufMs: Int = 450,         // 100..1200 ms
-    val musicLanWarmResumeMs: Int = 320,     // 80..800 ms
+    val musicLanPrebufMs: Int = 450,         // 100..3000 ms (anti-stall ready!)
+    val musicLanWarmResumeMs: Int = 320,     // 80..2500 ms
     val underrunGraceMs: Int = 150,          // 50..400 ms
     val silentUdpFlushMs: Int = 700,         // 200..2000 ms
     val volumePct: Int = 85                  // 0..100 %
@@ -359,15 +359,15 @@ object AudioTuningStore {
 
     private fun clampPhone(p: PhoneReceiverProfile, isCloud: Boolean) = p.copy(
         bufferMs = p.bufferMs.coerceIn(120, 1000),
-        prebufferChunks = if (isCloud) p.prebufferChunks.coerceIn(1, 10) else p.prebufferChunks.coerceIn(2, 20),
-        capacityChunks = p.capacityChunks.coerceIn(12, 80),
+        prebufferChunks = if (isCloud) p.prebufferChunks.coerceIn(1, 10) else p.prebufferChunks.coerceIn(2, 120),
+        capacityChunks = p.capacityChunks.coerceIn(12, 200),
         pollTimeoutMs = p.pollTimeoutMs.coerceIn(80, 500),
         silentFlushMs = p.silentFlushMs.coerceIn(200, 2000)
     )
 
     private fun clampEsp32(e: Esp32SpeakerProfile) = e.copy(
-        musicLanPrebufMs = e.musicLanPrebufMs.coerceIn(100, 1200),
-        musicLanWarmResumeMs = e.musicLanWarmResumeMs.coerceIn(80, 800),
+        musicLanPrebufMs = e.musicLanPrebufMs.coerceIn(100, 3000),
+        musicLanWarmResumeMs = e.musicLanWarmResumeMs.coerceIn(80, 2500),
         underrunGraceMs = e.underrunGraceMs.coerceIn(50, 400),
         silentUdpFlushMs = e.silentUdpFlushMs.coerceIn(200, 2000),
         volumePct = e.volumePct.coerceIn(0, 100)

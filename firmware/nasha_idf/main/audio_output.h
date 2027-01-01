@@ -61,8 +61,8 @@ uint32_t getUnderrunCount();
 // Runtime-adjustable audio buffering & silence-flush tuning (persisted in NVS "nasha_tune").
 // Defaults match exact tuned 7ed4a25 values.
 struct AudioTuning {
-    uint32_t musicLanPrebufMs = 450;       // 100..1200 ms
-    uint32_t musicLanWarmResumeMs = 320;   // 80..800 ms
+    uint32_t musicLanPrebufMs = 450;       // 100..3000 ms (anti-stall ready!)
+    uint32_t musicLanWarmResumeMs = 320;   // 80..2500 ms
     uint32_t underrunGraceMs = 150;        // 50..400 ms
     uint32_t silentUdpFlushMs = 700;       // 200..2000 ms (20 ms chunks)
     uint32_t musicWssPrebufMs = 10000;     // 2000..15000 ms

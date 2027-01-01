@@ -944,38 +944,45 @@ private fun PhoneTabContent(
     }
 
     // Quick presets
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         SmallChip("Fast", false, accent, textMain, textSub, border) {
             onChange(
                 draft.copy(
-                    bufferMs = 180,
-                    prebufferChunks = if (isCloud) 2 else 4,
-                    pollTimeoutMs = if (isCloud) 240 else 120,
-                    silentFlushMs = 400
-                )
-            )
-        }
-        SmallChip("Balanced", draft.bufferMs in 220..300, accent, textMain, textSub, border) {
-            onChange(
-                draft.copy(
                     bufferMs = 240,
-                    prebufferChunks = if (isCloud) 3 else 8,
-                    pollTimeoutMs = if (isCloud) 300 else 200,
-                    silentFlushMs = 700
+                    prebufferChunks = if (isCloud) 2 else 6,
+                    pollTimeoutMs = if (isCloud) 240 else 160,
+                    silentFlushMs = 600
                 )
             )
         }
-        SmallChip("Bluetooth Smooth", draft.bufferMs >= 460, accent, textMain, textSub, border) {
+        SmallChip("Balanced", draft.bufferMs in 400..720 && draft.prebufferChunks <= 20, accent, textMain, textSub, border) {
             onChange(
                 draft.copy(
-                    bufferMs = 520,
-                    prebufferChunks = if (isCloud) 4 else 10,
+                    bufferMs = 640,
+                    prebufferChunks = if (isCloud) 3 else 10,
                     capacityChunks = if (isCloud) 64 else 56,
-                    pollTimeoutMs = if (isCloud) 350 else 260,
-                    silentFlushMs = 900,
+                    pollTimeoutMs = if (isCloud) 300 else 240,
+                    silentFlushMs = 1500,
                     cacheLocalIp = true
                 )
             )
+        }
+        if (!isCloud) {
+            SmallChip("Anti-Stall (2.2s)", draft.prebufferChunks >= 90, TunerGreen, textMain, textSub, border) {
+                onChange(
+                    draft.copy(
+                        bufferMs = 720,
+                        prebufferChunks = 110,
+                        capacityChunks = 140,
+                        pollTimeoutMs = 300,
+                        silentFlushMs = 2000,
+                        cacheLocalIp = true
+                    )
+                )
+            }
         }
     }
 
@@ -991,21 +998,23 @@ private fun PhoneTabContent(
 
     TunerSlider(
         label = "Start Wait",
-        hint = "Pieces collected before music starts playing",
-        valueText = "${draft.prebufferChunks} pcs",
+        hint = if (isCloud) "Pieces collected before Cloud song starts"
+               else "Total buffer before play (110 pcs = 2.2s anti-stall)",
+        valueText = if (isCloud) "${draft.prebufferChunks} pcs"
+                    else "${draft.prebufferChunks} pcs (${"%.1f".format(draft.prebufferChunks * 0.02f)}s)",
         value = draft.prebufferChunks.toFloat(),
-        range = if (isCloud) 1f..10f else 2f..20f,
-        steps = if (isCloud) 8 else 17,
+        range = if (isCloud) 1f..10f else 2f..120f,
+        steps = if (isCloud) 8 else 58,
         accent = accent, textMain = textMain, textSub = textSub
     ) { onChange(draft.copy(prebufferChunks = it.roundToInt())) }
 
     TunerSlider(
         label = "Max Backup Storage",
-        hint = "Most audio pieces saved during short Wi-Fi dips",
+        hint = "Most audio pieces saved during Wi-Fi pauses",
         valueText = "${draft.capacityChunks} pcs",
         value = draft.capacityChunks.toFloat(),
-        range = 12f..80f,
-        steps = 16,
+        range = 12f..200f,
+        steps = 46,
         accent = accent, textMain = textMain, textSub = textSub
     ) { onChange(draft.copy(capacityChunks = (it / 4f).roundToInt() * 4)) }
 
@@ -1077,37 +1086,40 @@ private fun Esp32TabContent(
         }
     }
 
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         SmallChip("Fast", draft.musicLanPrebufMs <= 250, accent, textMain, textSub, border) {
             onChange(draft.copy(musicLanPrebufMs = 200, musicLanWarmResumeMs = 140, underrunGraceMs = 100, silentUdpFlushMs = 400))
         }
-        SmallChip("Balanced", draft.musicLanPrebufMs in 400..500, accent, textMain, textSub, border) {
+        SmallChip("Balanced", draft.musicLanPrebufMs in 400..600, accent, textMain, textSub, border) {
             onChange(Esp32SpeakerProfile())
         }
-        SmallChip("Smooth", draft.musicLanPrebufMs >= 700, accent, textMain, textSub, border) {
-            onChange(draft.copy(musicLanPrebufMs = 800, musicLanWarmResumeMs = 500, underrunGraceMs = 220, silentUdpFlushMs = 1000))
+        SmallChip("Anti-Stall (2.5s)", draft.musicLanPrebufMs >= 2000, accent, textMain, textSub, border) {
+            onChange(draft.copy(musicLanPrebufMs = 2500, musicLanWarmResumeMs = 1800, underrunGraceMs = 200, silentUdpFlushMs = 1500))
         }
     }
 
     TunerSlider(
         label = "Start Cushion (Wi-Fi)",
-        hint = "Music saved in Nasha's memory before playing",
+        hint = "Music saved in Nasha's memory before playing (up to 3.0s)",
         valueText = "${draft.musicLanPrebufMs} ms",
         value = draft.musicLanPrebufMs.toFloat(),
-        range = 100f..1200f,
-        steps = 21,
+        range = 100f..3000f,
+        steps = 28,
         accent = accent, textMain = textMain, textSub = textSub
-    ) { onChange(draft.copy(musicLanPrebufMs = (it / 50f).roundToInt() * 50)) }
+    ) { onChange(draft.copy(musicLanPrebufMs = (it / 100f).roundToInt() * 100)) }
 
     TunerSlider(
         label = "Quick Resume",
-        hint = "Smaller cushion when continuing after a short pause",
+        hint = "Cushion when continuing after a pause (up to 2.5s)",
         valueText = "${draft.musicLanWarmResumeMs} ms",
         value = draft.musicLanWarmResumeMs.toFloat(),
-        range = 80f..800f,
-        steps = 17,
+        range = 80f..2500f,
+        steps = 23,
         accent = accent, textMain = textMain, textSub = textSub
-    ) { onChange(draft.copy(musicLanWarmResumeMs = (it / 40f).roundToInt() * 40)) }
+    ) { onChange(draft.copy(musicLanWarmResumeMs = (it / 100f).roundToInt() * 100)) }
 
     TunerSlider(
         label = "Skip-Glitch Wait",
