@@ -217,6 +217,86 @@ static char s_txFile[48] = "";
 static uint32_t s_txDone = 0, s_txTotal = 0;
 static bool s_txActive = false, s_txOk = false;
 static uint16_t* s_sdWpBuf = nullptr; // Cached 320x240 photo wallpaper in PSRAM
+static uint16_t* s_sceneWpBuf = nullptr; // Cached 320x240 exact JPEG scene in PSRAM
+static int s_sceneWpId = -1;
+
+// Embedded exact 320x240 JPEG scenes (6 Seasons + 5 Live Sky stages, ~84.5 KB total in flash)
+extern const uint8_t _binary_spring_jpg_start[]    asm("_binary_spring_jpg_start");
+extern const uint8_t _binary_spring_jpg_end[]      asm("_binary_spring_jpg_end");
+extern const uint8_t _binary_summer_jpg_start[]    asm("_binary_summer_jpg_start");
+extern const uint8_t _binary_summer_jpg_end[]      asm("_binary_summer_jpg_end");
+extern const uint8_t _binary_monsoon_jpg_start[]   asm("_binary_monsoon_jpg_start");
+extern const uint8_t _binary_monsoon_jpg_end[]     asm("_binary_monsoon_jpg_end");
+extern const uint8_t _binary_autumn_jpg_start[]    asm("_binary_autumn_jpg_start");
+extern const uint8_t _binary_autumn_jpg_end[]      asm("_binary_autumn_jpg_end");
+extern const uint8_t _binary_prewinter_jpg_start[] asm("_binary_prewinter_jpg_start");
+extern const uint8_t _binary_prewinter_jpg_end[]   asm("_binary_prewinter_jpg_end");
+extern const uint8_t _binary_winter_jpg_start[]    asm("_binary_winter_jpg_start");
+extern const uint8_t _binary_winter_jpg_end[]      asm("_binary_winter_jpg_end");
+extern const uint8_t _binary_morning_jpg_start[]   asm("_binary_morning_jpg_start");
+extern const uint8_t _binary_morning_jpg_end[]     asm("_binary_morning_jpg_end");
+extern const uint8_t _binary_afternoon_jpg_start[] asm("_binary_afternoon_jpg_start");
+extern const uint8_t _binary_afternoon_jpg_end[]   asm("_binary_afternoon_jpg_end");
+extern const uint8_t _binary_evening_jpg_start[]   asm("_binary_evening_jpg_start");
+extern const uint8_t _binary_evening_jpg_end[]     asm("_binary_evening_jpg_end");
+extern const uint8_t _binary_night_jpg_start[]     asm("_binary_night_jpg_start");
+extern const uint8_t _binary_night_jpg_end[]       asm("_binary_night_jpg_end");
+extern const uint8_t _binary_midnight_jpg_start[]  asm("_binary_midnight_jpg_start");
+extern const uint8_t _binary_midnight_jpg_end[]    asm("_binary_midnight_jpg_end");
+
+static bool ensureSceneLoaded(int sceneId) {
+    if (sceneId < 0 || sceneId > 10) return false;
+    if (s_sceneWpBuf && s_sceneWpId == sceneId) return true;
+    static const uint8_t* kStarts[11] = {
+        _binary_spring_jpg_start, _binary_summer_jpg_start, _binary_monsoon_jpg_start,
+        _binary_autumn_jpg_start, _binary_prewinter_jpg_start, _binary_winter_jpg_start,
+        _binary_morning_jpg_start, _binary_afternoon_jpg_start, _binary_evening_jpg_start,
+        _binary_night_jpg_start, _binary_midnight_jpg_start
+    };
+    static const uint8_t* kEnds[11] = {
+        _binary_spring_jpg_end, _binary_summer_jpg_end, _binary_monsoon_jpg_end,
+        _binary_autumn_jpg_end, _binary_prewinter_jpg_end, _binary_winter_jpg_end,
+        _binary_morning_jpg_end, _binary_afternoon_jpg_end, _binary_evening_jpg_end,
+        _binary_night_jpg_end, _binary_midnight_jpg_end
+    };
+    const uint8_t* jpg = kStarts[sceneId];
+    size_t jpgLen = static_cast<size_t>(kEnds[sceneId] - kStarts[sceneId]);
+    if (jpgLen < 64) return false;
+
+    jpeg_dec_config_t decCfg = DEFAULT_JPEG_DEC_CONFIG();
+    decCfg.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;
+    jpeg_dec_handle_t dec = nullptr;
+    if (jpeg_dec_open(&decCfg, &dec) != JPEG_ERR_OK || !dec) return false;
+
+    jpeg_dec_io_t io = {};
+    io.inbuf = const_cast<uint8_t*>(jpg);
+    io.inbuf_len = static_cast<int>(jpgLen);
+    jpeg_dec_header_info_t info = {};
+    int outLen = 0;
+    jpeg_error_t err = jpeg_dec_parse_header(dec, &io, &info);
+    if (err == JPEG_ERR_OK) err = jpeg_dec_get_outbuf_len(dec, &outLen);
+    bool ok = (err == JPEG_ERR_OK && info.width == 320 && info.height == 240 && outLen > 0 && outLen <= 320 * 240 * 2 + 4096);
+    if (ok) {
+        if (!s_sceneWpBuf) {
+            s_sceneWpBuf = static_cast<uint16_t*>(jpeg_calloc_align(320U * 240U * 2U + 4096U, 16));
+        }
+        if (s_sceneWpBuf) {
+            io.outbuf = reinterpret_cast<uint8_t*>(s_sceneWpBuf);
+            io.out_size = outLen;
+            ok = (jpeg_dec_process(dec, &io) == JPEG_ERR_OK);
+        } else {
+            ok = false;
+        }
+    }
+    jpeg_dec_close(dec);
+    if (ok) {
+        s_sceneWpId = sceneId;
+        ESP_LOGI(TAG, "Loaded embedded scene JPEG id=%d (%u B)", sceneId, static_cast<unsigned>(jpgLen));
+    } else {
+        ESP_LOGW(TAG, "Failed decoding scene JPEG id=%d (err=%d %dx%d out=%d)", sceneId, static_cast<int>(err), info.width, info.height, outLen);
+    }
+    return ok;
+}
 static uint16_t* s_albumArt = nullptr; // Real 118x118 BE RGB565 album art / YouTube thumbnail in PSRAM
 static bool s_hasAlbumArt = false;
 static int s_artTop = 0;
@@ -1984,312 +2064,164 @@ void renderWallpaper(uint16_t* fb, uint16_t w, uint16_t h, Wallpaper wp, uint32_
     }
     if (wp == Wallpaper::LIVE_SKY || wp == Wallpaper::AUTO_SEASON) {
         const float hr = getDayHourFloat();
-        const Season szn = (wp == Wallpaper::AUTO_SEASON) ? getEffectiveSeason() : Season::SPRING;
+        const Season szn = getEffectiveSeason();
         const bool isSeason = (wp == Wallpaper::AUTO_SEASON);
-
-        // 5-stage 24h Live Sky cycle: Morning (5:30-11:30), Afternoon (11:30-16:30),
-        // Evening (16:30-19:00), Night (19:00-23:00), Midnight (23:00-5:30)
-        uint16_t topCol, midCol, botCol;
-        bool isNight = false;
-        bool isMidnight = false;
-        float bodyT = 0.5f;
-        if (isSeason && szn == Season::MONSOON) {
-            topCol = rgb565(22, 46, 62);
-            midCol = rgb565(46, 82, 98);
-            botCol = rgb565(74, 114, 124);
-            bodyT = 0.3f;
-        } else if (isSeason && szn == Season::PRE_WINTER) {
-            topCol = rgb565(92, 92, 138);
-            midCol = rgb565(166, 152, 178);
-            botCol = rgb565(228, 206, 182);
-            bodyT = 0.72f;
-        } else if (isSeason && szn == Season::WINTER) {
-            topCol = rgb565(22, 54, 96);
-            midCol = rgb565(64, 122, 158);
-            botCol = rgb565(198, 228, 244);
-            bodyT = 0.45f;
-        } else if (isSeason && szn == Season::AUTUMN) {
-            topCol = rgb565(164, 102, 58);
-            midCol = rgb565(232, 158, 76);
-            botCol = rgb565(254, 218, 138);
-            bodyT = 0.65f;
-        } else if (isSeason && szn == Season::SPRING) {
-            topCol = rgb565(68, 168, 232);
-            midCol = rgb565(146, 214, 242);
-            botCol = rgb565(216, 244, 232);
-            bodyT = 0.32f;
-        } else if (isSeason && szn == Season::SUMMER) {
-            topCol = rgb565(48, 146, 218);
-            midCol = rgb565(136, 204, 212);
-            botCol = rgb565(248, 236, 168);
-            bodyT = 0.78f;
-        } else if (hr >= 5.5f && hr < 11.5f) {
-            float u = (hr - 5.5f) / 6.0f;
-            topCol = blend565(rgb565(118, 106, 164), rgb565(64, 158, 230), static_cast<uint8_t>(u * 255));
-            midCol = blend565(rgb565(242, 178, 154), rgb565(142, 210, 242), static_cast<uint8_t>(u * 255));
-            botCol = blend565(rgb565(255, 224, 176), rgb565(224, 244, 248), static_cast<uint8_t>(u * 255));
-            bodyT = u * 0.42f;
-        } else if (hr >= 11.5f && hr < 16.5f) {
-            float u = (hr - 11.5f) / 5.0f;
-            topCol = rgb565(42, 142, 226);
-            midCol = rgb565(108, 194, 238);
-            botCol = rgb565(212, 240, 248);
-            bodyT = 0.42f + u * 0.30f;
-        } else if (hr >= 16.5f && hr < 19.0f) {
-            float u = (hr - 16.5f) / 2.5f;
-            topCol = blend565(rgb565(82, 68, 138), rgb565(26, 20, 62), static_cast<uint8_t>(u * 255));
-            midCol = blend565(rgb565(226, 118, 102), rgb565(108, 48, 96), static_cast<uint8_t>(u * 255));
-            botCol = blend565(rgb565(255, 178, 86), rgb565(196, 88, 72), static_cast<uint8_t>(u * 255));
-            bodyT = 0.72f + u * 0.28f;
-        } else if (hr >= 19.0f && hr < 23.0f) {
-            isNight = true;
-            topCol = rgb565(12, 16, 42);
-            midCol = rgb565(28, 30, 74);
-            botCol = rgb565(54, 42, 98);
-            bodyT = (hr - 19.0f) / 8.0f;
-        } else {
-            isNight = true;
-            isMidnight = true;
-            topCol = rgb565(4, 6, 22);
-            midCol = rgb565(14, 14, 44);
-            botCol = rgb565(34, 20, 62);
-            float mh = (hr >= 23.0f) ? (hr - 23.0f) : (hr + 1.0f);
-            bodyT = 0.42f + (mh / 6.5f) * 0.28f;
-        }
-
-        // Smooth 3-stop sky gradient
-        for (int y = 0; y < h; ++y) {
-            uint16_t rowC = (y < h / 2)
-                ? blend565(topCol, midCol, static_cast<uint8_t>((y * 255) / (h / 2)))
-                : blend565(midCol, botCol, static_cast<uint8_t>(((y - h / 2) * 255) / (h / 2)));
-            g.fillRect(0, y, w, 1, rowC);
-        }
-
-        // Distant lightning flash pulse for Monsoon
-        if (isSeason && szn == Season::MONSOON && ((t % 68U) == 12U || (t % 68U) == 14U)) {
-            g.fillRectA(0, 0, w, h, kPearl, 55);
-            int lx = 248;
-            for (int i = 0; i < 6; ++i) {
-                int nx = lx + ((i % 2 == 0) ? -8 : 10);
-                g.fillRect(std::min(lx, nx), 28 + i * 16, std::abs(nx - lx) + 2, 18, kPearl);
-                lx = nx;
-            }
-        }
-
-        if (isNight || (isSeason && szn == Season::WINTER)) {
-            int nStars = isMidnight ? 44 : 28;
-            for (int i = 0; i < nStars; ++i) {
-                int sx = (i * 73 + 17) % w;
-                int sy = (i * 37 + 11) % (h - 74);
-                uint8_t a = static_cast<uint8_t>(90 + 150 * (0.5f + 0.5f * std::sin(t * 0.25f + i * 1.4f)));
-                g.fillCircle(sx, sy, (i % 7 == 0) ? 2 : 1, kPearl, a);
-            }
-            if (isMidnight) {
-                // Breathing cosmic nebula haze + periodic shooting star
-                g.fillCircle(64, 96, 56, kViolet, 32);
-                g.fillCircle(256, 128, 48, kCyan, 22);
-                int shPhase = static_cast<int>(t % 40U);
-                if (shPhase < 14) {
-                    int sx = 280 - shPhase * 16;
-                    int sy = 22 + shPhase * 6;
-                    for (int k = 0; k < 8; ++k) g.fillCircle(sx + k * 4, sy - k * 2, (k < 2) ? 2 : 1, kPearl, static_cast<uint8_t>(240 - k * 28));
-                }
-            } else {
-                for (int x = 0; x < w; x += 2) {
-                    int ay = 48 + static_cast<int>(18.0f * std::sin(x * 0.025f + t * 0.06f));
-                    uint16_t ac = (x < w / 2) ? kMint : kViolet;
-                    g.fillRect(x, ay - 8, 2, 16, blend565(topCol, ac, 85));
-                }
-            }
-        }
-
-        // Sun / Moon arc (skip bright sun disk during Monsoon storm)
-        if (!(isSeason && szn == Season::MONSOON)) {
-            int bx = 28 + static_cast<int>(bodyT * 264.0f);
-            int by = 152 - static_cast<int>(std::sin(bodyT * 3.14159f) * 106.0f);
-            if (isNight) {
-                g.fillCircle(bx, by, isMidnight ? 22 : 18, rgb565(245, 240, 200), 65);
-                g.fillCircle(bx, by, 12, rgb565(255, 250, 224));
-                g.fillCircle(bx - 5, by - 3, 11, topCol);
-            } else if (!(isSeason && szn == Season::WINTER)) {
-                uint16_t sunGlow = (!isSeason && (hr < 7.5f || hr >= 16.5f)) ? rgb565(255, 160, 88) : rgb565(255, 232, 132);
-                uint16_t sunCore = (!isSeason && (hr < 7.5f || hr >= 16.5f)) ? rgb565(255, 204, 110) : rgb565(255, 248, 196);
-                g.fillCircle(bx, by, 28, sunGlow, 55);
-                g.fillCircle(bx, by, 19, sunGlow, 110);
-                g.fillCircle(bx, by, 13, sunCore);
-                if ((isSeason && szn == Season::SUMMER) || (!isSeason && hr >= 11.5f && hr < 16.5f)) {
-                    for (int r = 0; r < 5; ++r) {
-                        int rx = bx - 32 + r * 16 + static_cast<int>(5 * std::sin(t * 0.08f + r));
-                        g.fillRectA(rx, by + 18, 4, 82, sunCore, 32);
-                    }
-                }
-            }
-        }
-
-        // Drifting clouds (brooding dark clouds on Monsoon)
-        if (!isNight) {
-            uint16_t clC = (isSeason && szn == Season::MONSOON) ? rgb565(42, 68, 82)
-                : (!isSeason && (hr < 7.5f || hr >= 16.5f)) ? rgb565(248, 198, 188) : kPearl;
-            uint8_t clA = (isSeason && szn == Season::MONSOON) ? 215 : 155;
-            for (int c = 0; c < 4; ++c) {
-                int cx = (static_cast<int>(c * 96 + t * (1.2f + c * 0.35f))) % (w + 68) - 34;
-                int cy = 34 + (c % 3) * 20;
-                g.fillCircle(cx, cy, 11, clC, clA);
-                g.fillCircle(cx + 14, cy - 4, 13, clC, clA);
-                g.fillCircle(cx + 28, cy + 1, 10, clC, clA);
-                g.fillRoundRect(cx - 4, cy, 38, 11, 5, clC, clA);
-            }
-        }
-
-        // Rolling hills
-        uint16_t hill1 = isNight ? rgb565(20, 18, 48)
-            : (isSeason && szn == Season::SPRING)     ? rgb565(126, 202, 108)
-            : (isSeason && szn == Season::SUMMER)     ? rgb565(154, 196, 86)
-            : (isSeason && szn == Season::MONSOON)    ? rgb565(34, 84, 72)
-            : (isSeason && szn == Season::AUTUMN)     ? rgb565(186, 128, 62)
-            : (isSeason && szn == Season::PRE_WINTER) ? rgb565(112, 118, 106)
-            : (isSeason && szn == Season::WINTER)     ? rgb565(216, 232, 246)
-            : ((hr < 7.5f || hr >= 16.5f) ? rgb565(82, 46, 86) : rgb565(86, 168, 178));
-        uint16_t hill2 = isNight ? rgb565(12, 10, 32)
-            : (isSeason && szn == Season::SPRING)     ? rgb565(86, 168, 78)
-            : (isSeason && szn == Season::SUMMER)     ? rgb565(122, 162, 62)
-            : (isSeason && szn == Season::MONSOON)    ? rgb565(24, 64, 56)
-            : (isSeason && szn == Season::AUTUMN)     ? rgb565(138, 86, 44)
-            : (isSeason && szn == Season::PRE_WINTER) ? rgb565(82, 88, 82)
-            : (isSeason && szn == Season::WINTER)     ? rgb565(238, 246, 252)
-            : ((hr < 7.5f || hr >= 16.5f) ? rgb565(54, 30, 62) : rgb565(64, 134, 148));
-        for (int x = 0; x < w; x += 2) {
-            int h1 = 182 + static_cast<int>(10.0f * std::sin(x * 0.022f));
-            int h2 = 200 + static_cast<int>(8.0f * std::cos(x * 0.028f + 1.1f));
-            g.fillRect(x, h1, 2, h - h1, hill1);
-            g.fillRect(x, h2, 2, h - h2, hill2);
-        }
-
-        // Signature Season Tree (left side, clear of center robot eyes!) inspired by img-1
+        int sceneId = 0;
         if (isSeason) {
-            int sway = (szn == Season::MONSOON) ? static_cast<int>(4.0f * std::sin(t * 0.4f)) : static_cast<int>(1.5f * std::sin(t * 0.12f));
-            int tx = 48;
-            uint16_t bark = (szn == Season::WINTER) ? rgb565(46, 68, 92) : rgb565(88, 52, 32);
-            g.fillRect(tx - 5, 114, 10, 74, bark);
-            g.fillRect(tx - 3, 106, 6, 12, bark);
-            // Branches
-            for (int b = 0; b < 24; ++b) {
-                g.px(tx - 2 - b + sway / 2, 118 - b / 2, bark);
-                g.px(tx - 2 - b + sway / 2, 119 - b / 2, bark);
-                g.px(tx + 3 + b + sway / 2, 116 - b / 2, bark);
-                g.px(tx + 3 + b + sway / 2, 117 - b / 2, bark);
+            switch (szn) {
+                case Season::SPRING:     sceneId = 0; break;
+                case Season::SUMMER:     sceneId = 1; break;
+                case Season::MONSOON:    sceneId = 2; break;
+                case Season::AUTUMN:     sceneId = 3; break;
+                case Season::PRE_WINTER: sceneId = 4; break;
+                case Season::WINTER:     sceneId = 5; break;
+                default:                 sceneId = 0; break;
             }
-            if (szn == Season::SPRING || szn == Season::SUMMER || szn == Season::MONSOON) {
-                uint16_t c1 = (szn == Season::SPRING) ? rgb565(56, 152, 58) : (szn == Season::SUMMER ? rgb565(108, 168, 52) : rgb565(26, 98, 72));
-                uint16_t c2 = (szn == Season::SPRING) ? rgb565(98, 198, 76) : (szn == Season::SUMMER ? rgb565(152, 206, 72) : rgb565(42, 126, 92));
-                g.fillCircle(tx - 20 + sway, 102, 18, c1);
-                g.fillCircle(tx + 20 + sway, 100, 17, c1);
-                g.fillCircle(tx + sway, 78, 22, c2);
-                g.fillCircle(tx - 12 + sway, 84, 16, c2);
-                g.fillCircle(tx + 14 + sway, 86, 16, c2);
-                if (szn == Season::SPRING) {
-                    static const int kBl[6][2] = {{-14,82},{4,68},{18,88},{-22,100},{8,94},{2,80}};
-                    for (int i = 0; i < 6; ++i) g.fillCircle(tx + kBl[i][0] + sway, kBl[i][1], 3, (i % 2 == 0) ? rgb565(255, 190, 218) : kPearl);
-                }
-            } else if (szn == Season::WINTER) {
-                // Frost-rimmed bare branches
-                for (int b = 0; b < 22; ++b) {
-                    g.px(tx - 2 - b, 117 - b / 2, kPearl);
-                    g.px(tx + 3 + b, 115 - b / 2, kPearl);
-                }
-            }
+        } else {
+            if (hr >= 5.5f && hr < 11.5f)       sceneId = 6;  // Morning
+            else if (hr >= 11.5f && hr < 16.5f) sceneId = 7;  // Afternoon
+            else if (hr >= 16.5f && hr < 19.0f) sceneId = 8;  // Evening
+            else if (hr >= 19.0f && hr < 23.0f) sceneId = 9;  // Night
+            else                                sceneId = 10; // Midnight
+        }
 
-            // Grass tufts & seasonal wildflowers
-            uint16_t tuft = (szn == Season::WINTER) ? rgb565(184, 212, 232)
-                : (szn == Season::AUTUMN) ? rgb565(118, 68, 32)
-                : (szn == Season::PRE_WINTER) ? rgb565(72, 78, 72) : rgb565(36, 116, 46);
-            for (int i = 0; i < 20; ++i) {
-                int gx = i * 16 + 4;
-                g.fillRect(gx, 224, 2, 16, tuft);
-                g.fillRect(gx + 5, 228, 2, 12, tuft);
+        // Blit exact embedded 320x240 JPEG background straight from PSRAM (< 1 ms per frame!)
+        if (ensureSceneLoaded(sceneId) && w == 320 && h == 240) {
+            std::memcpy(fb, s_sceneWpBuf, 320U * 240U * sizeof(uint16_t));
+        } else if (ensureSceneLoaded(sceneId)) {
+            for (int y = 0; y < h; ++y) {
+                int sy = (y * 240) / h;
+                for (int x = 0; x < w; ++x) fb[y * w + x] = s_sceneWpBuf[sy * 320 + (x * 320) / w];
             }
-            if (szn == Season::SPRING || szn == Season::SUMMER) {
-                for (int i = 0; i < 7; ++i) {
-                    int fx = 92 + i * 32;
-                    int fy = 196 + (i % 3) * 10;
-                    g.fillCircle(fx, fy, 4, (szn == Season::SPRING) ? ((i % 2 == 0) ? kPearl : kRose) : kAmber);
-                    g.fillCircle(fx, fy, 2, (szn == Season::SPRING) ? kAmber : rgb565(198, 108, 32));
-                }
-            }
+        }
 
-            // Seasonal live animated particles!
-            if (szn == Season::SPRING) {
-                // Butterflies fluttering across the hills
-                for (int i = 0; i < 3; ++i) {
-                    int bx = (static_cast<int>(90 + i * 80 + t * (1.8f + i * 0.4f))) % (w + 16) - 8;
-                    int by = 148 + (i % 2) * 28 + static_cast<int>(8.0f * std::sin(t * 0.35f + i * 2.0f));
-                    uint16_t bc = (i == 0) ? kRose : (i == 1 ? kAmber : kViolet);
-                    g.fillCircle(bx - 3, by, 3, bc);
-                    g.fillCircle(bx + 3, by, 3, bc);
-                }
-            } else if (szn == Season::SUMMER || (!isSeason && hr >= 16.5f && hr < 19.0f)) {
-                for (int i = 0; i < 3; ++i) {
-                    int bx = (static_cast<int>(i * 96 + t * 2.0f)) % (w + 20) - 10;
-                    int by = 56 + i * 18 + static_cast<int>(4.0f * std::sin(t * 0.25f + i));
-                    g.px(bx - 4, by - 2, kMidnight); g.px(bx - 2, by - 1, kMidnight); g.px(bx, by, kMidnight);
-                    g.px(bx + 2, by - 1, kMidnight); g.px(bx + 4, by - 2, kMidnight);
-                }
-            } else if (szn == Season::MONSOON) {
-                // Crisp slanted raindrops + puddle ripples
-                for (int i = 0; i < 42; ++i) {
-                    int rx = (static_cast<int>(i * 29 + t * 5)) % w;
-                    int ry = (static_cast<int>(i * 43 + t * 9)) % h;
-                    for (int k = 0; k < 6; ++k) g.pxA(rx - k / 2, ry + k, rgb565(184, 232, 248), 180);
-                }
-                for (int i = 0; i < 4; ++i) {
-                    int rpx = 104 + i * 54;
-                    int rw = 6 + static_cast<int>((t + i * 7) % 12U);
-                    g.strokeRoundRect(rpx - rw / 2, 212 + (i % 2) * 10, rw, 3, 1, kCyan, 120);
-                }
-            } else if (szn == Season::AUTUMN) {
-                for (int i = 0; i < 18; ++i) {
-                    int lx = (static_cast<int>(i * 41 + t * 1.9f + 10 * std::sin(t * 0.14f + i))) % (w + 12) - 6;
-                    int ly = (static_cast<int>(i * 31 + t * (1 + i % 2))) % h;
-                    uint16_t lc = (i % 3 == 0) ? rgb565(232, 92, 48) : ((i % 2 == 0) ? rgb565(252, 164, 52) : rgb565(184, 56, 48));
-                    g.fillRoundRect(lx, ly, 6, 4, 2, lc, 225);
-                }
-            } else if (szn == Season::PRE_WINTER) {
-                // Drifting cool translucent mist bands across hills
-                for (int m = 0; m < 3; ++m) {
-                    int mx = (static_cast<int>(m * 118 + t * (0.9f + m * 0.3f))) % (w + 90) - 45;
-                    g.fillRoundRect(mx, 164 + m * 16, 124, 14, 7, kPearl, 72);
-                }
-                for (int i = 0; i < 6; ++i) {
-                    int lx = (static_cast<int>(i * 59 + t * 2.2f)) % w;
-                    int ly = (static_cast<int>(i * 37 + t * 1.4f)) % h;
-                    g.fillRoundRect(lx, ly, 5, 3, 1, rgb565(168, 128, 92), 195);
-                }
-            } else if (szn == Season::WINTER) {
-                for (int i = 0; i < 32; ++i) {
-                    int sx = (static_cast<int>(i * 31 + 6 * std::sin(t * 0.1f + i))) % w;
-                    int sy = (static_cast<int>(i * 23 + t * (1 + i % 2))) % h;
-                    g.fillCircle(sx, sy, (i % 5 == 0) ? 2 : 1, kPearl, 220);
-                }
+        // Live procedural animation layers right on top of the exact artwork!
+        if (sceneId == 0) {
+            // SPRING: drifting pink/white petals + 3 fluttering butterflies
+            for (int i = 0; i < 16; ++i) {
+                int px = (static_cast<int>(i * 43 + t * 2.0f + 8 * std::sin(t * 0.14f + i))) % (w + 12) - 6;
+                int py = (static_cast<int>(i * 29 + t * (1 + i % 2))) % h;
+                g.fillRoundRect(px, py, 5, 3, 1, (i % 2 == 0) ? rgb565(255, 184, 214) : kPearl, 215);
             }
-        } else if (isNight && !isMidnight) {
-            // Evening/Night fireflies drifting over the hills
-            for (int i = 0; i < 10; ++i) {
-                int fx = (static_cast<int>(i * 37 + 12 * std::sin(t * 0.15f + i))) % w;
-                int fy = 172 + (i * 17) % 54;
-                uint8_t a = static_cast<uint8_t>(110 + 135 * std::sin(t * 0.32f + i * 1.5f));
-                g.fillCircle(fx, fy, 2, kAmber, a);
-            }
-        } else if (hr >= 5.5f && hr < 11.5f) {
-            // Gentle morning mist band
-            int mx = (static_cast<int>(t * 0.8f)) % (w + 80) - 40;
-            g.fillRoundRect(mx, 180, 140, 12, 6, kPearl, 68);
-        } else if (hr >= 16.5f && hr < 19.0f) {
-            // Evening birds
             for (int i = 0; i < 3; ++i) {
-                int bx = (static_cast<int>(i * 90 + t * 2.0f)) % (w + 20) - 10;
-                int by = 60 + i * 16 + static_cast<int>(4.0f * std::sin(t * 0.25f + i));
+                int bx = (static_cast<int>(70 + i * 86 + t * (1.8f + i * 0.35f))) % (w + 16) - 8;
+                int by = 148 + (i % 2) * 26 + static_cast<int>(8.0f * std::sin(t * 0.38f + i * 2.1f));
+                uint16_t bc = (i == 0) ? kRose : (i == 1 ? kAmber : kViolet);
+                int flap = (static_cast<int>(t) + i) % 2 == 0 ? 3 : 2;
+                g.fillCircle(bx - flap, by, flap, bc, 230);
+                g.fillCircle(bx + flap, by, flap, bc, 230);
+            }
+        } else if (sceneId == 1) {
+            // SUMMER: pulsing warm sunbeams + soaring bird silhouettes
+            for (int r = 0; r < 4; ++r) {
+                uint8_t a = static_cast<uint8_t>(22 + 18 * std::sin(t * 0.15f + r));
+                int rx = 200 + r * 20;
+                g.fillRectA(rx, 46, 8, 128, rgb565(255, 244, 178), a);
+            }
+            for (int i = 0; i < 3; ++i) {
+                int bx = (static_cast<int>(i * 96 + t * 2.2f)) % (w + 20) - 10;
+                int by = 48 + i * 16 + static_cast<int>(4.0f * std::sin(t * 0.28f + i));
+                g.px(bx - 4, by - 2, kMidnight); g.px(bx - 2, by - 1, kMidnight); g.px(bx, by, kMidnight);
+                g.px(bx + 2, by - 1, kMidnight); g.px(bx + 4, by - 2, kMidnight);
+            }
+        } else if (sceneId == 2) {
+            // MONSOON: crisp slanted raindrops + puddle ripples + soft distant lightning flash
+            if ((t % 64U) == 10U || (t % 64U) == 12U) {
+                g.fillRectA(0, 0, w, h, kPearl, 50);
+                int lx = 248;
+                for (int i = 0; i < 6; ++i) {
+                    int nx = lx + ((i % 2 == 0) ? -9 : 11);
+                    g.fillRect(std::min(lx, nx), 32 + i * 17, std::abs(nx - lx) + 2, 19, kPearl);
+                    lx = nx;
+                }
+            }
+            for (int i = 0; i < 44; ++i) {
+                int rx = (static_cast<int>(i * 29 + t * 6)) % w;
+                int ry = (static_cast<int>(i * 43 + t * 10)) % h;
+                for (int k = 0; k < 7; ++k) g.pxA(rx - k / 2, ry + k, rgb565(192, 236, 248), 185);
+            }
+            for (int i = 0; i < 4; ++i) {
+                int rpx = 104 + i * 54;
+                int rw = 6 + static_cast<int>((t + i * 7) % 14U);
+                g.strokeRoundRect(rpx - rw / 2, 208 + (i % 2) * 12, rw, 3, 1, kCyan, 125);
+            }
+        } else if (sceneId == 3) {
+            // AUTUMN: swirling crimson, orange & gold falling leaves
+            for (int i = 0; i < 20; ++i) {
+                int sway = static_cast<int>(10.0f * std::sin(t * 0.14f + i * 1.1f));
+                int lx = (static_cast<int>(i * 41 + t * 2.0f) + sway) % (w + 12) - 6;
+                if (lx < -6) lx += w + 12;
+                int ly = (static_cast<int>(i * 31 + t * (1 + i % 2))) % h;
+                uint16_t lc = (i % 3 == 0) ? rgb565(228, 78, 38) : ((i % 2 == 0) ? rgb565(252, 162, 46) : rgb565(178, 52, 42));
+                g.fillRoundRect(lx, ly, 6, 4, 2, lc, 230);
+            }
+        } else if (sceneId == 4) {
+            // PRE-WINTER: drifting translucent cool mist bands + sparse falling breeze leaves
+            for (int m = 0; m < 3; ++m) {
+                int mx = (static_cast<int>(m * 118 + t * (0.9f + m * 0.3f))) % (w + 96) - 48;
+                g.fillRoundRect(mx, 156 + m * 18, 128, 14, 7, kPearl, 62);
+            }
+            for (int i = 0; i < 8; ++i) {
+                int lx = (static_cast<int>(i * 53 + t * 2.2f)) % w;
+                int ly = (static_cast<int>(i * 37 + t * 1.4f)) % h;
+                g.fillRoundRect(lx, ly, 5, 3, 1, rgb565(168, 132, 96), 200);
+            }
+        } else if (sceneId == 5) {
+            // WINTER: gently falling snowflakes + sparkling shimmer
+            for (int i = 0; i < 34; ++i) {
+                int sx = (static_cast<int>(i * 31 + 6 * std::sin(t * 0.1f + i))) % w;
+                int sy = (static_cast<int>(i * 23 + t * (1 + i % 2))) % h;
+                g.fillCircle(sx, sy, (i % 5 == 0) ? 2 : 1, kPearl, 225);
+            }
+        } else if (sceneId == 6) {
+            // MORNING: gentle sunrise glow pulse + drifting mist band
+            uint8_t ga = static_cast<uint8_t>(26 + 18 * std::sin(t * 0.14f));
+            g.fillCircle(62, 168, 36, rgb565(255, 224, 150), ga);
+            int mx = (static_cast<int>(t * 0.9f)) % (w + 90) - 45;
+            g.fillRoundRect(mx, 174, 136, 12, 6, kPearl, 58);
+        } else if (sceneId == 7) {
+            // AFTERNOON: subtle pulsing radial sunbeams
+            uint8_t sa = static_cast<uint8_t>(20 + 16 * std::sin(t * 0.16f));
+            for (int r = 0; r < 4; ++r) {
+                g.fillRectA(124 + r * 22, 46, 7, 90, rgb565(255, 250, 200), sa);
+            }
+        } else if (sceneId == 8) {
+            // EVENING: soaring dusk birds + warm horizon glow pulse
+            uint8_t ea = static_cast<uint8_t>(24 + 18 * std::sin(t * 0.14f));
+            g.fillCircle(262, 168, 32, rgb565(255, 168, 92), ea);
+            for (int i = 0; i < 3; ++i) {
+                int bx = (static_cast<int>(i * 92 + t * 2.1f)) % (w + 20) - 10;
+                int by = 48 + i * 15 + static_cast<int>(4.0f * std::sin(t * 0.25f + i));
                 g.px(bx - 3, by - 2, kMidnight); g.px(bx - 1, by - 1, kMidnight); g.px(bx, by, kMidnight);
                 g.px(bx + 1, by - 1, kMidnight); g.px(bx + 3, by - 2, kMidnight);
+            }
+        } else if (sceneId == 9) {
+            // NIGHT: twinkling stars + glowing fireflies over hills
+            for (int i = 0; i < 16; ++i) {
+                int sx = (i * 61 + 19) % w;
+                int sy = (i * 31 + 11) % 120;
+                uint8_t a = static_cast<uint8_t>(80 + 165 * (0.5f + 0.5f * std::sin(t * 0.3f + i * 1.4f)));
+                g.fillCircle(sx, sy, 1, kPearl, a);
+            }
+            for (int i = 0; i < 10; ++i) {
+                int fx = (static_cast<int>(i * 37 + 10 * std::sin(t * 0.16f + i))) % w;
+                int fy = 172 + (i * 19) % 52;
+                uint8_t a = static_cast<uint8_t>(110 + 140 * std::sin(t * 0.34f + i * 1.5f));
+                g.fillCircle(fx, fy, 2, kAmber, a);
+            }
+        } else if (sceneId == 10) {
+            // MIDNIGHT: denser twinkling stars + periodic diagonal shooting star!
+            for (int i = 0; i < 24; ++i) {
+                int sx = (i * 53 + 13) % w;
+                int sy = (i * 29 + 9) % 150;
+                uint8_t a = static_cast<uint8_t>(75 + 175 * (0.5f + 0.5f * std::sin(t * 0.32f + i * 1.3f)));
+                g.fillCircle(sx, sy, (i % 7 == 0) ? 2 : 1, kPearl, a);
+            }
+            int shPhase = static_cast<int>(t % 36U);
+            if (shPhase < 14) {
+                int sx = 286 - shPhase * 16;
+                int sy = 20 + shPhase * 6;
+                for (int k = 0; k < 8; ++k) g.fillCircle(sx + k * 4, sy - k * 2, (k < 2) ? 2 : 1, kPearl, static_cast<uint8_t>(240 - k * 28));
             }
         }
     } else if (wp == Wallpaper::LANTERNS) {

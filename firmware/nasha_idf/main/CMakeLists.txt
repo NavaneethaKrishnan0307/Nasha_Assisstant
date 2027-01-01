@@ -21,6 +21,18 @@ idf_component_register(
         "arcade_games.cpp"
         "telemetry_hub.cpp"
     INCLUDE_DIRS "."
+    EMBED_FILES
+        "wp_assets/spring.jpg"
+        "wp_assets/summer.jpg"
+        "wp_assets/monsoon.jpg"
+        "wp_assets/autumn.jpg"
+        "wp_assets/prewinter.jpg"
+        "wp_assets/winter.jpg"
+        "wp_assets/morning.jpg"
+        "wp_assets/afternoon.jpg"
+        "wp_assets/evening.jpg"
+        "wp_assets/night.jpg"
+        "wp_assets/midnight.jpg"
     REQUIRES
         nvs_flash
         esp_wifi
