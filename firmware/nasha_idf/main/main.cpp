@@ -117,8 +117,19 @@ static bool isSleepTranscript(const char* rawText) {
     std::string norm = low.substr(s, e - s + 1);
     return norm == "bye" || norm == "bye bye" || norm == "goodbye" ||
            norm == "good bye" || norm == "bye nasha" || norm == "goodbye nasha" ||
-           norm == "stop listening" || norm == "go to sleep" ||
-           norm == "thats all" || norm == "see you" || norm == "see you later";
+           norm == "stop" || norm == "stop nasha" || norm == "stop listening" ||
+           norm == "go to sleep" || norm == "sleep" || norm == "thats all" ||
+           norm == "that is all" || norm == "see you" || norm == "see you later" ||
+           norm == "thanks" || norm == "thank you" ||
+           norm == "thanks nasha" || norm == "thank you nasha" ||
+           norm == "thank you so much" || norm == "thanks a lot" ||
+           norm == "okay thanks" || norm == "ok thanks" ||
+           norm == "okay thank you" || norm == "ok thank you" ||
+           norm == "thanks bye" || norm == "thank you bye" ||
+           norm == "thanks stop" || norm == "thank you stop" ||
+           norm == "cancel" || norm == "never mind" || norm == "nevermind" ||
+           norm == "no thanks" || norm == "no thank you" ||
+           norm == "no thats all" || norm == "nothing else";
 }
 
 static void handleSerialLine(const std::string& rawLine) {
@@ -152,7 +163,7 @@ static void handleSerialLine(const std::string& rawLine) {
         ESP_LOGI(TAG, "  mnthr <0.05-0.95> -> Set MultiNet wake threshold (default 0.30, higher=stricter)");
         ESP_LOGI(TAG, "  wakerms <100-10000> -> Set min speech RMS gate for wake (default 280)");
         ESP_LOGI(TAG, "  ns <off|0|1|2>  -> WebRTC noise cancellation (off, 0=mild, 1=med default, 2=aggr)");
-        ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening (default off)");
+        ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening (default on)");
         ESP_LOGI(TAG, "  disp idle|listen|think|speak|clear -> Preview TFT modes");
         return;
     }

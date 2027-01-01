@@ -35,6 +35,7 @@ static bool s_inSpeechBurst = false;
 static bool s_heardSpeechInCmd = false;
 static bool s_isFollowUp = false;
 static bool s_exitAfterPlayback = false;
+static uint32_t s_followUpTurnStreak = 0;
 static float s_cmdPeakRms = 0.0f;
 static volatile float s_refRms = 0.0f;
 static volatile int64_t s_lastRefActiveUs = 0;
@@ -161,10 +162,15 @@ static void startCaptureSession(const char* reason, bool isFollowUp) {
     s_state = State::CAPTURING_COMMAND;
 
     if (isFollowUp) {
+        s_followUpTurnStreak++;
         s_diag.followUpCount = s_diag.followUpCount + 1;
-        ESP_LOGI(TAG, "FOLLOW-UP LISTENING (%s) session=%s floor=%.0f",
-                 reason ? reason : "continuous", s_sessionId, s_diag.noiseFloorRms);
+        ESP_LOGI(TAG, "FOLLOW-UP LISTENING (%s, turn=%lu/%lu) session=%s floor=%.0f",
+                 reason ? reason : "continuous",
+                 static_cast<unsigned long>(s_followUpTurnStreak),
+                 static_cast<unsigned long>(s_cfg.maxFollowUpTurns),
+                 s_sessionId, s_diag.noiseFloorRms);
     } else {
+        s_followUpTurnStreak = 0;
         s_diag.triggerCount = s_diag.triggerCount + 1;
         ESP_LOGI(TAG, "WAKE TRIGGERED (%s) session=%s floor=%.0f lastRMS=%.0f",
                  reason ? reason : "unknown", s_sessionId, s_diag.noiseFloorRms, s_diag.lastSpeechRms);
@@ -212,6 +218,7 @@ void cancelActiveSession(const char* reason) {
         s_lastLoudVoiceUs = 0;
         s_isFollowUp = false;
         s_exitAfterPlayback = false;
+        s_followUpTurnStreak = 0;
         s_ttsDoneUs = 0;
         s_mnAccumCount = 0;
     }
@@ -295,13 +302,20 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
             return false;
         }
         s_ttsDoneUs = 0;
-        if (s_cfg.continuousListening && !s_exitAfterPlayback && nasha::relay::isConnected()) {
+        const bool underCap = (s_cfg.maxFollowUpTurns == 0) || (s_followUpTurnStreak < s_cfg.maxFollowUpTurns);
+        if (s_cfg.continuousListening && !s_exitAfterPlayback && underCap && nasha::relay::isConnected()) {
             startCaptureSession("continuous_followup", /*isFollowUp=*/true);
             return false;
         }
-        ESP_LOGI(TAG, "Playback complete -> LOCAL_LISTENING (IDLE standby)");
+        const char* doneReason = s_exitAfterPlayback ? "exit_phrase"
+                               : (!underCap ? "max_followup_turns" : "standby");
+        ESP_LOGI(TAG, "Playback complete (%s) -> LOCAL_LISTENING (IDLE standby)", doneReason);
+        if (s_exitAfterPlayback || !underCap) {
+            nasha::audio_out::playExitChime();
+        }
         s_exitAfterPlayback = false;
         s_isFollowUp = false;
+        s_followUpTurnStreak = 0;
         s_sessionId[0] = '\0';
         s_mnAccumCount = 0;
         s_state = State::LOCAL_LISTENING;
@@ -349,6 +363,7 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
                 s_state = State::LOCAL_LISTENING;
                 s_isFollowUp = false;
                 s_exitAfterPlayback = false;
+                s_followUpTurnStreak = 0;
                 s_sessionId[0] = '\0';
                 s_mnAccumCount = 0;
                 nasha::display::showMode(nasha::display::Mode::IDLE);

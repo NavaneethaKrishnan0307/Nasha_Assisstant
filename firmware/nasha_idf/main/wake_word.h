@@ -25,7 +25,8 @@ struct Config {
     uint32_t cooldownMs      = 1500;    // Prevent double triggers
     float echoRefSuppressRms = 400.0f;  // Suppress wake while speaker outputs sound
     bool autoTriggerOnVad    = false;   // Keep false — use ESP-SR MultiNet "nasha"
-    bool continuousListening = false;   // Wake ONLY when "Nasha" is called (toggle via 'cont on')
+    bool continuousListening = true;    // Multi-turn follow-up after each reply (say "thanks"/"stop"/"bye" or pause to exit)
+    uint32_t maxFollowUpTurns = 6;      // Safety cap so background TV/noise cannot loop forever
 };
 
 struct Diagnostics {
