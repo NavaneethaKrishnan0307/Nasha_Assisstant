@@ -498,6 +498,7 @@ class NashaRelayService : Service() {
 
                 val transcript = transcribeWavViaWorker(wavBytes)
                 if (transcript.isBlank()) {
+                    connectionManager.sendControl("cancel", sessionId, mapOf("reason" to "empty_stt"))
                     resumeMusicIfDucked()
                     _uiState.value = _uiState.value.copy(
                         phase = NashaRelayUiState.Phase.CONNECTED,
@@ -512,6 +513,7 @@ class NashaRelayService : Service() {
                 connectionManager.sendControl("cancel", sessionId)
                 resumeMusicIfDucked()
             } catch (e: Exception) {
+                connectionManager.sendControl("cancel", sessionId, mapOf("reason" to "turn_failed"))
                 resumeMusicIfDucked()
                 _uiState.value = _uiState.value.copy(
                     phase = NashaRelayUiState.Phase.CONNECTED,
@@ -536,6 +538,7 @@ class NashaRelayService : Service() {
                 connectionManager.sendControl("cancel", sessionId)
                 resumeMusicIfDucked()
             } catch (e: Exception) {
+                connectionManager.sendControl("cancel", sessionId, mapOf("reason" to "turn_failed"))
                 resumeMusicIfDucked()
                 _uiState.value = _uiState.value.copy(
                     phase = NashaRelayUiState.Phase.CONNECTED,
@@ -545,40 +548,8 @@ class NashaRelayService : Service() {
         }
     }
 
-    private fun parseLocalMusicCommand(transcript: String): String? {
-        val cleaned = transcript.trim()
-            .replace(Regex("^(?:hey\\s+|ok\\s+|okay\\s+)?(?:nasha|lovebot)[,\\s]+", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+)+", RegexOption.IGNORE_CASE), "")
-            .trim()
-            .trimEnd('.', '!', '?')
-        val lower = cleaned.lowercase()
-
-        // Route ALL song/music commands (including explicit Spotify phrasing) to YouTube auto-play + LAN/Cloud detect
-
-        // Bare music requests -> return empty string sentinel to ask user for song/genre
-        val bareSongRegex = Regex(
-            "^(?:play|put\\s+on|start)\\s+(?:a\\s+|some\\s+|any\\s+|the\\s+)?(?:song|songs|music|track|tune|something)(?:\\s+on\\s+youtube)?$",
-            RegexOption.IGNORE_CASE
-        )
-        if (bareSongRegex.matches(cleaned)) {
-            return ""
-        }
-
-        // Direct "play <song/genre>" requests
-        val playRegex = Regex("^(?:play|put\\s+on)\\s+(.+)$", RegexOption.IGNORE_CASE)
-        val m = playRegex.find(cleaned)
-        if (m != null) {
-            val query = m.groupValues[1]
-                .replace(Regex("\\s+(?:on|in|from)\\s+youtube(?:\\s+music)?$", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("^(?:the\\s+)?song\\s+", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("^(?:a|an|the|some)\\s+", RegexOption.IGNORE_CASE), "")
-                .trim()
-            if (query.isNotEmpty() && !query.equals("pause", true) && !query.equals("resume", true)) {
-                return query
-            }
-        }
-        return null
-    }
+    private fun parseLocalMusicCommand(transcript: String): String? =
+        Companion.parseLocalMusicCommand(transcript)
 
     private fun handleLocalPredefinedReply(transcript: String): String? {
         val nick = lovebotPrefs.getString("user_nickname", "Darling")?.trim().orEmpty().ifBlank { "Darling" }
@@ -609,7 +580,10 @@ class NashaRelayService : Service() {
         // Follow-up answer to "Which song, artist, or genre would you like me to play?"
         val awaitedSongQuery = if (nowMs < awaitingSongQueryUntilMs) {
             awaitingSongQueryUntilMs = 0L
-            val cancelled = lowerTrim in setOf("cancel", "stop", "never mind", "nevermind", "no", "bye", "nothing")
+            val cancelled = lowerTrim.trimEnd('.', '!', '?') in setOf(
+                "cancel", "stop", "never mind", "nevermind", "no", "bye", "nothing",
+                "thanks", "thank you", "no thanks", "no thank you"
+            )
             if (cancelled) null else transcript.trim()
         } else null
 
@@ -1463,6 +1437,46 @@ class NashaRelayService : Service() {
                     "artist" to artist.take(60)
                 )
             ) ?: false
+        }
+
+        internal fun parseLocalMusicCommand(transcript: String): String? {
+            val cleaned = transcript.trim()
+                .replace(
+                    Regex("^(?:(?:hey|hi|hello|ok|okay|yo|wake\\s+up)\\s+)?(?:nasha|lovebot)[,\\s]+", RegexOption.IGNORE_CASE),
+                    ""
+                )
+                .replace(Regex("^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+)+", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .trimEnd('.', '!', '?')
+                .replace(Regex("\\s+please$", RegexOption.IGNORE_CASE), "")
+                .trim()
+
+            // Bare music requests -> return empty string sentinel to ask user which song to play
+            val bareSongRegex = Regex(
+                "^(?:play|put\\s+on|start)\\s+(?:a\\s+|some\\s+|any\\s+|the\\s+)?(?:song|songs|music|track|tune|something)(?:\\s+(?:on|in|from)\\s+(?:spotify|youtube(?:\\s+music)?))?$",
+                RegexOption.IGNORE_CASE
+            )
+            if (bareSongRegex.matches(cleaned)) {
+                return ""
+            }
+
+            // Direct "play <song/artist/genre>" requests (keep exact previous YouTube auto-play flow)
+            val playRegex = Regex("^(?:play|put\\s+on)\\s+(.+)$", RegexOption.IGNORE_CASE)
+            val m = playRegex.find(cleaned)
+            if (m != null) {
+                var query = m.groupValues[1]
+                    .replace(Regex("\\s+(?:on|in|from)\\s+(?:spotify|youtube(?:\\s+music)?)$", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("^(?:the\\s+)?song\\s+", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("^(?:a|an|the|some)\\s+", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                query = query
+                    .replace(Regex("\\s+(?:song|track|music|tune)$", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                if (query.isNotEmpty() && !query.equals("pause", true) && !query.equals("resume", true)) {
+                    return query
+                }
+            }
+            return null
         }
 
         private fun cleanSpokenSongName(raw: String): String {

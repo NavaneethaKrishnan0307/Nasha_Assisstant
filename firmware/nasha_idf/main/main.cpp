@@ -1019,8 +1019,15 @@ extern "C" void app_main(void) {
                                 durSec
                             );
                         } else if (std::strcmp(act, "duck") != 0 && trackStr[0] != '\0') {
-                            if (std::strcmp(act, "play") == 0 && !nasha::udp_audio::getStats().receiving) {
-                                nasha::lbra_audio::wakePolling();
+                            if (std::strcmp(act, "play") == 0) {
+                                auto ws = nasha::wake::getState();
+                                if (ws == nasha::wake::State::WAITING_RESPONSE || ws == nasha::wake::State::PLAYING_RESPONSE) {
+                                    // Don't reopen follow-up mic into the intro of the song we just launched!
+                                    nasha::wake::requestExitAfterPlayback();
+                                }
+                                if (!nasha::udp_audio::getStats().receiving) {
+                                    nasha::lbra_audio::wakePolling();
+                                }
                             }
                             nasha::display::showNowPlaying(
                                 trackStr,
@@ -1124,12 +1131,12 @@ extern "C" void app_main(void) {
                     nasha::arcade::exitGame();
                     nasha::wake::cancelActiveSession("home_btn");
                     nasha::audio_out::cancelAndClear();
-                    nasha::display::pauseActiveMusic();
+                    nasha::display::clearActiveMusic();
                     nasha::relay::sendControlJson("{\"type\":\"media_control\",\"action\":\"stop\"}");
                     nasha::ui::goHome();
                     nasha::display::showMode(nasha::display::Mode::IDLE);
                     nasha::display::requestRedraw();
-                    ESP_LOGI("nasha_touch", "GPIO 42 HOME pressed -> terminated active tasks & returned Home");
+                    ESP_LOGI("nasha_touch", "GPIO 42 HOME pressed -> stopped song on ESP+mobile & returned Home");
                 }
             } else {
                 activeSinceMs = 0;

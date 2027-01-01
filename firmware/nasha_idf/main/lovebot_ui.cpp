@@ -926,12 +926,14 @@ bool handleTap(int x, int y) {
         return true;
     }
     if (y >= 208 && x >= 130 && x <= 190) {
-        if (s_screen == Screen::SPOTIFY || nasha::audio_out::isPlaying() || !s_localPaused) {
+        nasha::wake::cancelActiveSession("ui_home");
+        if (s_screen == Screen::SPOTIFY || nasha::display::hasActiveMusic() || nasha::audio_out::isPlaying() || !s_localPaused) {
             nasha::audio_out::cancelAndClear();
-            nasha::display::pauseActiveMusic();
+            nasha::display::clearActiveMusic();
             sendRelayCtrl("media_control", "action", "stop");
         }
         goHome();
+        nasha::display::showMode(nasha::display::Mode::IDLE);
         return true;
     }
     if (s_screen != Screen::HOME && y <= 36 && x <= 44) { goBack(); return true; }
