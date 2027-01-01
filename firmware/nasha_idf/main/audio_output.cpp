@@ -287,6 +287,7 @@ static void playbackTask(void*) {
                                  static_cast<unsigned long>(s_utteranceBytesPlayed),
                                  static_cast<long>(s_utterancePeak));
                     }
+                    const bool wasRealTts = s_ttsActive && !s_toneActive;
                     s_playing = false;
                     s_ttsActive = false;
                     s_ttsEndPending = false;
@@ -294,8 +295,8 @@ static void playbackTask(void*) {
                     s_toneGuardUntilMs = 0;
                     s_audioLevel = 0.0f;
                     s_lastAudioWriteMs = 0;
-                    // Restore Spotify Now Playing screen automatically after TTS announcements finish!
-                    if (!s_currentStreamIsMusic) {
+                    // Restore Spotify Now Playing screen ONLY after real TTS announcements (never after wake/exit chimes or tones!)
+                    if (!s_currentStreamIsMusic && wasRealTts) {
                         nasha::display::restoreMusicIfActive();
                     }
                 }

@@ -1173,7 +1173,8 @@ bool hasActiveMusic() {
 }
 
 void restoreMusicIfActive() {
-    if (!s_ready || !s_hasActiveMusic || s_animActive || s_videoActive) return;
+    if (!s_ready || !s_hasActiveMusic || s_musicPaused || s_animActive || s_videoActive) return;
+    if (nasha::wake::getState() != nasha::wake::State::LOCAL_LISTENING) return;
     if (s_mode != Mode::MUSIC) {
         s_mode = Mode::MUSIC;
         nasha::ui::setScreen(nasha::ui::Screen::SPOTIFY);
