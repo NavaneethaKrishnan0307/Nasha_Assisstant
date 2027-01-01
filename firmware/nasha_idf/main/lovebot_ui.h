@@ -97,7 +97,7 @@ struct RuntimeStatus {
     const char* ipStr = "0.0.0.0";
     bool micMuted = false;
     int volumePct = 80;
-    const char* caption = "STANDBY";
+    const char* caption = "";
     FaceExpr expr = FaceExpr::IDLE;
     int driftX = 0;
     int blink = 0;

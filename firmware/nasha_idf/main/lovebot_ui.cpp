@@ -3165,7 +3165,7 @@ static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
         }
     }
 
-    const char* activeCap = reactionOn && s_reactionCaption[0] ? s_reactionCaption : st.caption;
+    const char* activeCap = reactionOn ? s_reactionCaption : st.caption;
     if (activeCap && activeCap[0] && drawExpr != FaceExpr::IDLE) {
         g.textC(161, 179, activeCap, kMidnight, 1, 280);
         g.textC(160, 178, activeCap, kPearl, 1, 280);

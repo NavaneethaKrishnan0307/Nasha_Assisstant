@@ -50,7 +50,7 @@ static volatile Mode s_mode = Mode::BOOT;
 static volatile bool s_animActive = false;
 static volatile bool s_videoActive = false;
 static volatile bool s_captionDirty = false;
-static char s_caption[48] = "STANDBY";
+static char s_caption[48] = "";
 static bool s_ready = false;
 static char s_botName[32] = "NASHA";
 static char s_ip[20] = "0.0.0.0";
@@ -471,7 +471,7 @@ static void displayAnimTask(void*) {
                     } else {
                         s_mode = Mode::IDLE;
                         m = Mode::IDLE;
-                        std::strcpy(s_caption, "STANDBY");
+                        s_caption[0] = '\0';
                     }
                     s_captionDirty = true;
                     lastSpeakingMs = 0;
@@ -725,7 +725,7 @@ void showMode(Mode mode, const char* line1, const char*) {
     } else if (mode == Mode::SPEAKING) {
         std::strncpy(s_caption, "SPEAKING", sizeof(s_caption) - 1);
     } else {
-        std::strncpy(s_caption, "STANDBY", sizeof(s_caption) - 1);
+        s_caption[0] = '\0';
     }
     s_captionDirty = true;
 
