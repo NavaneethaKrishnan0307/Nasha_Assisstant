@@ -290,7 +290,8 @@ class WifiAudioStreamer(
                         }
                         val subTs = baseRelTs + (if (chunk.sampleRateHz > 0) (offset.toLong() * 1000L) / (chunk.sampleRateHz * frameAlign) else 0L)
                         val seq = sequence.getAndIncrement()
-                        for (target in connectedTargets) {
+                        val multiTarget = connectedTargets.size >= 2
+                        for ((tIdx, target) in connectedTargets.withIndex()) {
                             if (!target.connected || target.address == null) continue
                             val packetBytes = AudioStreamProtocol.buildAudioPacket(
                                 sequenceNumber = seq,
@@ -314,6 +315,9 @@ class WifiAudioStreamer(
                                 lastError = e
                                 target.connected = false
                                 target.needSync = true
+                            }
+                            if (multiTarget && tIdx < connectedTargets.lastIndex) {
+                                delay(1L) // Smooth inter-target pacing prevents hotspot AP burst drops
                             }
                         }
                         if (totalBytes == 0) break

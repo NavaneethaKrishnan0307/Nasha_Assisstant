@@ -176,9 +176,17 @@ object UniversalAudioCaptureManager {
                 .putBoolean("relay_audio_v3_16k_200ms", true)
                 .apply()
         }
+        // One-time migration to 24 kHz for LAN: fits each 20 ms chunk in 1 single UDP packet (960 B),
+        // cutting multi-device hotspot load in half and matching ESP32-S3 native I2S rate (0 resampling!).
+        if (!prefs.getBoolean("lan_audio_v1_24k", false)) {
+            prefs.edit()
+                .putInt(PREF_RELAY_SAMPLE_RATE, 24000)
+                .putBoolean("lan_audio_v1_24k", true)
+                .apply()
+        }
         val savedRate = prefs.getInt(
             PREF_RELAY_SAMPLE_RATE,
-            AudioStreamProtocol.DEFAULT_RELAY_SAMPLE_RATE
+            24000
         )
         val savedPacketMs = prefs.getInt(
             PREF_PACKET_DURATION_MS,

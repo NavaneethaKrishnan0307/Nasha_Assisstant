@@ -59,6 +59,18 @@ static uint32_t computeLbauCrc(const uint8_t* pkt, uint16_t payloadLen) {
 }
 
 // Downmixes mono/stereo s16le and linearly resamples to 24 kHz mono s16le with zero heap allocations.
+static double s_resamplePhase = 0.0;
+static int32_t s_resamplePrevSample = 0;
+static bool s_resampleHasPrev = false;
+static uint32_t s_resampleLastRate = 0;
+
+static void resetResamplerState() {
+    s_resamplePhase = 0.0;
+    s_resamplePrevSample = 0;
+    s_resampleHasPrev = false;
+    s_resampleLastRate = 0;
+}
+
 static size_t convertTo24kMono(
     const uint8_t* payload,
     uint16_t payloadLen,
@@ -97,23 +109,35 @@ static size_t convertTo24kMono(
         return n;
     }
 
-    // General linear interpolation for any other rate (44.1 kHz, 16 kHz, etc.)
-    double ratio = static_cast<double>(srcRateHz) / static_cast<double>(kTargetRateHz);
-    size_t outCount = static_cast<size_t>(static_cast<double>(inFrames) / ratio);
-    if (outCount > maxOut) outCount = maxOut;
-    for (size_t i = 0; i < outCount; ++i) {
-        double pos = static_cast<double>(i) * ratio;
-        size_t idx0 = static_cast<size_t>(pos);
-        if (idx0 >= inFrames) idx0 = inFrames - 1;
-        size_t idx1 = (idx0 + 1 < inFrames) ? (idx0 + 1) : idx0;
+    // Continuous phase-accumulator linear resampler for 44.1 kHz / arbitrary rates:
+    // preserves fractional sample phase across packets so ZERO samples are ever dropped!
+    if (srcRateHz != s_resampleLastRate) {
+        s_resamplePhase = 0.0;
+        s_resampleHasPrev = false;
+        s_resampleLastRate = srcRateHz;
+    }
+    const double ratio = static_cast<double>(srcRateHz) / static_cast<double>(kTargetRateHz);
+    double pos = s_resamplePhase;
+    size_t outCount = 0;
+    while (pos < static_cast<double>(inFrames) && outCount < maxOut) {
+        int32_t idx0 = (pos < 0.0) ? -1 : static_cast<int32_t>(pos);
+        int32_t idx1 = idx0 + 1;
         double frac = pos - static_cast<double>(idx0);
-        double s0 = static_cast<double>(readMono(idx0));
-        double s1 = static_cast<double>(readMono(idx1));
+        int32_t s0 = (idx0 < 0)
+            ? (s_resampleHasPrev ? s_resamplePrevSample : readMono(0))
+            : readMono(static_cast<size_t>((idx0 < static_cast<int32_t>(inFrames)) ? idx0 : (static_cast<int32_t>(inFrames) - 1)));
+        int32_t s1 = (idx1 < static_cast<int32_t>(inFrames))
+            ? readMono(static_cast<size_t>((idx1 > 0) ? idx1 : 0))
+            : readMono(inFrames - 1);
         int32_t v = static_cast<int32_t>(s0 + (s1 - s0) * frac);
         if (v > 32767) v = 32767;
         else if (v < -32768) v = -32768;
-        outSamples[i] = static_cast<int16_t>(v);
+        outSamples[outCount++] = static_cast<int16_t>(v);
+        pos += ratio;
     }
+    s_resamplePhase = pos - static_cast<double>(inFrames);
+    s_resamplePrevSample = readMono(inFrames - 1);
+    s_resampleHasPrev = true;
     return outCount;
 }
 
@@ -169,6 +193,7 @@ static void udpReceiverTask(void* param) {
             if (s_receiving && s_lastPacketMs > 0 && (nowMs - s_lastPacketMs > kStreamTimeoutMs)) {
                 s_receiving = false;
                 hasLastSeq = false;
+                resetResamplerState();
                 nasha::audio_out::endMusicStream();
                 ESP_LOGI(TAG, "UDP stream idle/timed out -> WAITING_FOR_STREAM");
             }
@@ -211,6 +236,7 @@ static void udpReceiverTask(void* param) {
 
         if (isSync) {
             hasLastSeq = false;
+            resetResamplerState();
             nasha::audio_out::startMusicStream(/*isLanUdp=*/true);
         }
         if (hasLastSeq && seq < lastSeq && (lastSeq - seq) < 1000U) {
