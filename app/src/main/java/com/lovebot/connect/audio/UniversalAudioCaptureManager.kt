@@ -281,12 +281,33 @@ object UniversalAudioCaptureManager {
         liveIp: String? = null
     ): AudioTransportMode = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val prefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
-        val candidateIp = liveIp?.trim()?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
+        val rawTargets = liveIp?.trim()?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
             ?: prefs.getString("esp_ip_address", null)?.trim()
                 ?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
-        val lanReachable = if (!candidateIp.isNullOrBlank()) {
-            fun probe(net: android.net.Network?): Boolean = try {
-                val url = java.net.URL("http://$candidateIp/status")
+        val targetList = rawTargets
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
+            .orEmpty()
+        val isMultiTarget = targetList.size > 1
+
+        fun splitHostPort(target: String): Pair<String, Int> {
+            val clean = target.removePrefix("http://").removePrefix("https://").substringBefore('/').trim()
+            val idx = clean.lastIndexOf(':')
+            return if (idx > 0) {
+                val p = clean.substring(idx + 1).toIntOrNull() ?: AudioStreamProtocol.DEFAULT_HTTP_PORT
+                clean.substring(0, idx).trim() to p
+            } else {
+                clean to AudioStreamProtocol.DEFAULT_HTTP_PORT
+            }
+        }
+
+        fun probeTarget(target: String, net: android.net.Network?): Boolean {
+            return try {
+                val (host, port) = splitHostPort(target)
+                if (host.isBlank()) return false
+                val path = if (port == 8889) "/audio/stream/status" else "/status"
+                val url = java.net.URL("http://$host:$port$path")
                 val conn = (if (net != null) net.openConnection(url) else url.openConnection())
                     as java.net.HttpURLConnection
                 conn.connectTimeout = 1200
@@ -298,38 +319,54 @@ object UniversalAudioCaptureManager {
             } catch (_: Exception) {
                 false
             }
-            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
-                as? android.net.ConnectivityManager
-            @Suppress("DEPRECATION")
-            val wifiNet = cm?.allNetworks?.firstOrNull { net ->
-                cm.getNetworkCapabilities(net)
-                    ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
-            }
+        }
+
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager
+        @Suppress("DEPRECATION")
+        val wifiNet = cm?.allNetworks?.firstOrNull { net ->
+            cm.getNetworkCapabilities(net)
+                ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+
+        val lanReachable = targetList.any { target ->
+            val (host, _) = splitHostPort(target)
             when {
-                wifiNet != null && probe(wifiNet) -> true
+                wifiNet != null && probeTarget(target, wifiNet) -> true
                 // Fallback for mobile-hotspot mode where the phone itself is the AP (no TRANSPORT_WIFI network).
-                isPrivateIpv4(candidateIp) && probe(null) -> true
+                isPrivateIpv4(host) && probeTarget(target, null) -> true
                 else -> false
             }
-        } else {
-            false
         }
+
         val prevMode = _state.value.transportMode
+        // If user explicitly configured multiple LAN targets (e.g. ESP32 + Mobile 2 :8889), stay on LAN when any is reachable
         val mode = if (lanReachable) {
-            updateEspHost(context, candidateIp!!)
+            if (!isMultiTarget && targetList.size == 1 && !targetList.first().contains(':')) {
+                updateEspHost(context, targetList.first())
+            }
             AudioTransportMode.LOCAL_WIFI_UDP
         } else {
             AudioTransportMode.CLOUDFLARE_RELAY
         }
-        updateTransportMode(context, mode)
-        Log.i(TAG, "Auto transport -> ${mode.name} (prev=${prevMode.name}, ip=${candidateIp ?: "none"}, lan=$lanReachable)")
         val cur = _state.value
         val serviceActive = cur.streamingStatus == StreamingStatus.STARTING ||
             cur.streamingStatus == StreamingStatus.STREAMING ||
             cur.streamingStatus == StreamingStatus.RECONNECTING ||
             cur.streamingStatus == StreamingStatus.UNSUPPORTED_APP
+        // Never overwrite an active multi-target/Mobile-2 LAN session with Cloudflare automatically
+        if (serviceActive && prevMode == AudioTransportMode.LOCAL_WIFI_UDP && mode == AudioTransportMode.CLOUDFLARE_RELAY &&
+            targetList.any { it.contains(":8889") }
+        ) {
+            Log.i(TAG, "Auto transport: keeping LOCAL_WIFI_UDP for Mobile 2 target(s)=$rawTargets")
+            return@withContext AudioTransportMode.LOCAL_WIFI_UDP
+        }
+        if (!serviceActive || mode != prevMode) {
+            updateTransportMode(context, mode)
+        }
+        Log.i(TAG, "Auto transport -> ${mode.name} (prev=${prevMode.name}, targets=${rawTargets ?: "none"}, lan=$lanReachable)")
         if (serviceActive && mode != prevMode) {
-            dispatchSwitchTransport(context.applicationContext, mode, candidateIp ?: cur.espHost)
+            dispatchSwitchTransport(context.applicationContext, mode, rawTargets ?: cur.espHost)
         }
         mode
     }

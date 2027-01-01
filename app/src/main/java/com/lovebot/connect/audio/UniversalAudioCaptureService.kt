@@ -442,16 +442,22 @@ class UniversalAudioCaptureService : Service() {
                     )
                     if (monoPcm.isEmpty()) continue
 
+                    val curChunkMs = if (activeTransportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
+                        activePacketMs.coerceIn(AudioStreamProtocol.MIN_RELAY_PACKET_MS, AudioStreamProtocol.MAX_RELAY_PACKET_MS)
+                    } else {
+                        AudioStreamProtocol.DEFAULT_CHUNK_MS
+                    }
+                    val curPacketBytes = ((targetSampleRateHz * curChunkMs) / 1000) * 2
                     accumulator.write(monoPcm)
-                    if (accumulator.size() < targetPacketBytes) {
+                    if (accumulator.size() < curPacketBytes) {
                         continue
                     }
 
                     val allBytes = accumulator.toByteArray()
-                    val packetPcm = allBytes.copyOfRange(0, targetPacketBytes)
+                    val packetPcm = allBytes.copyOfRange(0, curPacketBytes)
                     accumulator.reset()
-                    if (allBytes.size > targetPacketBytes) {
-                        accumulator.write(allBytes, targetPacketBytes, allBytes.size - targetPacketBytes)
+                    if (allBytes.size > curPacketBytes) {
+                        accumulator.write(allBytes, curPacketBytes, allBytes.size - curPacketBytes)
                     }
 
                     val stats = AudioStreamProtocol.analyzePcm16(packetPcm)
