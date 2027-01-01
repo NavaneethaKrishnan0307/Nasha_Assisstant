@@ -18,7 +18,7 @@ struct Config {
     size_t frameSamples = 320;    // 20 ms @ 16 kHz (batched 5x = 100 ms / 10 pkt/sec over WSS)
     int bitShift = 15;            // Balanced INMP441 sensitivity (noise floor below VAD, clipping-safe; auto-gain boosts speech)
     float vadRmsThreshold = 650.0f;
-    int nsMode = 1;               // WebRTC noise suppression: -1=off, 0=mild, 1=medium, 2=aggressive
+    int nsMode = 2;               // WebRTC noise suppression: -1=off, 0=mild, 1=medium, 2=aggressive
 };
 
 struct Diagnostics {

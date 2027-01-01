@@ -47,9 +47,10 @@ static int s_mnChunkSize = 0;
 static int16_t s_mnAccumBuf[1024];
 static int s_mnAccumCount = 0;
 static bool s_mnReady = false;
-static float s_mnDetThreshold = 0.30f;
+static float s_mnDetThreshold = 0.42f;
 static int64_t s_lastLoudVoiceUs = 0;
 static float s_recentPeakRms = 0.0f;
+static uint32_t s_loudRunFrames = 0;
 static uint32_t s_quietRejectedCount = 0;
 
 static void initMultiNetNasha() {
@@ -78,7 +79,7 @@ static void initMultiNetNasha() {
         ESP_LOGW(TAG, "Unexpected MultiNet chunksize: %d", s_mnChunkSize);
         return;
     }
-    // Balanced threshold (0.30) + speech-energy gate catches "Nasha" cleanly while blocking quiet noise
+    // Strict threshold (0.42) + sustained speech-energy gate blocks noise/clicks/TV while catching "Nasha"
     s_multinet->set_det_threshold(s_mnData, s_mnDetThreshold);
     esp_mn_commands_alloc(s_multinet, s_mnData);
     esp_mn_commands_clear();
@@ -207,6 +208,8 @@ void cancelActiveSession(const char* reason) {
         s_state = State::LOCAL_LISTENING;
         s_sessionId[0] = '\0';
         s_inSpeechBurst = false;
+        s_loudRunFrames = 0;
+        s_lastLoudVoiceUs = 0;
         s_isFollowUp = false;
         s_exitAfterPlayback = false;
         s_ttsDoneUs = 0;
@@ -383,15 +386,23 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
         return false;
     }
 
-    // Track recent post-NS voice energy so faint room noise can NEVER trigger MultiNet "NASHA".
+    // Track sustained post-NS voice energy (>= minSpeechMs, default 100 ms / 5 frames)
+    // so faint room noise, taps, coughs, and clicks can NEVER unlock MultiNet "NASHA".
     const float wakeGate = std::fmax(s_diag.noiseFloorRms * s_cfg.snrRatioTrigger, s_cfg.minTriggerRms);
+    const uint32_t needFrames = (s_cfg.minSpeechMs + 19U) / 20U; // 20 ms per frame
     if (s_state == State::LOCAL_LISTENING && !echoActive) {
         if (stats.rms >= wakeGate && stats.rms <= s_cfg.maxTriggerRms) {
-            s_lastLoudVoiceUs = tUs;
+            s_loudRunFrames++;
             if (stats.rms > s_recentPeakRms) s_recentPeakRms = stats.rms;
-            s_diag.lastSpeechRms = stats.rms;
-        } else if ((tUs - s_lastLoudVoiceUs) > 1200000LL) {
-            s_recentPeakRms = stats.rms;
+            if (s_loudRunFrames >= needFrames) {
+                s_lastLoudVoiceUs = tUs;
+                s_diag.lastSpeechRms = stats.rms;
+            }
+        } else {
+            s_loudRunFrames = 0;
+            if ((tUs - s_lastLoudVoiceUs) > 900000LL) {
+                s_recentPeakRms = stats.rms;
+            }
         }
     }
 
@@ -415,18 +426,19 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
                     esp_mn_results_t* res = s_multinet->get_results(s_mnData);
                     int cmdId = (res && res->num > 0) ? res->command_id[0] : 0;
                     float prob = (res && res->num > 0) ? res->prob[0] : 0.0f;
-                    const bool hadSpeechEnergy = ((tUs - s_lastLoudVoiceUs) <= 1200000LL);
+                    const bool hadSpeechEnergy = (s_lastLoudVoiceUs > 0 && (tUs - s_lastLoudVoiceUs) <= 900000LL);
                     s_multinet->clean(s_mnData);
                     if (cmdId == 1 && hadSpeechEnergy) {
                         ESP_LOGI(TAG, "MultiNet ACCEPTED cmd=%d prob=%.2f peakRMS=%.0f gate=%.0f text='%s'",
                                  cmdId, prob, s_recentPeakRms, wakeGate, (res ? res->string : ""));
                         s_lastLoudVoiceUs = 0;
+                        s_loudRunFrames = 0;
                         s_recentPeakRms = 0.0f;
                         triggerWake("multinet_nasha");
                         return true;
                     }
                     s_quietRejectedCount++;
-                    ESP_LOGI(TAG, "MultiNet IGNORED (cmd=%d prob=%.2f, too quiet: peakRMS=%.0f < gate=%.0f, rej=%lu)",
+                    ESP_LOGI(TAG, "MultiNet IGNORED (cmd=%d prob=%.2f, noise/transient: peakRMS=%.0f gate=%.0f, rej=%lu)",
                              cmdId, prob, s_recentPeakRms, wakeGate,
                              static_cast<unsigned long>(s_quietRejectedCount));
                 } else if (mnState == ESP_MN_STATE_TIMEOUT) {
