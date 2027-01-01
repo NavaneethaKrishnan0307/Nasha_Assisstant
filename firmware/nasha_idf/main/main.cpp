@@ -576,7 +576,7 @@ static void handleSerialLine(const std::string& rawLine) {
                 ESP_LOGI(TAG, "Reaction cleared -> IDLE");
             } else {
                 uint32_t dur = (ex == nasha::ui::FaceExpr::SLEEPING) ? 0 : 6000;
-                nasha::ui::triggerReaction(ex, dur, nasha::tiny_ai::exprToName(ex), ex == nasha::ui::FaceExpr::LOVE);
+                nasha::ui::triggerReaction(ex, dur, "", ex == nasha::ui::FaceExpr::LOVE);
                 ESP_LOGI(TAG, "Expression -> %s (dur=%lums)", nasha::tiny_ai::exprToName(ex), static_cast<unsigned long>(dur));
             }
             nasha::display::requestRedraw();
@@ -1405,7 +1405,7 @@ extern "C" void app_main(void) {
     if constexpr (NASHA_ENABLE_TOUCH_PADS) {
         xTaskCreatePinnedToCore(touchInputTask, "nasha_tch", 4096, nullptr, 2, nullptr, 0);
     } else {
-        ESP_LOGI(TAG, "Touch pad GPIOs disabled (GPIO 1, 2, 3, 7)");
+        ESP_LOGI(TAG, "Touch pads enabled via nasha_tpol (GPIO 42, 1, 3, 7)");
     }
     xTaskCreatePinnedToCore(heartbeatTask, "nasha_hb", 3584, nullptr, 1, nullptr, 0);
     xTaskCreatePinnedToCore(reminderTickTask, "nasha_rem", 6144, nullptr, 2, nullptr, 0);
@@ -1437,44 +1437,45 @@ extern "C" void app_main(void) {
 
         auto firePadReaction = [](int idx, int kind) {
             // kind: 0 = single tap, 1 = double tap, 2 = long hold (>=1200ms)
+            // Pure visual eye expressions (no Tanglish captions).
             using nasha::ui::FaceExpr;
             if (idx == 0) { // GPIO 42 when idle on HOME
                 if (kind == 0) {
                     if (nasha::ui::hasActiveReaction() && nasha::ui::getActiveReaction() == FaceExpr::SLEEPING) {
-                        nasha::ui::triggerReaction(FaceExpr::HAPPY, 3500, "Ezhundhuten da! Ready!");
+                        nasha::ui::triggerReaction(FaceExpr::HAPPY, 3500, "");
                     } else {
                         nasha::face_studio::petRobot();
-                        nasha::ui::triggerReaction(FaceExpr::LOVE, 4500, "Thanks da! +5 XP", true);
+                        nasha::ui::triggerReaction(FaceExpr::LOVE, 4500, "", true);
                     }
                 } else if (kind == 1) {
-                    nasha::ui::triggerReaction(FaceExpr::EXCITED, 4500, "Sema jolly da!", true);
+                    nasha::ui::triggerReaction(FaceExpr::EXCITED, 4500, "", true);
                 } else {
-                    nasha::ui::triggerReaction(FaceExpr::SLEEPING, 0, "Good night, thookam varudhu");
+                    nasha::ui::triggerReaction(FaceExpr::SLEEPING, 0, "");
                 }
             } else if (idx == 1) { // GPIO 1
                 if (kind == 0) {
                     nasha::face_studio::petRobot();
-                    nasha::ui::triggerReaction(FaceExpr::LOVE, 5000, "Innum pet pannu!", true);
+                    nasha::ui::triggerReaction(FaceExpr::LOVE, 5000, "", true);
                 } else if (kind == 1) {
-                    nasha::ui::triggerReaction(FaceExpr::EXCITED, 4500, "Mass! Start pannalam!");
+                    nasha::ui::triggerReaction(FaceExpr::EXCITED, 4500, "");
                 } else {
-                    nasha::ui::triggerReaction(FaceExpr::WINK, 4000, "Nee dhaan best friend!");
+                    nasha::ui::triggerReaction(FaceExpr::WINK, 4000, "");
                 }
             } else if (idx == 2) { // GPIO 3
                 if (kind == 0) {
-                    nasha::ui::triggerReaction(FaceExpr::SURPRISED, 3000, "Enna aachu?!");
+                    nasha::ui::triggerReaction(FaceExpr::SURPRISED, 3000, "");
                 } else if (kind == 1) {
-                    nasha::ui::triggerReaction(FaceExpr::WINK, 4000, "Super da!");
+                    nasha::ui::triggerReaction(FaceExpr::WINK, 4000, "");
                 } else {
-                    nasha::ui::triggerReaction(FaceExpr::BLUSH, 4500, "Aiyo, koocham varudhu!");
+                    nasha::ui::triggerReaction(FaceExpr::BLUSH, 4500, "");
                 }
             } else if (idx == 3) { // GPIO 7
                 if (kind == 0) {
-                    nasha::ui::triggerReaction(FaceExpr::CRY, 4500, "Konjam kavalaya irukku...");
+                    nasha::ui::triggerReaction(FaceExpr::CRY, 4500, "");
                 } else if (kind == 1) {
-                    nasha::ui::triggerReaction(FaceExpr::ANGRY, 5000, "Hey! Poke pannaadha!");
+                    nasha::ui::triggerReaction(FaceExpr::ANGRY, 5000, "");
                 } else {
-                    nasha::ui::triggerReaction(FaceExpr::SLEEPING, 0, "Good night, thookam varudhu");
+                    nasha::ui::triggerReaction(FaceExpr::SLEEPING, 0, "");
                 }
             }
             ESP_LOGI("nasha_touch", "Pad GPIO %d gesture=%d", static_cast<int>(kPadPins[idx]), kind);

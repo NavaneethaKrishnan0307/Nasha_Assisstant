@@ -125,8 +125,8 @@ static int s_fsSub = -1;      // -1=Dashboard, 0=EVOLUTION, 1=GARDEN, 2=CHECK-IN
 static int s_skyHourOverride = -1; // -1 = live IST clock, 0..23 = preview hour
 static Season s_seasonOverride = Season::AUTO;
 
-// Interactive eye reaction state, Home reaction strip, eye-poke combo, and safe TTP223 toggle
-static bool s_touchPadsEnabled = false;
+// Interactive eye reaction state, Home reaction strip, eye-poke combo, and runtime TTP223 toggle (default ON)
+static bool s_touchPadsEnabled = true;
 static bool s_reactionStripOpen = false;
 static bool s_reactionActive = false;
 static FaceExpr s_reactionExpr = FaceExpr::IDLE;
@@ -512,7 +512,7 @@ static void saveConfig() {
     nvs_set_u8(h, "loop", s_cfg.loopAnim ? 1 : 0);
     nvs_set_u8(h, "halo", s_cfg.visorHalo ? 1 : 0);
     nvs_set_u8(h, "szn", static_cast<uint8_t>(s_seasonOverride));
-    nvs_set_u8(h, "tpads", s_touchPadsEnabled ? 1 : 0);
+    nvs_set_u8(h, "tpads_v2", s_touchPadsEnabled ? 1 : 0);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -538,13 +538,14 @@ void init() {
         if (nvs_get_u8(h, "szn", &v) == ESP_OK && v <= static_cast<uint8_t>(Season::WINTER)) {
             s_seasonOverride = static_cast<Season>(v);
         }
-        if (nvs_get_u8(h, "tpads", &v) == ESP_OK) s_touchPadsEnabled = (v != 0);
+        if (nvs_get_u8(h, "tpads_v2", &v) == ESP_OK) s_touchPadsEnabled = (v != 0);
         if (nvs_get_u8(h, "sleep_min", &v) == ESP_OK) s_sleepMin = v;
         nvs_close(h);
     }
     nasha::arcade::init();
-    ESP_LOGI(TAG, "LoveBot 2.4\" UI ready: wp=%s speed=%u%% bright=%u%% halo=%d",
-             getWallpaperName(s_cfg.wallpaper), s_cfg.speedPct, s_cfg.brightnessPct, s_cfg.visorHalo ? 1 : 0);
+    ESP_LOGI(TAG, "LoveBot 2.4\" UI ready: wp=%s speed=%u%% bright=%u%% halo=%d tpads=%s",
+             getWallpaperName(s_cfg.wallpaper), s_cfg.speedPct, s_cfg.brightnessPct,
+             s_cfg.visorHalo ? 1 : 0, s_touchPadsEnabled ? "ON" : "OFF");
 }
 
 static void sendRelayCtrl(const char* type, const char* key = nullptr, const char* val = nullptr) {
@@ -1411,40 +1412,36 @@ bool handleTap(int x, int y) {
         case Screen::HOME: {
             // Wake from SLEEPING on any touch
             if (hasActiveReaction() && s_reactionExpr == FaceExpr::SLEEPING && y < 208) {
-                triggerReaction(FaceExpr::HAPPY, 3500, "Ezhundhuten da! Ready!");
+                triggerReaction(FaceExpr::HAPPY, 3500, "");
                 return true;
             }
-            // Tiny bottom-left smiley pill toggles the 1-tap Reaction Strip
-            if (y >= 208 && x <= 46) {
+            // Tiny bottom-right smiley pill toggles the 1-tap Reaction Strip (never overlaps battery icon!)
+            if (y >= 208 && x >= 274) {
                 s_reactionStripOpen = !s_reactionStripOpen;
                 nasha::display::requestRedraw();
                 return true;
             }
-            // 1-tap Reaction Strip above footer (8 quick buttons)
+            // 1-tap Reaction Strip above footer (8 quick buttons, zero Tanglish text)
             if (s_reactionStripOpen && y >= 178 && y <= 207) {
                 static const FaceExpr kStripExprs[8] = {
                     FaceExpr::HAPPY, FaceExpr::BLUSH, FaceExpr::EXCITED, FaceExpr::ANGRY,
                     FaceExpr::CRY, FaceExpr::SLEEPING, FaceExpr::LOVE, FaceExpr::WINK
                 };
-                static const char* kStripCaps[8] = {
-                    "Sema happy da!", "Aiyo, romba thanks!", "Mass! Start pannalam!", "Hey! Poke pannaadha!",
-                    "Konjam kavalaya irukku...", "Good night, thookam varudhu", "Innum pet pannu!", "Nee dhaan best friend!"
-                };
                 int idx = std::min(7, std::max(0, x / 40));
                 FaceExpr chosen = kStripExprs[idx];
                 if (chosen == FaceExpr::LOVE) nasha::face_studio::petRobot();
-                triggerReaction(chosen, (chosen == FaceExpr::SLEEPING) ? 0 : 5000, kStripCaps[idx], chosen == FaceExpr::LOVE);
+                triggerReaction(chosen, (chosen == FaceExpr::SLEEPING) ? 0 : 5000, "", chosen == FaceExpr::LOVE);
                 s_reactionStripOpen = false;
                 return true;
             }
             // Interactive petting zones on Home (zero conflict with swipes or Home icon!)
             if (y >= 48 && y <= 88 && x >= 60 && x <= 260) {
                 nasha::face_studio::petRobot();
-                triggerReaction(FaceExpr::LOVE, 5000, "Innum pet pannu!", true);
+                triggerReaction(FaceExpr::LOVE, 5000, "", true);
                 return true;
             }
             if (y >= 88 && y <= 165 && (x < 92 || x > 228)) {
-                triggerReaction(FaceExpr::BLUSH, 4500, "Aiyo, koocham varudhu!");
+                triggerReaction(FaceExpr::BLUSH, 4500, "");
                 return true;
             }
             if (y >= 88 && y <= 148 && x >= 92 && x <= 228) {
@@ -1454,16 +1451,16 @@ bool handleTap(int x, int y) {
                 s_lastEyePokeMs = nowMs;
                 if (s_eyePokeCount >= 3) {
                     s_eyePokeCount = 0;
-                    triggerReaction(FaceExpr::ANGRY, 5000, "Hey! Poke pannaadha!");
+                    triggerReaction(FaceExpr::ANGRY, 5000, "");
                 } else {
                     nasha::face_studio::petRobot();
-                    triggerReaction(FaceExpr::SURPRISED, 2500, "Enna aachu?!");
+                    triggerReaction(FaceExpr::SURPRISED, 2500, "");
                 }
                 return true;
             }
             if (y > 148 && y <= 185 && x >= 92 && x <= 228) {
                 nasha::face_studio::petRobot();
-                triggerReaction(FaceExpr::EXCITED, 4500, "Sema jolly da!", true);
+                triggerReaction(FaceExpr::EXCITED, 4500, "", true);
                 return true;
             }
             break;
@@ -2810,6 +2807,119 @@ static void drawCustomEyes(const Gfx& g, int cx, int eyeY, int eyeW, int eyeH, u
     }
 }
 
+static uint16_t mix565(uint16_t a, uint16_t b, uint8_t t) {
+    int ar = (a >> 11) & 31, ag = (a >> 5) & 63, ab = a & 31;
+    int br = (b >> 11) & 31, bg = (b >> 5) & 63, bb = b & 31;
+    int rr = ar + ((br - ar) * t) / 255;
+    int rg = ag + ((bg - ag) * t) / 255;
+    int rb = ab + ((bb - ab) * t) / 255;
+    return static_cast<uint16_t>((rr << 11) | (rg << 5) | rb);
+}
+
+static void fillStar4(const Gfx& g, int cx, int cy, int rx, int ry, uint16_t col, uint8_t a = 255) {
+    if (rx <= 0 || ry <= 0) return;
+    float irx = 1.0f / static_cast<float>(rx);
+    float iry = 1.0f / static_cast<float>(ry);
+    for (int dy = -ry; dy <= ry; ++dy) {
+        float sv = std::sqrt(std::fabs(static_cast<float>(dy)) * iry);
+        for (int dx = -rx; dx <= rx; ++dx) {
+            float su = std::sqrt(std::fabs(static_cast<float>(dx)) * irx);
+            if (su + sv <= 1.06f) {
+                if (a == 255) g.px(cx + dx, cy + dy, col);
+                else g.pxA(cx + dx, cy + dy, col, a);
+            }
+        }
+    }
+}
+
+static void fillHeart(const Gfx& g, int cx, int cy, int size, uint16_t col, uint8_t a = 255) {
+    if (size <= 2) return;
+    float sc = static_cast<float>(size) * 0.80f;
+    int span = size + 4;
+    for (int dy = -span; dy <= span; ++dy) {
+        float y = -static_cast<float>(dy) / sc + 0.14f;
+        float y2 = y * y;
+        float y3 = y2 * y;
+        for (int dx = -span; dx <= span; ++dx) {
+            float x = static_cast<float>(dx) / sc;
+            float x2 = x * x;
+            float q = x2 + y2 - 1.0f;
+            if (q * q * q - x2 * y3 <= 0.0f) {
+                if (a == 255) g.px(cx + dx, cy + dy, col);
+                else g.pxA(cx + dx, cy + dy, col, a);
+            }
+        }
+    }
+}
+
+static void fillTeardrop(const Gfx& g, int cx, int cy, int s, uint16_t col, uint8_t a = 230) {
+    for (int dy = -s; dy <= s; ++dy) {
+        float t = static_cast<float>(dy + s) / static_cast<float>(2 * s); // 0=top tip, 1=bottom
+        float hw = (t < 0.65f) ? (static_cast<float>(s) * 0.62f * (t / 0.65f))
+                               : (static_cast<float>(s) * 0.62f * std::sqrt(std::max(0.0f, 1.0f - ((t - 0.65f) / 0.35f) * ((t - 0.65f) / 0.35f))));
+        int ihw = static_cast<int>(hw + 0.5f);
+        for (int dx = -ihw; dx <= ihw; ++dx) {
+            g.pxA(cx + dx, cy + dy, col, a);
+        }
+    }
+}
+
+static void drawThickArc(const Gfx& g, int cx, int cy, int rx, int ry, int thick, bool archUp, uint16_t col, uint16_t glowCol, uint8_t glowA = 65) {
+    if (rx <= 1 || ry <= 1) return;
+    int prevX = cx - rx, prevY = cy;
+    bool first = true;
+    for (int dx = -rx; dx <= rx; ++dx) {
+        float nx = static_cast<float>(dx) / static_cast<float>(rx);
+        int dy = static_cast<int>(std::round(static_cast<float>(ry) * std::sqrt(std::max(0.0f, 1.0f - nx * nx))));
+        int px = cx + dx;
+        int py = archUp ? (cy - dy) : (cy + dy);
+        if (!first) {
+            // Fill small vertical gap on steep arc ends so curve is solid & silky-smooth
+            int y0 = std::min(prevY, py), y1 = std::max(prevY, py);
+            for (int y = y0; y <= y1; ++y) {
+                if (glowA > 0) g.fillCircle(px, y, thick + 3, glowCol, glowA);
+                g.fillCircle(px, y, thick, col);
+            }
+            (void)prevX;
+        } else {
+            if (glowA > 0) g.fillCircle(px, py, thick + 3, glowCol, glowA);
+            g.fillCircle(px, py, thick, col);
+            first = false;
+        }
+        prevX = px; prevY = py;
+    }
+}
+
+static void drawClippedEye(const Gfx& g, int ecX, int ecY, int rx, int ry, float lidSlope, float lidShiftY,
+                           uint16_t fillCol, uint16_t rimCol, bool outlineOnly, int rimPx = 3) {
+    float irx2 = 1.0f / static_cast<float>(rx * rx);
+    float iry2 = 1.0f / static_cast<float>(ry * ry);
+    float frx = static_cast<float>(rx);
+    // Soft outer halo first (follows exact clipped silhouette, zero black boxes!)
+    for (int dy = -ry - 3; dy <= ry + 3; ++dy) {
+        for (int dx = -rx - 3; dx <= rx + 3; ++dx) {
+            float lidY = lidShiftY + lidSlope * (static_cast<float>(dx) / frx);
+            if (static_cast<float>(dy) < lidY - 3.0f) continue;
+            float nd = (dx * dx) / static_cast<float>((rx + 3) * (rx + 3)) + (dy * dy) / static_cast<float>((ry + 3) * (ry + 3));
+            if (nd <= 1.0f) g.pxA(ecX + dx, ecY + dy, rimCol, 52);
+        }
+    }
+    // Solid silhouette clipped cleanly at the angled eyelid line
+    float rimThresh = 1.0f - static_cast<float>(rimPx * 2) / static_cast<float>(std::min(rx, ry));
+    for (int dy = -ry; dy <= ry; ++dy) {
+        for (int dx = -rx; dx <= rx; ++dx) {
+            float lidY = lidShiftY + lidSlope * (static_cast<float>(dx) / frx);
+            float aboveLid = static_cast<float>(dy) - lidY;
+            if (aboveLid < 0.0f) continue;
+            float nd = dx * dx * irx2 + dy * dy * iry2;
+            if (nd > 1.0f) continue;
+            bool onRim = (nd >= rimThresh) || (aboveLid <= static_cast<float>(rimPx));
+            if (onRim) g.px(ecX + dx, ecY + dy, rimCol);
+            else if (!outlineOnly) g.px(ecX + dx, ecY + dy, fillCol);
+        }
+    }
+}
+
 static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
     renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, (st.tick * s_cfg.speedPct) / 100U, s_cfg.loopAnim);
     if (s_cfg.visorHalo) {
@@ -2838,135 +2948,210 @@ static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
     const FaceExpr drawExpr = reactionOn ? s_reactionExpr : st.expr;
     int eyeH = (st.blink == 2) ? 6 : (st.blink == 1 ? 24 : 52);
     if (drawExpr == FaceExpr::SLEEPY) eyeH = 12;
-    const uint16_t kTearBlue = rgb565(120, 200, 255);
-    uint16_t eyeCol = getCustomEyeColor(drawExpr);
-    if (drawExpr == FaceExpr::ANGRY) eyeCol = kRed;
-    else if (drawExpr == FaceExpr::LOVE) eyeCol = kRose;
-    else if (drawExpr == FaceExpr::CRY) eyeCol = kTearBlue;
-    else if (drawExpr == FaceExpr::EXCITED) eyeCol = kAmber;
-    else if (drawExpr == FaceExpr::SURPRISED) eyeCol = kCyan;
+
+    // Always follow the user's Face Studio eye color across every expression!
+    const uint16_t eyeCol    = getCustomEyeColor(drawExpr);
+    const uint16_t eyeBright = mix565(eyeCol, kPearl, 145);
+    const uint16_t eyeCore   = mix565(eyeCol, kPearl, 205);
+    const uint16_t eyeDeep   = mix565(eyeCol, kMidnight, 195);
+    const uint16_t cheekCol  = kRose;
+    const uint16_t cheekLine = mix565(kRose, kPearl, 150);
 
     const int lx = cx - eyeW - 18, rx = cx + 18;
     const int lcx = lx + eyeW / 2, rcx = rx + eyeW / 2;
 
     if (drawExpr == FaceExpr::HAPPY) {
-        for (int s = -22; s <= 22; ++s) {
-            int dy = (s * s) / 28;
-            g.fillCircle(lcx + s, eyeY + dy - 4, 4, eyeCol);
-            g.fillCircle(rcx + s, eyeY + dy - 4, 4, eyeCol);
-        }
-        g.fillRoundRect(lcx - 30, eyeY + 22, 22, 9, 4, kRose, 170);
-        g.fillRoundRect(rcx + 8, eyeY + 22, 22, 9, 4, kRose, 170);
-        for (int i = -14; i <= 14; ++i) g.fillCircle(cx + i, 158 - (i * i) / 26, 2, eyeCol, 240);
+        // img-4 panel 1: silky glowing upward crescent arcs, soft blush ovals, happy smile
+        drawThickArc(g, lcx, eyeY + 12, 24, 18, 4, true, eyeCol, eyeCol, 60);
+        drawThickArc(g, rcx, eyeY + 12, 24, 18, 4, true, eyeCol, eyeCol, 60);
+        drawThickArc(g, lcx, eyeY + 11, 22, 16, 1, true, eyeBright, eyeCol, 0);
+        drawThickArc(g, rcx, eyeY + 11, 22, 16, 1, true, eyeBright, eyeCol, 0);
+        g.fillRoundRect(lcx - 32, eyeY + 24, 26, 11, 5, cheekCol, 155);
+        g.fillRoundRect(rcx + 6, eyeY + 24, 26, 11, 5, cheekCol, 155);
+        drawThickArc(g, cx, 148, 16, 11, 2, false, eyeCol, eyeCol, 55);
     } else if (drawExpr == FaceExpr::BLUSH) {
-        drawCustomEyes(g, cx + 6, eyeY + 2, eyeW - 4, 44, eyeCol, fs.eyeStyle, false);
-        g.fillRoundRect(lcx - 30, eyeY + 24, 28, 11, 5, kRose, 195);
-        g.fillRoundRect(rcx + 4, eyeY + 24, 28, 11, 5, kRose, 195);
+        // img-4 panel 2: shy tilted-top luminous rounded eyes (zero black bars!), blush stripes, tiny heart
+        drawClippedEye(g, lcx, eyeY + 4, 24, 23, -6.5f, -15.0f, eyeBright, eyeCol, false, 2);
+        drawClippedEye(g, rcx, eyeY + 4, 24, 23,  6.5f, -15.0f, eyeBright, eyeCol, false, 2);
+        g.fillCircle(lcx - 7, eyeY - 3, 4, kPearl, 225);
+        g.fillCircle(rcx - 7, eyeY - 3, 4, kPearl, 225);
+        g.fillRoundRect(lcx - 34, eyeY + 25, 30, 12, 6, cheekCol, 175);
+        g.fillRoundRect(rcx + 4, eyeY + 25, 30, 12, 6, cheekCol, 175);
         for (int k = 0; k < 3; ++k) {
-            g.drawLineA(lcx - 24 + k * 7, eyeY + 26, lcx - 27 + k * 7, eyeY + 33, kPearl, 190);
-            g.drawLineA(rcx + 10 + k * 7, eyeY + 26, rcx + 7 + k * 7, eyeY + 33, kPearl, 190);
+            g.drawLineA(lcx - 27 + k * 8, eyeY + 28, lcx - 31 + k * 8, eyeY + 34, cheekLine, 210);
+            g.drawLineA(rcx + 11 + k * 8, eyeY + 28, rcx + 7 + k * 8, eyeY + 34, cheekLine, 210);
         }
-        int hy = 66 - static_cast<int>((st.tick % 20));
-        g.fillCircle(rcx + 30, hy, 4, kRose, 220);
-        g.fillCircle(rcx + 36, hy, 4, kRose, 220);
-        g.fillCircle(rcx + 33, hy + 5, 4, kRose, 220);
-        for (int i = -10; i <= 10; ++i) g.fillCircle(cx + i, 157 - (i * i) / 24, 2, eyeCol, 220);
+        int hy = 68 - static_cast<int>(st.tick % 16);
+        fillHeart(g, rcx + 38, hy, 9, cheekCol, 220);
+        fillHeart(g, rcx + 38, hy, 9, cheekLine, 70);
+        drawThickArc(g, cx, 149, 11, 7, 2, false, eyeCol, eyeCol, 45);
     } else if (drawExpr == FaceExpr::EXCITED) {
-        g.fillCircle(lcx, eyeY, 27, eyeCol, 70);
-        g.fillCircle(rcx, eyeY, 27, eyeCol, 70);
-        g.fillRoundRect(lx, eyeY - 26, eyeW, 52, 24, kCyan);
-        g.fillRoundRect(rx, eyeY - 26, eyeW, 52, 24, kCyan);
-        g.fillRoundRect(lx + 4, eyeY - 22, eyeW - 8, 44, 20, kMidnight);
-        g.fillRoundRect(rx + 4, eyeY - 22, eyeW - 8, 44, 20, kMidnight);
-        int sp = 10 + static_cast<int>(3.0f * std::sin(st.tick * 0.6f));
+        // img-4 panel 3: glowing oval eyes with tapered 4-point sparkle stars (✦) + D-shaped open mouth
         for (int ex : {lcx, rcx}) {
-            g.fillRect(ex - 2, eyeY - sp, 4, sp * 2, kAmber);
-            g.fillRect(ex - sp, eyeY - 2, sp * 2, 4, kAmber);
-            g.fillCircle(ex, eyeY, 4, kPearl);
+            g.fillCircle(ex, eyeY, 29, eyeCol, 55);
+            g.fillCircle(ex, eyeY, 26, eyeCol);
+            g.fillCircle(ex, eyeY, 22, eyeDeep);
+            int sp = 18 + static_cast<int>(2.0f * std::sin(st.tick * 0.55f));
+            fillStar4(g, ex, eyeY, sp, sp, eyeBright, 255);
+            fillStar4(g, ex, eyeY, sp / 2 + 2, sp / 2 + 2, kPearl, 240);
+            g.fillCircle(ex + 9, eyeY - 9, 2, kPearl, 210);
         }
-        g.fillCircle(72, 74 + static_cast<int>(6 * std::sin(st.tick * 0.35f)), 3, kAmber, 230);
-        g.fillCircle(248, 70 - static_cast<int>(6 * std::cos(st.tick * 0.35f)), 3, kAmber, 230);
-        g.fillRoundRect(cx - 18, 149, 36, 18, 9, kAmber, 235);
-        g.fillRoundRect(cx - 13, 151, 26, 12, 6, kMidnight, 235);
+        // Twinkling ambient 4-point sparkle stars around face
+        int tw1 = 7 + static_cast<int>(2.0f * std::sin(st.tick * 0.45f));
+        int tw2 = 6 + static_cast<int>(2.0f * std::cos(st.tick * 0.5f));
+        fillStar4(g, cx - 86, 76, tw1, tw1 + 2, eyeBright, 230);
+        fillStar4(g, cx + 88, 66, tw2 + 2, tw2 + 3, eyeBright, 235);
+        fillStar4(g, cx - 80, 146, tw2, tw2, eyeCol, 210);
+        fillStar4(g, cx + 82, 138, tw1 - 1, tw1, eyeCol, 215);
+        // Cute open D-shaped happy mouth
+        for (int dy = 0; dy <= 17; ++dy) {
+            float ny = static_cast<float>(dy) / 17.0f;
+            int hw = static_cast<int>(16.0f * std::sqrt(std::max(0.0f, 1.0f - ny * ny)));
+            if (dy <= 2 || dy >= 15) g.fillRect(cx - hw, 147 + dy, hw * 2 + 1, 1, eyeCol);
+            else {
+                g.fillRect(cx - hw, 147 + dy, 3, 1, eyeCol);
+                g.fillRect(cx + hw - 2, 147 + dy, 3, 1, eyeCol);
+                if (hw > 3) g.fillRect(cx - hw + 3, 147 + dy, (hw - 3) * 2 + 1, 1, eyeDeep);
+            }
+        }
     } else if (drawExpr == FaceExpr::ANGRY) {
-        drawCustomEyes(g, cx, eyeY + 4, eyeW, 42, kRed, 0, false);
-        for (int i = 0; i < 46; ++i) {
-            g.fillRectA(lx - 2 + i, eyeY - 22 + (i * 18) / 46, 5, 16, kMidnight, 255);
-            g.fillRectA(rx + eyeW - 3 - i, eyeY - 22 + (i * 18) / 46, 5, 16, kMidnight, 255);
+        // img-4 panel 4: scanline-clipped fierce eyes (ZERO black cut-out bars!), glowing brows, anger vein & zigzag mouth
+        drawClippedEye(g, lcx, eyeY + 6, 25, 22, 10.5f, -10.0f, eyeDeep, eyeCol, false, 3);
+        drawClippedEye(g, rcx, eyeY + 6, 25, 22, -10.5f, -10.0f, eyeDeep, eyeCol, false, 3);
+        // Fierce round pupils tucked cleanly under angled lid
+        g.fillCircle(lcx + 3, eyeY + 5, 7, eyeBright, 240);
+        g.fillCircle(rcx - 3, eyeY + 5, 7, eyeBright, 240);
+        g.fillCircle(lcx + 1, eyeY + 3, 2, kPearl, 220);
+        g.fillCircle(rcx - 5, eyeY + 3, 2, kPearl, 220);
+        // Glowing angled eyebrow lines (\ /)
+        for (int t = -1; t <= 1; ++t) {
+            g.drawLineA(lcx - 24, eyeY - 22 + t, lcx + 22, eyeY - 4 + t, eyeCol, 245);
+            g.drawLineA(rcx + 24, eyeY - 22 + t, rcx - 22, eyeY - 4 + t, eyeCol, 245);
         }
-        int vx = 250, vy = 62;
-        int p = (st.tick % 6 < 3) ? 1 : 0;
-        g.fillRoundRect(vx - 8 - p, vy - 10, 4, 10, 2, kRed);
-        g.fillRoundRect(vx + 4 + p, vy - 10, 4, 10, 2, kRed);
-        g.fillRoundRect(vx - 8 - p, vy + 2, 4, 10, 2, kRed);
-        g.fillRoundRect(vx + 4 + p, vy + 2, 4, 10, 2, kRed);
+        // Pulsing 4-corner anime anger vein symbol
+        int vx = cx + 88, vy = 62, p = (st.tick % 6 < 3) ? 1 : 0;
+        drawThickArc(g, vx - 7 - p, vy - 7 - p, 6, 6, 1, false, eyeCol, eyeCol, 40);
+        drawThickArc(g, vx + 7 + p, vy - 7 - p, 6, 6, 1, false, eyeCol, eyeCol, 40);
+        drawThickArc(g, vx - 7 - p, vy + 7 + p, 6, 6, 1, true, eyeCol, eyeCol, 40);
+        drawThickArc(g, vx + 7 + p, vy + 7 + p, 6, 6, 1, true, eyeCol, eyeCol, 40);
+        // Crisp zigzag mouth (\/\/\)
         for (int i = 0; i < 4; ++i) {
-            g.drawLineA(cx - 20 + i * 10, 158 + (i % 2) * 5, cx - 10 + i * 10, 158 + ((i + 1) % 2) * 5, kRed, 245);
+            int x0 = cx - 20 + i * 10, y0 = 154 + (i % 2) * 7;
+            int x1 = cx - 10 + i * 10, y1 = 154 + ((i + 1) % 2) * 7;
+            for (int t = -1; t <= 1; ++t) g.drawLineA(x0, y0 + t, x1, y1 + t, eyeCol, 245);
         }
     } else if (drawExpr == FaceExpr::CRY) {
-        drawCustomEyes(g, cx, eyeY + 4, eyeW, 40, kTearBlue, 0, false);
-        for (int i = 0; i < 44; ++i) {
-            g.fillRectA(lx - 2 + i, eyeY - 12 - (i * 12) / 44, 6, 12, kMidnight, 220);
-            g.fillRectA(rx + eyeW - 4 - i, eyeY - 12 - (i * 12) / 44, 6, 12, kMidnight, 220);
+        // img-4 panel 5: scanline-clipped sad eyes, sad brows, glossy tear streams, falling teardrops & wobbly frown
+        drawClippedEye(g, lcx, eyeY + 4, 24, 22, -9.0f, -11.0f, eyeDeep, eyeCol, false, 3);
+        drawClippedEye(g, rcx, eyeY + 4, 24, 22,  9.0f, -11.0f, eyeDeep, eyeCol, false, 3);
+        // Big shimmering teary highlights inside eyes
+        g.fillCircle(lcx - 6, eyeY + 2, 7, eyeBright, 240);
+        g.fillCircle(rcx + 6, eyeY + 2, 7, eyeBright, 240);
+        g.fillCircle(lcx + 8, eyeY + 12, 3, kPearl, 225);
+        g.fillCircle(rcx - 8, eyeY + 12, 3, kPearl, 225);
+        // Sad eyebrow arcs (/ \)
+        for (int t = -1; t <= 1; ++t) {
+            g.drawLineA(lcx - 22, eyeY - 12 + t, lcx + 18, eyeY - 24 + t, eyeCol, 235);
+            g.drawLineA(rcx + 22, eyeY - 12 + t, rcx - 18, eyeY - 24 + t, eyeCol, 235);
         }
-        int dropOff = static_cast<int>((st.tick * 3) % 44);
-        g.fillRoundRect(lcx - 10, eyeY + 24, 14, 34, 6, kTearBlue, 170);
-        g.fillRoundRect(rcx - 4, eyeY + 24, 14, 34, 6, kTearBlue, 170);
-        g.fillCircle(lcx - 3, eyeY + 24 + dropOff, 4, kPearl, 220);
-        g.fillCircle(rcx + 3, eyeY + 24 + ((dropOff + 18) % 44), 4, kPearl, 220);
-        for (int i = -14; i <= 14; ++i) g.fillCircle(cx + i, 154 + (i * i) / 28, 2, kTearBlue, 235);
+        // Wavy flowing tear streams curving down from outer corners
+        for (int row = 0; row < 48; ++row) {
+            int sway = static_cast<int>(3.0f * std::sin((row + st.tick * 3) * 0.22f));
+            int w = 4 + (row / 16);
+            g.fillRoundRect(lcx - 16 - (row / 10) + sway, eyeY + 20 + row, w * 2, 3, 2, eyeBright, 175);
+            g.fillRoundRect(rcx + 10 + (row / 10) - sway, eyeY + 20 + row, w * 2, 3, 2, eyeBright, 175);
+        }
+        // Falling teardrop droplets
+        int d1 = static_cast<int>((st.tick * 2) % 60);
+        int d2 = static_cast<int>((st.tick * 2 + 28) % 60);
+        fillTeardrop(g, cx - 90, 62 + d1, 5, eyeBright, 215);
+        fillTeardrop(g, cx + 92, 58 + d2, 5, eyeBright, 215);
+        // Wobbly frown mouth
+        drawThickArc(g, cx, 162, 16, 8, 2, true, eyeCol, eyeCol, 55);
     } else if (drawExpr == FaceExpr::SLEEPING) {
+        // img-4 panel 6: peaceful downward closed-eye arcs, gentle breathing smile, floating Z / z
         int by = static_cast<int>(2.0f * std::sin(st.tick * 0.12f));
-        for (int s = -22; s <= 22; ++s) {
-            int dy = -(s * s) / 34;
-            g.fillCircle(lcx + s, eyeY + by + 8 + dy, 3, kLavender, 230);
-            g.fillCircle(rcx + s, eyeY + by + 8 + dy, 3, kLavender, 230);
-        }
-        int zy = 76 - static_cast<int>((st.tick % 24));
-        g.text(236, zy, "Z", kLavender, 2, 20);
-        g.text(254, zy - 12, "z", kCyan, 1, 14);
-        for (int i = -10; i <= 10; ++i) g.fillCircle(cx + i, 158 + by - (i * i) / 32, 2, kLavender, 190);
+        drawThickArc(g, lcx, eyeY + by + 2, 23, 12, 3, false, eyeCol, eyeCol, 55);
+        drawThickArc(g, rcx, eyeY + by + 2, 23, 12, 3, false, eyeCol, eyeCol, 55);
+        int zy = 76 - static_cast<int>(st.tick % 22);
+        g.text(cx + 75, zy + 1, "Z", kMidnight, 2, 20);
+        g.text(cx + 74, zy, "Z", eyeBright, 2, 20);
+        g.text(cx + 95, zy - 11, "z", kMidnight, 1, 14);
+        g.text(cx + 94, zy - 12, "z", eyeCore, 1, 14);
+        drawThickArc(g, cx, 150 + by, 10, 6, 2, false, eyeCol, eyeCol, 45);
     } else if (drawExpr == FaceExpr::SURPRISED) {
-        g.fillRoundRect(lx, eyeY - 30, eyeW, 60, 26, kCyan);
-        g.fillRoundRect(rx, eyeY - 30, eyeW, 60, 26, kCyan);
-        g.fillCircle(lcx, eyeY, 8, kMidnight);
-        g.fillCircle(rcx, eyeY, 8, kMidnight);
-        g.fillCircle(lcx - 3, eyeY - 3, 3, kPearl);
-        g.fillCircle(rcx - 3, eyeY - 3, 3, kPearl);
-        int py = static_cast<int>(3.0f * std::sin(st.tick * 0.7f));
-        g.fillRoundRect(256, 56 + py, 8, 24, 3, kAmber);
-        g.fillCircle(260, 88 + py, 4, kAmber);
-        g.fillRoundRect(cx - 7, 150, 14, 18, 7, kCyan);
-        g.fillRoundRect(cx - 4, 153, 8, 12, 4, kMidnight);
+        // img-4 panel 7: crisp tall glowing oval eyes, vertical oval dark pupils, hollow O mouth, bouncing '!'
+        for (int ex : {lcx, rcx}) {
+            // Soft outer aura
+            for (int dy = -32; dy <= 32; ++dy) {
+                float ny = static_cast<float>(dy) / 32.0f;
+                int hw = static_cast<int>(26.0f * std::sqrt(std::max(0.0f, 1.0f - ny * ny)));
+                g.fillRectA(ex - hw, eyeY + dy, hw * 2 + 1, 1, eyeCol, 55);
+            }
+            // Crisp eye body in eyeBright with eyeCol outline
+            for (int dy = -28; dy <= 28; ++dy) {
+                float ny = static_cast<float>(dy) / 28.0f;
+                int hw = static_cast<int>(22.0f * std::sqrt(std::max(0.0f, 1.0f - ny * ny)));
+                g.fillRect(ex - hw, eyeY + dy, hw * 2 + 1, 1, (std::abs(dy) >= 25) ? eyeCol : eyeBright);
+                if (hw > 2 && std::abs(dy) < 25) {
+                    g.fillRect(ex - hw, eyeY + dy, 3, 1, eyeCol);
+                    g.fillRect(ex + hw - 2, eyeY + dy, 3, 1, eyeCol);
+                }
+            }
+            // Centered vertical oval dark pupil + crisp specular dot
+            for (int dy = -10; dy <= 10; ++dy) {
+                float ny = static_cast<float>(dy) / 10.0f;
+                int hw = static_cast<int>(7.0f * std::sqrt(std::max(0.0f, 1.0f - ny * ny)));
+                g.fillRect(ex - hw, eyeY + dy, hw * 2 + 1, 1, eyeDeep);
+            }
+            g.fillCircle(ex - 3, eyeY - 4, 2, kPearl, 240);
+        }
+        // Bouncing bold '!' badge
+        int py = static_cast<int>(3.0f * std::sin(st.tick * 0.65f));
+        g.fillRoundRect(cx + 87, 56 + py, 8, 22, 4, kMidnight, 110);
+        g.fillRoundRect(cx + 86, 55 + py, 8, 22, 4, eyeBright);
+        g.fillCircle(cx + 90, 86 + py, 4, kMidnight, 110);
+        g.fillCircle(cx + 89, 85 + py, 4, eyeBright);
+        // Hollow vertically-oval 'O' mouth
+        for (int dy = -10; dy <= 10; ++dy) {
+            float ny = static_cast<float>(dy) / 10.0f;
+            int hw = static_cast<int>(8.0f * std::sqrt(std::max(0.0f, 1.0f - ny * ny)));
+            if (std::abs(dy) >= 8) g.fillRect(cx - hw, 156 + dy, hw * 2 + 1, 1, eyeCol);
+            else {
+                g.fillRect(cx - hw, 156 + dy, 3, 1, eyeCol);
+                g.fillRect(cx + hw - 2, 156 + dy, 3, 1, eyeCol);
+                if (hw > 3) g.fillRect(cx - hw + 3, 156 + dy, (hw - 3) * 2 + 1, 1, eyeDeep);
+            }
+        }
     } else if (drawExpr == FaceExpr::LOVE) {
+        // img-4 panel 8: smooth plump parametric heart eyes in active eyeCol, cat-smile ω, floating mini hearts
         int pulse = (st.tick % 8 < 4) ? 2 : 0;
         for (int ex : {lcx, rcx}) {
-            g.fillCircle(ex - 11, eyeY - 6, 14 + pulse, kRose);
-            g.fillCircle(ex + 11, eyeY - 6, 14 + pulse, kRose);
-            for (int r = 0; r < 24 + pulse; ++r) {
-                int hw = std::max(0, 22 + pulse - r);
-                g.fillRect(ex - hw, eyeY + 1 + r, hw * 2 + 1, 1, kRose);
-            }
-            g.fillCircle(ex - 11, eyeY - 9, 4, kPearl, 210);
+            fillHeart(g, ex, eyeY + 2, 27 + pulse, eyeCol, 60);
+            fillHeart(g, ex, eyeY + 2, 23 + pulse, eyeCol, 255);
+            g.fillCircle(ex - 9, eyeY - 7, 4, eyeBright, 220);
+            g.fillCircle(ex - 11, eyeY - 9, 2, kPearl, 220);
         }
-        g.fillRoundRect(lcx - 30, eyeY + 24, 24, 10, 5, kRose, 190);
-        g.fillRoundRect(rcx + 6, eyeY + 24, 24, 10, 5, kRose, 190);
-        int hy = 62 - static_cast<int>(st.tick % 16);
-        g.fillCircle(66, hy, 4, kRose, 210);
-        g.fillCircle(73, hy, 4, kRose, 210);
-        g.fillCircle(70, hy + 4, 4, kRose, 210);
+        g.fillRoundRect(lcx - 32, eyeY + 26, 26, 11, 5, cheekCol, 155);
+        g.fillRoundRect(rcx + 6, eyeY + 26, 26, 11, 5, cheekCol, 155);
+        int hy1 = 68 - static_cast<int>(st.tick % 18);
+        int hy2 = 76 - static_cast<int>((st.tick + 9) % 18);
+        fillHeart(g, cx - 88, hy1, 8, eyeCol, 220);
+        fillHeart(g, cx + 88, hy2, 7, eyeBright, 215);
         if (s_reactionShowXp) {
             g.card(244, 42, 66, 20, 8, true);
             g.textC(277, 48, "+10 XP", kMint, 1, 58);
         }
-        for (int i = -12; i <= 12; ++i) g.fillCircle(cx + i, 158 - (i * i) / 20, 2, kRose, 240);
+        // Cute cat-smile (ω) mouth matching img-4 panel 8
+        drawThickArc(g, cx - 8, 150, 8, 7, 2, false, eyeCol, eyeCol, 45);
+        drawThickArc(g, cx + 8, 150, 8, 7, 2, false, eyeCol, eyeCol, 45);
     } else if (drawExpr == FaceExpr::WINK) {
-        for (int s = -20; s <= 20; ++s) {
-            g.fillCircle(lcx + s, eyeY + (s * s) / 28 - 2, 4, eyeCol);
-        }
-        g.fillRoundRect(rx, eyeY - 26, eyeW, 52, 24, eyeCol);
-        g.fillCircle(rcx - 6, eyeY - 10, 7, kPearl, 235);
-        for (int i = -10; i <= 16; ++i) g.fillCircle(cx + i, 158 - ((i - 3) * (i - 3)) / 24, 2, eyeCol, 240);
+        // Playful wink: left smooth arc + right eye matching active Face Studio style in eyeCol
+        drawThickArc(g, lcx, eyeY + 10, 22, 16, 4, true, eyeCol, eyeCol, 60);
+        g.fillRoundRect(rx - 4, eyeY - 26 - 4, eyeW + 8, 52 + 8, 18, eyeCol, 60);
+        g.fillRoundRect(rx, eyeY - 26, eyeW, 52, (fs.eyeStyle == 1) ? (eyeW / 2) : 16, eyeCol);
+        g.fillCircle(rx + 16, eyeY - 12, std::max(3, eyeW / 9), kPearl, 220);
+        drawThickArc(g, cx + 3, 148, 14, 10, 2, false, eyeCol, eyeCol, 50);
     } else {
         drawCustomEyes(g, cx, eyeY, eyeW, eyeH, eyeCol, fs.eyeStyle, fs.blushOn);
         if (drawExpr == FaceExpr::SPEAKING) {
@@ -2996,17 +3181,17 @@ static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
                          (i == 2 && drawExpr == FaceExpr::EXCITED) || (i == 3 && drawExpr == FaceExpr::ANGRY) ||
                          (i == 4 && drawExpr == FaceExpr::CRY) || (i == 5 && drawExpr == FaceExpr::SLEEPING) ||
                          (i == 6 && drawExpr == FaceExpr::LOVE) || (i == 7 && drawExpr == FaceExpr::WINK)));
-            g.fillRoundRect(bx, 183, 35, 18, 6, sel ? kCyan : kPlumGlass, sel ? 200 : 185);
+            g.fillRoundRect(bx, 183, 35, 18, 6, sel ? eyeCol : kPlumGlass, sel ? 220 : 185);
             g.textC(bx + 17, 188, kShort[i], sel ? kMidnight : kPearl, 1, 32);
         }
     }
     drawFooter(g, st, "", 0, 0);
-    // Tiny unobtrusive smiley pill in bottom-left to open/close Reaction Strip
-    g.fillRoundRect(10, 212, 24, 22, 7, s_reactionStripOpen ? kCyan : kPlumGlass, 210);
-    g.strokeRoundRect(15, 216, 14, 14, 7, s_reactionStripOpen ? kMidnight : kPearl, 220);
-    g.fillCircle(19, 221, 1, s_reactionStripOpen ? kMidnight : kPearl);
-    g.fillCircle(25, 221, 1, s_reactionStripOpen ? kMidnight : kPearl);
-    g.drawLineA(19, 225, 25, 225, s_reactionStripOpen ? kMidnight : kPearl, 220);
+    // Tiny unobtrusive smiley pill in bottom-right (keeps battery icon completely clear!)
+    g.fillRoundRect(286, 212, 24, 22, 7, s_reactionStripOpen ? eyeCol : kPlumGlass, 210);
+    g.strokeRoundRect(291, 216, 14, 14, 7, s_reactionStripOpen ? kMidnight : kPearl, 220);
+    g.fillCircle(295, 221, 1, s_reactionStripOpen ? kMidnight : kPearl);
+    g.fillCircle(301, 221, 1, s_reactionStripOpen ? kMidnight : kPearl);
+    g.drawLineA(295, 225, 301, 225, s_reactionStripOpen ? kMidnight : kPearl, 220);
 }
 
 static void drawMenuIcon(const Gfx& g, int cx, int cy, int idx) {
