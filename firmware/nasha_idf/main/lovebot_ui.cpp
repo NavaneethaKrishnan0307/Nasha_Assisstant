@@ -1616,7 +1616,7 @@ bool handleTap(int x, int y) {
                     handleGardenSceneTap(x, y, effStage);
                     return true;
                 }
-                if (y >= 139 && y <= 183 && x >= 4 && x <= 316) {
+                if (y >= 139 && y <= 178 && x >= 4 && x <= 316) {
                     int slot = std::min(3, std::max(0, (x - 4) / 78));
                     int res = nasha::face_studio::interactGardenPlot(slot);
                     if (res == 3) {
@@ -1640,7 +1640,7 @@ bool handleTap(int x, int y) {
                     }
                     return true;
                 }
-                if (y >= 184 && y <= 207 && x >= 56 && x <= 264) {
+                if (y >= 179 && y <= 207 && x >= 56 && x <= 264) {
                     bool ok = nasha::face_studio::waterGarden();
                     if (ok) triggerGardenRain();
                     if (ok && nasha::face_studio::getState().hasPendingCelebration) {
@@ -3713,9 +3713,9 @@ static void drawLivingGardenScene(const Gfx& g, uint8_t stage, uint32_t tick) {
 
     for (int i = 0; i < 4; ++i) {
         int bx = 10 + i * 78;
-        int by = 160;
+        int by = 158;
         int bw = 66;
-        int bh = 19;
+        int bh = 18;
         g.fillRect(bx, by + 2, bw, bh + 1, woodDark);
         g.fillRect(bx, by, bw, bh, woodMid);
         g.strokeRoundRect(bx, by, bw, bh, 2, woodEdge, 220);
@@ -3813,38 +3813,30 @@ static void drawFaceStudio(const Gfx& g, const RuntimeStatus& st) {
     if (s_fsSub == 1) {
         uint8_t effStage = getEffectiveGardenStage();
         static const char* kStageTitles[4] = {"FIRST SPROUTS", "FLOWER MEADOW", "POND & LANTERNS", "CRYSTAL GROVE"};
-        // Compact 26px top bar so the 320x128 GIF fills y=26..154 edge-to-edge
-        g.fillRect(0, 0, g.w, 26, rgb565(18, 22, 42));
-        g.text(8, 6, "<", kCyan, 2, 18);
-        g.text(24, 9, kStageTitles[effStage], kPearl, 1, 180);
+        // Compact 26px glass top bar matching Face Studio style so the 320x128 GIF fills y=26..154 edge-to-edge
+        g.fillRectA(0, 0, g.w, 26, kMidnight, 185);
+        g.text(10, 6, "<", kCyan, 2, 18);
+        g.text(28, 9, kStageTitles[effStage], kPearl, 1, 180);
         char tb[20], db[24]; formatTimeDate(tb, sizeof(tb), db, sizeof(db));
         int tw = static_cast<int>(std::strlen(tb)) * 6;
-        g.wifi(g.w - tw - 32, 7, st.wifiConnected, nasha::wifi::getRssi(), st.relayConnected);
-        g.text(g.w - tw - 8, 9, tb, kCyan, 1, tw + 4);
+        g.wifi(g.w - tw - 34, 7, st.wifiConnected, nasha::wifi::getRssi(), st.relayConnected);
+        g.text(g.w - tw - 10, 9, tb, kPearl, 1, tw + 4);
 
         drawLivingGardenScene(g, effStage, st.tick);
 
-        // Compact WATER ALL (+GROW) button centered inside soil deck (y=185..204)
+        // Glass pill button matching EVOLUTION / CHECK-IN / BADGES exactly
         bool canW = nasha::face_studio::canWaterToday() || nasha::face_studio::hasAnyGrowingPlot();
-        g.fillRoundRect(80, 185, 160, 19, 5, canW ? rgb565(24, 118, 148) : rgb565(34, 46, 68), 245);
-        g.strokeRoundRect(80, 185, 160, 19, 5, canW ? kCyan : kMutedText, 230);
+        g.card(58, 180, 204, 25, 10, canW);
         const char* wLbl = nasha::face_studio::hasPlotReadyToHarvest()
             ? "TAP BLOOM: HARVEST!"
-            : (nasha::face_studio::hasAnyGrowingPlot() ? "WATER ALL (+GROW)" : "TAP EMPTY BED +");
-        g.textC(160, 191, wLbl, kPearl, 1, 152);
+            : (nasha::face_studio::hasAnyGrowingPlot() ? "WATER ALL (+GROW)" : "TAP EMPTY BED TO PLANT");
+        g.textC(160, 189, wLbl, canW ? kMint : kAmber, 1, 192);
 
-        // Clean Footer (no NEXT, MAX on Stage 4 only + compact stats left of Home icon)
-        g.fillRect(0, 208, g.w, 32, rgb565(18, 22, 42));
-        char wd[32];
-        snprintf(wd, sizeof(wd), "S:%u H:%lu %u%%", fs.seeds, static_cast<unsigned long>(fs.harvestCount), fs.moodPct);
-        g.text(8, 220, wd, kLavender, 1, 126);
-        // Centered Home icon circle
-        g.fillCircle(160, 224, 11, rgb565(40, 82, 118));
-        g.fillRoundRect(156, 223, 8, 6, 1, kPearl);
-        g.fillCircle(160, 220, 4, kPearl);
-        if (effStage >= 3) {
-            g.text(286, 220, "MAX", kMint, 1, 28);
-        }
+        // Exact native Nasha footer (battery+% left, vector Home icon center, S/H stats right, MAX on Stage 4 only, no NEXT)
+        drawFooter(g, st, effStage >= 3 ? "MAX" : "", 0, 0);
+        char wd[24];
+        snprintf(wd, sizeof(wd), "S:%u H:%lu", fs.seeds, static_cast<unsigned long>(fs.harvestCount));
+        g.text(188, 220, wd, kLavender, 1, 90);
         return;
     }
 
