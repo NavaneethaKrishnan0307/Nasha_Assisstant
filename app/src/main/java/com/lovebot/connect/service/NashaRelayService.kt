@@ -667,7 +667,7 @@ class NashaRelayService : Service() {
                     label = info?.videoId
                 )
                 val cleanName = cleanSpokenSongName(realTitle.ifBlank { localMusicQuery })
-                "$cleanName song playing."
+                "Playing $cleanName."
             }
         } else {
             val outcome = aiApi.sendMessage(
@@ -725,7 +725,7 @@ class NashaRelayService : Service() {
                 if (actionToRun.type.equals("play_youtube", ignoreCase = true)) {
                     deferredPlayAction = actionToRun
                     val cleanName = cleanSpokenSongName(actionToRun.title ?: actionToRun.query ?: "Song")
-                    "$cleanName song playing."
+                    "Playing $cleanName."
                 } else {
                     val result = runDeviceActionFromRelay(actionToRun)
                     when (result) {
@@ -835,11 +835,33 @@ class NashaRelayService : Service() {
         if (processedPcm24k.isNotEmpty()) {
             sendTtsToEsp32(sessionId, processedPcm24k)
             if (deferredPlayAction != null) {
-                // Step 1 finished: wait until "<song> song playing." finishes speaking on HOME
-                val speakWaitMs = ((processedPcm24k.size.toLong() * 1000L) / 48_000L).coerceIn(1_200L, 4_500L) + 1_200L
-                delay(speakWaitMs)
-                // Step 2 & 3: now open YOUTUBE MUSIC on ESP32 + send notification & stream prompt
-                dispatchDeferredYouTubePlay()
+                // Launch in an independent scope job so a follow-up audio_start cancelling activeTurnJob
+                // can NEVER abort opening YOUTUBE MUSIC, posting notification 9102, or launching the prompt.
+                val speakWaitMs = ((processedPcm24k.size.toLong() * 1000L) / 48_000L).coerceIn(800L, 2_600L) + 250L
+                val act = deferredPlayAction!!
+                val pTitle = deferredPlayTitle
+                val pArtist = deferredPlayArtist
+                val pArtB64 = deferredArtB64
+                val pThumbUrl = deferredThumbUrl
+                val pLiveIp = deferredLiveIp
+                val pCloudWake = deferredUseCloudWake
+                scope.launch {
+                    delay(speakWaitMs)
+                    if (pCloudWake) {
+                        sendMediaControlFull("wake_lbra", "", "", "", 0L, 0L)
+                    }
+                    if (pTitle.isNotBlank()) {
+                        markMediaPlaySent(pTitle)
+                        sendMediaControlFull("play", pTitle, pArtist, "YouTube", 0L, 0L)
+                        if (!pArtB64.isNullOrBlank()) {
+                            sendAlbumArtB64(pTitle, pArtB64)
+                        }
+                        if (pThumbUrl.isNotBlank() && pLiveIp.isNotBlank() && pLiveIp != "0.0.0.0") {
+                            LoveBotDashboardSync.uploadAlbumArt(pLiveIp, pThumbUrl)
+                        }
+                    }
+                    deviceActionExecutor.execute(act)
+                }
             }
             scheduleMusicResume(processedPcm24k.size)
         } else {
@@ -1517,8 +1539,9 @@ class NashaRelayService : Service() {
                 .replace(Regex("\\.mp3$", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("\\s+"), " ")
                 .trim(' ', '-', '_', ':')
-            if (s.length > 48) s = s.substring(0, 48).trimEnd()
-            return s.ifBlank { "Your" }
+            val words = s.split(' ').filter { it.isNotBlank() }.take(3)
+            val shortName = words.joinToString(" ").trimEnd()
+            return shortName.ifBlank { "music" }
         }
 
         fun sendMediaControlFull(
