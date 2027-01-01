@@ -90,8 +90,8 @@ class AndroidAudioTrackSink(
         release()
         val channelMask = if (safeCh == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        // Cloud Relay keeps 240 ms default cushion; Local Wi-Fi (LAN) passes 140 ms for lower latency.
-        val safeBufMs = bufferMs.coerceIn(80, 400)
+        // Cloud Relay keeps 240 ms default cushion; Local Wi-Fi (LAN) passes 480 ms for rock-solid BT/Android 8.1 playout.
+        val safeBufMs = bufferMs.coerceIn(80, 600)
         val targetBuf = (safeRate * safeCh * 2 * safeBufMs) / 1000
         val bufBytes = maxOf(minBuf * 2, targetBuf)
 

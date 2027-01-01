@@ -53,7 +53,7 @@ data class LocalWifiReceiverState(
  * so Mobile 1 can stream directly to Mobile 2 on the same Wi-Fi or Hotspot without Cloudflare.
  */
 class LocalWifiAudioReceiverClient(
-    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink(bufferMs = 240) },
+    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink(bufferMs = 480) },
     private val isPausedForCallProvider: () -> Boolean = { ReceiverCallFocusManager.currentIsPaused() }
 ) {
     private val active = AtomicBoolean(false)
@@ -103,12 +103,12 @@ class LocalWifiAudioReceiverClient(
         scope: CoroutineScope,
         httpPort: Int = DEFAULT_HTTP_PORT,
         udpPort: Int = DEFAULT_UDP_PORT,
-        prebufferChunks: Int = 6,
+        prebufferChunks: Int = 8,
         onStateUpdate: (LocalWifiReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 24)
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 40)
         val sink = sinkFactory()
         val prebuffering = AtomicBoolean(true)
 
@@ -190,11 +190,10 @@ class LocalWifiAudioReceiverClient(
         fun emitState() {
             val hPort = actualHttpPort.get()
             val uPort = actualUdpPort.get()
-            val currentIps = detectLocalIpv4Addresses().ifEmpty { ips }
             onStateUpdate(
                 LocalWifiReceiverState(
-                    localIpAddresses = currentIps,
-                    primaryEndpoint = currentIps.firstOrNull()?.let { "$it:$hPort" }.orEmpty(),
+                    localIpAddresses = ips,
+                    primaryEndpoint = ips.firstOrNull()?.let { "$it:$hPort" }.orEmpty(),
                     httpPort = hPort,
                     udpPort = uPort,
                     isListening = active.get(),
@@ -373,7 +372,7 @@ class LocalWifiAudioReceiverClient(
                         }
                     }
 
-                    val chunk = jitterQueue.poll(timeoutMs = 80L)
+                    val chunk = jitterQueue.poll(timeoutMs = 200L)
                     if (chunk != null) {
                         if (chunk.pcmBytes.isNotEmpty()) {
                             lastChunkSilent = chunk.isSilent
