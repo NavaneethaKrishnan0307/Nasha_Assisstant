@@ -144,7 +144,7 @@ fun AudioTunerScreen(
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
                 )
-                val targetBuf = maxOf(minBuf * 2, (rate * 2 * bufferMs.coerceIn(120, 600)) / 1000)
+                val targetBuf = maxOf(minBuf * 2, (rate * 2 * bufferMs.coerceIn(120, 1000)) / 1000)
                 val track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -984,10 +984,10 @@ private fun PhoneTabContent(
         hint = "Main anti-break storage for speaker / Bluetooth",
         valueText = "${draft.bufferMs} ms",
         value = draft.bufferMs.toFloat(),
-        range = 120f..600f,
-        steps = 23,
+        range = 120f..1000f,
+        steps = 21,
         accent = accent, textMain = textMain, textSub = textSub
-    ) { onChange(draft.copy(bufferMs = (it / 20f).roundToInt() * 20)) }
+    ) { onChange(draft.copy(bufferMs = (it / 40f).roundToInt() * 40)) }
 
     TunerSlider(
         label = "Start Wait",
@@ -1189,10 +1189,10 @@ private fun CloudTabContent(
         hint = "Default anti-break cushion for Cloud songs",
         valueText = "${draft.phoneBufferMs} ms",
         value = draft.phoneBufferMs.toFloat(),
-        range = 120f..600f,
-        steps = 23,
+        range = 120f..1000f,
+        steps = 21,
         accent = accent, textMain = textMain, textSub = textSub
-    ) { onChange(draft.copy(phoneBufferMs = (it / 20f).roundToInt() * 20)) }
+    ) { onChange(draft.copy(phoneBufferMs = (it / 40f).roundToInt() * 40)) }
 
     TunerSlider(
         label = "Phone Start Wait",

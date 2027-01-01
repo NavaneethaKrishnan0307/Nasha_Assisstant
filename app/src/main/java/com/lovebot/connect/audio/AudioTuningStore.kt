@@ -39,7 +39,7 @@ data class PhoneReceiverProfile(
     val id: String,
     val displayName: String,
     val modelMatch: String = "",             // e.g. "vivo 1814" (case-insensitive substring)
-    val bufferMs: Int = 240,                 // 120..600 ms
+    val bufferMs: Int = 240,                 // 120..1000 ms
     val prebufferChunks: Int = 8,            // 2..20 (LAN) or 1..10 (Cloud)
     val capacityChunks: Int = 40,            // 12..80 chunks
     val pollTimeoutMs: Int = 200,            // 80..500 ms
@@ -64,7 +64,7 @@ data class Esp32SpeakerProfile(
 data class CloudRelayProfile(
     val sampleRateHz: Int = 16000,           // 16000 / 24000 / 48000
     val packetDurationMs: Int = 200,         // 100 / 150 / 200 ms
-    val phoneBufferMs: Int = 240,            // 120..600 ms
+    val phoneBufferMs: Int = 240,            // 120..1000 ms
     val phonePrebufferChunks: Int = 3,       // 1..10 chunks
     val phonePollTimeoutMs: Int = 300,       // 120..500 ms
     val esp32WssPrebufMs: Int = 10000,       // 2000..15000 ms
@@ -358,7 +358,7 @@ object AudioTuningStore {
     )
 
     private fun clampPhone(p: PhoneReceiverProfile, isCloud: Boolean) = p.copy(
-        bufferMs = p.bufferMs.coerceIn(120, 600),
+        bufferMs = p.bufferMs.coerceIn(120, 1000),
         prebufferChunks = if (isCloud) p.prebufferChunks.coerceIn(1, 10) else p.prebufferChunks.coerceIn(2, 20),
         capacityChunks = p.capacityChunks.coerceIn(12, 80),
         pollTimeoutMs = p.pollTimeoutMs.coerceIn(80, 500),
@@ -376,7 +376,7 @@ object AudioTuningStore {
     private fun clampCloud(c: CloudRelayProfile) = c.copy(
         sampleRateHz = when (c.sampleRateHz) { 16000, 24000, 48000 -> c.sampleRateHz; else -> 16000 },
         packetDurationMs = when (c.packetDurationMs) { 100, 150, 200 -> c.packetDurationMs; else -> 200 },
-        phoneBufferMs = c.phoneBufferMs.coerceIn(120, 600),
+        phoneBufferMs = c.phoneBufferMs.coerceIn(120, 1000),
         phonePrebufferChunks = c.phonePrebufferChunks.coerceIn(1, 10),
         phonePollTimeoutMs = c.phonePollTimeoutMs.coerceIn(120, 500),
         esp32WssPrebufMs = c.esp32WssPrebufMs.coerceIn(2000, 15000),

@@ -165,7 +165,7 @@ class AndroidAudioTrackSink(
 
     @Synchronized
     fun updateBufferMs(newBufferMs: Int) {
-        val clamped = newBufferMs.coerceIn(80, 600)
+        val clamped = newBufferMs.coerceIn(80, 1000)
         if (clamped == bufferMs) return
         bufferMs = clamped
         val rate = configuredRate
@@ -193,7 +193,7 @@ class AndroidAudioTrackSink(
 
         val channelMask = if (outputChannels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(outputRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        val safeBufMs = bufferMs.coerceIn(80, 600)
+        val safeBufMs = bufferMs.coerceIn(80, 1000)
         val targetBuf = (outputRate * outputChannels * 2 * safeBufMs) / 1000
         val bufBytes = maxOf(minBuf * 2, targetBuf)
 
@@ -489,7 +489,7 @@ class CloudflareAudioReceiverClient(
             cloudCfg.phoneBufferMs
         } else {
             phoneCfg.bufferMs
-        }.coerceIn(120, 600)
+        }.coerceIn(120, 1000)
         cfgPrebufferChunks = effPrebuf
         cfgPollTimeoutMs = maxOf(phoneCfg.pollTimeoutMs, cloudCfg.phonePollTimeoutMs).toLong().coerceIn(120L, 500L)
         val pktMs = cloudCfg.packetDurationMs.coerceIn(100, 200)
