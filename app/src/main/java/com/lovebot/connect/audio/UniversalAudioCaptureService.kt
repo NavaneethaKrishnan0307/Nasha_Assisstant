@@ -609,6 +609,17 @@ class UniversalAudioCaptureService : Service() {
 
     private fun startTransportSender(mode: AudioTransportMode) {
         if (mode == AudioTransportMode.CLOUDFLARE_RELAY) {
+            // Wake ESP32-S3 LBRA Cloud Audio WebSocket on demand (manual streaming may start before any track metadata)
+            runCatching {
+                com.lovebot.connect.service.NashaRelayService.sendMediaControlFull(
+                    action = "wake_lbra",
+                    track = "",
+                    artist = "",
+                    album = "",
+                    positionSec = 0L,
+                    durationSec = 0L
+                )
+            }
             val client = CloudflareAudioRelayClient(baseUrl = activeRelayUrl).also { relayClient = it }
             client.startStreaming(
                 scope = serviceScope,

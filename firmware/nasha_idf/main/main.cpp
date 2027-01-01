@@ -1005,6 +1005,10 @@ extern "C" void app_main(void) {
                         if (std::strcmp(act, "clear") == 0 || std::strcmp(act, "stop") == 0) {
                             nasha::audio_out::cancelAndClear();
                             nasha::display::clearActiveMusic(/*goHome=*/false);
+                        } else if (std::strcmp(act, "wake_lbra") == 0) {
+                            if (!nasha::udp_audio::getStats().receiving) {
+                                nasha::lbra_audio::wakePolling();
+                            }
                         } else if (std::strcmp(act, "art") == 0) {
                             if (nasha::display::hasActiveMusic() && cJSON_IsString(jArt) && jArt->valuestring[0] != '\0') {
                                 nasha::ui::queueAlbumArtJpegBase64(jArt->valuestring);
