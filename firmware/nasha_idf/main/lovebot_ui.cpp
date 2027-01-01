@@ -410,12 +410,12 @@ void init() {
     nvs_handle_t h;
     if (nvs_open(kNvsNs, NVS_READONLY, &h) == ESP_OK) {
         uint8_t v = 0;
-        if (nvs_get_u8(h, "wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::AUTO_SEASON)) {
+        if (nvs_get_u8(h, "wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::STARWARP)) {
             s_cfg.wallpaper = static_cast<Wallpaper>(v);
         }
         size_t len = sizeof(s_cfg.sdWallpaperName);
         nvs_get_str(h, "wp_nm", s_cfg.sdWallpaperName, &len);
-        if (nvs_get_u8(h, "p_wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::AUTO_SEASON)) {
+        if (nvs_get_u8(h, "p_wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::STARWARP)) {
             s_cfg.prevWallpaper = static_cast<Wallpaper>(v);
         }
         size_t plen = sizeof(s_cfg.prevSdWallpaperName);
@@ -472,17 +472,22 @@ const char* getWallpaperName(Wallpaper wp) {
         case Wallpaper::SD_GIF:          return "SD GIF";
         case Wallpaper::LIVE_SKY:        return "Live Sky";
         case Wallpaper::AUTO_SEASON:     return "Seasons";
+        case Wallpaper::LANTERNS:        return "Lanterns";
+        case Wallpaper::BUBBLES:         return "Bubbles";
+        case Wallpaper::STARWARP:        return "Starwarp";
     }
     return "Rain";
 }
 
 const char* getSeasonName(Season s) {
     switch (s) {
-        case Season::SPRING: return "SPRING";
-        case Season::SUMMER: return "SUMMER";
-        case Season::AUTUMN: return "AUTUMN";
-        case Season::WINTER: return "WINTER";
-        default:             return "AUTO";
+        case Season::SPRING:     return "SPRING";
+        case Season::SUMMER:     return "SUMMER";
+        case Season::MONSOON:    return "MONSOON";
+        case Season::AUTUMN:     return "AUTUMN";
+        case Season::PRE_WINTER: return "PRE-WIN";
+        case Season::WINTER:     return "WINTER";
+        default:                 return "AUTO";
     }
 }
 
@@ -492,9 +497,11 @@ static Season getEffectiveSeason() {
     if (now > 1700000000) {
         struct tm ti = {}; localtime_r(&now, &ti);
         int m = ti.tm_mon + 1;
-        if (m >= 3 && m <= 5) return Season::SPRING;
-        if (m >= 6 && m <= 8) return Season::SUMMER;
-        if (m >= 9 && m <= 11) return Season::AUTUMN;
+        if (m >= 3 && m <= 4) return Season::SPRING;
+        if (m >= 5 && m <= 6) return Season::SUMMER;
+        if (m >= 7 && m <= 9) return Season::MONSOON;
+        if (m == 10)          return Season::AUTUMN;
+        if (m == 11)          return Season::PRE_WINTER;
         return Season::WINTER;
     }
     return Season::SPRING;
@@ -941,6 +948,9 @@ bool setWallpaperByName(const char* name) {
     if (n == "nebula" || n == "cosmos")  { setWallpaper(Wallpaper::NEBULA); return true; }
     if (n == "live_sky" || n == "livesky" || n == "sky" || n == "live") { setWallpaper(Wallpaper::LIVE_SKY); return true; }
     if (n == "auto_season" || n == "season" || n == "seasons") { setWallpaper(Wallpaper::AUTO_SEASON); return true; }
+    if (n == "lanterns" || n == "lantern") { setWallpaper(Wallpaper::LANTERNS); return true; }
+    if (n == "bubbles" || n == "bubble") { setWallpaper(Wallpaper::BUBBLES); return true; }
+    if (n == "starwarp" || n == "warp") { setWallpaper(Wallpaper::STARWARP); return true; }
     return false;
 }
 
@@ -1120,37 +1130,42 @@ bool handleTap(int x, int y) {
             break;
         }
         case Screen::WALLPAPERS: {
-            static const Wallpaper kWpAll[20] = {
+            static const Wallpaper kWpAll[23] = {
                 Wallpaper::LIVE_SKY,  Wallpaper::AUTO_SEASON,
-                Wallpaper::RAIN,      Wallpaper::GALAXY,
-                Wallpaper::STARS,     Wallpaper::HEARTS,
-                Wallpaper::OCEAN,     Wallpaper::FLOWERS,
-                Wallpaper::SNOW,      Wallpaper::WINTER,
-                Wallpaper::SUMMER,    Wallpaper::SPRING,
-                Wallpaper::SUNSET,    Wallpaper::AUTUMN,
-                Wallpaper::AURORA,    Wallpaper::FIREFLIES,
-                Wallpaper::CYBER,     Wallpaper::SAKURA,
-                Wallpaper::NEBULA,    Wallpaper::DEFAULT_LOVEBOT
+                Wallpaper::LANTERNS,  Wallpaper::BUBBLES,
+                Wallpaper::STARWARP,  Wallpaper::RAIN,
+                Wallpaper::GALAXY,    Wallpaper::STARS,
+                Wallpaper::HEARTS,    Wallpaper::OCEAN,
+                Wallpaper::FLOWERS,   Wallpaper::SNOW,
+                Wallpaper::WINTER,    Wallpaper::SUMMER,
+                Wallpaper::SPRING,    Wallpaper::SUNSET,
+                Wallpaper::AUTUMN,    Wallpaper::AURORA,
+                Wallpaper::FIREFLIES, Wallpaper::CYBER,
+                Wallpaper::SAKURA,    Wallpaper::NEBULA,
+                Wallpaper::DEFAULT_LOVEBOT
             };
             if (x >= 160 && y >= 42 && y <= 160) {
                 int col = (x - 160) / 76;
                 int row = (y - 42) / 38;
                 if (col >= 0 && col <= 1 && row >= 0 && row <= 2) {
                     int idx = s_page * 6 + row * 2 + col;
-                    if (idx >= 0 && idx < 20) { setWallpaper(kWpAll[idx]); return true; }
+                    if (idx >= 0 && idx < 23) { setWallpaper(kWpAll[idx]); return true; }
                 }
             }
             if (y >= 166 && y <= 200) {
                 if (x < 108) setVisorHalo(!s_cfg.visorHalo);
                 else if (x < 210) {
-                    // Cycle season override when on AUTO_SEASON / LIVE_SKY, otherwise speed
                     if (s_cfg.wallpaper == Wallpaper::AUTO_SEASON) {
-                        uint8_t nextS = (static_cast<uint8_t>(s_seasonOverride) + 1) % 5;
+                        uint8_t nextS = (static_cast<uint8_t>(s_seasonOverride) + 1) % 7;
                         setSeasonOverride(static_cast<Season>(nextS));
                     } else {
                         setSpeedPct(s_cfg.speedPct >= 200 ? 50 : s_cfg.speedPct + 50);
                     }
-                } else restoreDefaultWallpaper();
+                } else {
+                    // Tapping active badge resets preview to next quick preset or stays clear
+                    if (s_cfg.wallpaper != Wallpaper::LIVE_SKY) setWallpaper(Wallpaper::LIVE_SKY);
+                    else restoreDefaultWallpaper();
+                }
                 return true;
             }
             break;
@@ -1972,54 +1987,74 @@ void renderWallpaper(uint16_t* fb, uint16_t w, uint16_t h, Wallpaper wp, uint32_
         const Season szn = (wp == Wallpaper::AUTO_SEASON) ? getEffectiveSeason() : Season::SPRING;
         const bool isSeason = (wp == Wallpaper::AUTO_SEASON);
 
-        // Compute sky palette & sun/moon position smoothly across 24h IST cycle
+        // 5-stage 24h Live Sky cycle: Morning (5:30-11:30), Afternoon (11:30-16:30),
+        // Evening (16:30-19:00), Night (19:00-23:00), Midnight (23:00-5:30)
         uint16_t topCol, midCol, botCol;
         bool isNight = false;
+        bool isMidnight = false;
         float bodyT = 0.5f;
-        if (hr >= 5.5f && hr < 7.5f) {
-            float u = (hr - 5.5f) / 2.0f;
-            topCol = blend565(rgb565(26, 22, 68), rgb565(126, 108, 168), static_cast<uint8_t>(u * 255));
-            midCol = blend565(rgb565(96, 62, 118), rgb565(240, 174, 152), static_cast<uint8_t>(u * 255));
-            botCol = blend565(rgb565(214, 134, 128), rgb565(255, 224, 172), static_cast<uint8_t>(u * 255));
-            bodyT = u * 0.16f;
-        } else if (hr >= 7.5f && hr < 16.5f) {
-            float u = (hr - 7.5f) / 9.0f;
-            if (isSeason && szn == Season::SPRING) {
-                topCol = rgb565(154, 146, 214);
-                midCol = rgb565(202, 218, 232);
-                botCol = rgb565(188, 236, 214);
-            } else if (isSeason && szn == Season::SUMMER) {
-                topCol = rgb565(28, 126, 220);
-                midCol = rgb565(74, 182, 236);
-                botCol = rgb565(168, 234, 240);
-            } else if (isSeason && szn == Season::AUTUMN) {
-                topCol = rgb565(126, 86, 124);
-                midCol = rgb565(218, 142, 92);
-                botCol = rgb565(252, 204, 128);
-            } else if (isSeason && szn == Season::WINTER) {
-                topCol = rgb565(26, 72, 116);
-                midCol = rgb565(58, 126, 162);
-                botCol = rgb565(178, 216, 232);
-            } else {
-                topCol = rgb565(64, 152, 224);
-                midCol = rgb565(132, 202, 238);
-                botCol = rgb565(214, 240, 248);
-            }
-            bodyT = 0.16f + u * 0.68f;
+        if (isSeason && szn == Season::MONSOON) {
+            topCol = rgb565(22, 46, 62);
+            midCol = rgb565(46, 82, 98);
+            botCol = rgb565(74, 114, 124);
+            bodyT = 0.3f;
+        } else if (isSeason && szn == Season::PRE_WINTER) {
+            topCol = rgb565(92, 92, 138);
+            midCol = rgb565(166, 152, 178);
+            botCol = rgb565(228, 206, 182);
+            bodyT = 0.72f;
+        } else if (isSeason && szn == Season::WINTER) {
+            topCol = rgb565(22, 54, 96);
+            midCol = rgb565(64, 122, 158);
+            botCol = rgb565(198, 228, 244);
+            bodyT = 0.45f;
+        } else if (isSeason && szn == Season::AUTUMN) {
+            topCol = rgb565(164, 102, 58);
+            midCol = rgb565(232, 158, 76);
+            botCol = rgb565(254, 218, 138);
+            bodyT = 0.65f;
+        } else if (isSeason && szn == Season::SPRING) {
+            topCol = rgb565(68, 168, 232);
+            midCol = rgb565(146, 214, 242);
+            botCol = rgb565(216, 244, 232);
+            bodyT = 0.32f;
+        } else if (isSeason && szn == Season::SUMMER) {
+            topCol = rgb565(48, 146, 218);
+            midCol = rgb565(136, 204, 212);
+            botCol = rgb565(248, 236, 168);
+            bodyT = 0.78f;
+        } else if (hr >= 5.5f && hr < 11.5f) {
+            float u = (hr - 5.5f) / 6.0f;
+            topCol = blend565(rgb565(118, 106, 164), rgb565(64, 158, 230), static_cast<uint8_t>(u * 255));
+            midCol = blend565(rgb565(242, 178, 154), rgb565(142, 210, 242), static_cast<uint8_t>(u * 255));
+            botCol = blend565(rgb565(255, 224, 176), rgb565(224, 244, 248), static_cast<uint8_t>(u * 255));
+            bodyT = u * 0.42f;
+        } else if (hr >= 11.5f && hr < 16.5f) {
+            float u = (hr - 11.5f) / 5.0f;
+            topCol = rgb565(42, 142, 226);
+            midCol = rgb565(108, 194, 238);
+            botCol = rgb565(212, 240, 248);
+            bodyT = 0.42f + u * 0.30f;
         } else if (hr >= 16.5f && hr < 19.0f) {
             float u = (hr - 16.5f) / 2.5f;
             topCol = blend565(rgb565(82, 68, 138), rgb565(26, 20, 62), static_cast<uint8_t>(u * 255));
-            midCol = blend565(rgb565(218, 114, 108), rgb565(108, 48, 96), static_cast<uint8_t>(u * 255));
-            botCol = blend565(rgb565(255, 174, 86), rgb565(196, 88, 72), static_cast<uint8_t>(u * 255));
-            bodyT = 0.84f + u * 0.16f;
+            midCol = blend565(rgb565(226, 118, 102), rgb565(108, 48, 96), static_cast<uint8_t>(u * 255));
+            botCol = blend565(rgb565(255, 178, 86), rgb565(196, 88, 72), static_cast<uint8_t>(u * 255));
+            bodyT = 0.72f + u * 0.28f;
+        } else if (hr >= 19.0f && hr < 23.0f) {
+            isNight = true;
+            topCol = rgb565(12, 16, 42);
+            midCol = rgb565(28, 30, 74);
+            botCol = rgb565(54, 42, 98);
+            bodyT = (hr - 19.0f) / 8.0f;
         } else {
             isNight = true;
-            topCol = rgb565(10, 12, 34);
-            midCol = rgb565(24, 26, 68);
-            botCol = rgb565(48, 36, 92);
-            float nh = (hr >= 19.0f) ? (hr - 19.0f) : (hr + 5.0f);
-            bodyT = nh / 10.5f;
-            if (bodyT > 1.0f) bodyT = 1.0f;
+            isMidnight = true;
+            topCol = rgb565(4, 6, 22);
+            midCol = rgb565(14, 14, 44);
+            botCol = rgb565(34, 20, 62);
+            float mh = (hr >= 23.0f) ? (hr - 23.0f) : (hr + 1.0f);
+            bodyT = 0.42f + (mh / 6.5f) * 0.28f;
         }
 
         // Smooth 3-stop sky gradient
@@ -2030,103 +2065,285 @@ void renderWallpaper(uint16_t* fb, uint16_t w, uint16_t h, Wallpaper wp, uint32_
             g.fillRect(0, y, w, 1, rowC);
         }
 
-        if (isNight || (isSeason && szn == Season::WINTER)) {
-            for (int i = 0; i < 28; ++i) {
-                int sx = (i * 73 + 17) % w;
-                int sy = (i * 37 + 11) % (h - 70);
-                uint8_t a = static_cast<uint8_t>(90 + 150 * (0.5f + 0.5f * std::sin(t * 0.25f + i * 1.4f)));
-                g.fillCircle(sx, sy, (i % 7 == 0) ? 2 : 1, kPearl, a);
-            }
-            for (int x = 0; x < w; x += 2) {
-                int ay = 48 + static_cast<int>(18.0f * std::sin(x * 0.025f + t * 0.06f));
-                uint16_t ac = (x < w / 2) ? kMint : kViolet;
-                g.fillRect(x, ay - 8, 2, 16, blend565(topCol, ac, 85));
+        // Distant lightning flash pulse for Monsoon
+        if (isSeason && szn == Season::MONSOON && ((t % 68U) == 12U || (t % 68U) == 14U)) {
+            g.fillRectA(0, 0, w, h, kPearl, 55);
+            int lx = 248;
+            for (int i = 0; i < 6; ++i) {
+                int nx = lx + ((i % 2 == 0) ? -8 : 10);
+                g.fillRect(std::min(lx, nx), 28 + i * 16, std::abs(nx - lx) + 2, 18, kPearl);
+                lx = nx;
             }
         }
 
-        int bx = 28 + static_cast<int>(bodyT * 264.0f);
-        int by = 152 - static_cast<int>(std::sin(bodyT * 3.14159f) * 106.0f);
-        if (isNight) {
-            g.fillCircle(bx, by, 18, rgb565(245, 240, 200), 65);
-            g.fillCircle(bx, by, 12, rgb565(255, 250, 224));
-            g.fillCircle(bx - 5, by - 3, 11, topCol);
-        } else {
-            uint16_t sunGlow = (hr < 7.5f || hr >= 16.5f) ? rgb565(255, 160, 88) : rgb565(255, 232, 132);
-            uint16_t sunCore = (hr < 7.5f || hr >= 16.5f) ? rgb565(255, 204, 110) : rgb565(255, 248, 196);
-            g.fillCircle(bx, by, 28, sunGlow, 55);
-            g.fillCircle(bx, by, 19, sunGlow, 110);
-            g.fillCircle(bx, by, 13, sunCore);
-            if (isSeason && szn == Season::SUMMER) {
-                for (int r = 0; r < 6; ++r) {
-                    int rx = bx - 36 + r * 14 + static_cast<int>(6 * std::sin(t * 0.08f + r));
-                    g.fillRectA(rx, by + 18, 4, 80, sunCore, 35);
+        if (isNight || (isSeason && szn == Season::WINTER)) {
+            int nStars = isMidnight ? 44 : 28;
+            for (int i = 0; i < nStars; ++i) {
+                int sx = (i * 73 + 17) % w;
+                int sy = (i * 37 + 11) % (h - 74);
+                uint8_t a = static_cast<uint8_t>(90 + 150 * (0.5f + 0.5f * std::sin(t * 0.25f + i * 1.4f)));
+                g.fillCircle(sx, sy, (i % 7 == 0) ? 2 : 1, kPearl, a);
+            }
+            if (isMidnight) {
+                // Breathing cosmic nebula haze + periodic shooting star
+                g.fillCircle(64, 96, 56, kViolet, 32);
+                g.fillCircle(256, 128, 48, kCyan, 22);
+                int shPhase = static_cast<int>(t % 40U);
+                if (shPhase < 14) {
+                    int sx = 280 - shPhase * 16;
+                    int sy = 22 + shPhase * 6;
+                    for (int k = 0; k < 8; ++k) g.fillCircle(sx + k * 4, sy - k * 2, (k < 2) ? 2 : 1, kPearl, static_cast<uint8_t>(240 - k * 28));
+                }
+            } else {
+                for (int x = 0; x < w; x += 2) {
+                    int ay = 48 + static_cast<int>(18.0f * std::sin(x * 0.025f + t * 0.06f));
+                    uint16_t ac = (x < w / 2) ? kMint : kViolet;
+                    g.fillRect(x, ay - 8, 2, 16, blend565(topCol, ac, 85));
                 }
             }
         }
 
+        // Sun / Moon arc (skip bright sun disk during Monsoon storm)
+        if (!(isSeason && szn == Season::MONSOON)) {
+            int bx = 28 + static_cast<int>(bodyT * 264.0f);
+            int by = 152 - static_cast<int>(std::sin(bodyT * 3.14159f) * 106.0f);
+            if (isNight) {
+                g.fillCircle(bx, by, isMidnight ? 22 : 18, rgb565(245, 240, 200), 65);
+                g.fillCircle(bx, by, 12, rgb565(255, 250, 224));
+                g.fillCircle(bx - 5, by - 3, 11, topCol);
+            } else if (!(isSeason && szn == Season::WINTER)) {
+                uint16_t sunGlow = (!isSeason && (hr < 7.5f || hr >= 16.5f)) ? rgb565(255, 160, 88) : rgb565(255, 232, 132);
+                uint16_t sunCore = (!isSeason && (hr < 7.5f || hr >= 16.5f)) ? rgb565(255, 204, 110) : rgb565(255, 248, 196);
+                g.fillCircle(bx, by, 28, sunGlow, 55);
+                g.fillCircle(bx, by, 19, sunGlow, 110);
+                g.fillCircle(bx, by, 13, sunCore);
+                if ((isSeason && szn == Season::SUMMER) || (!isSeason && hr >= 11.5f && hr < 16.5f)) {
+                    for (int r = 0; r < 5; ++r) {
+                        int rx = bx - 32 + r * 16 + static_cast<int>(5 * std::sin(t * 0.08f + r));
+                        g.fillRectA(rx, by + 18, 4, 82, sunCore, 32);
+                    }
+                }
+            }
+        }
+
+        // Drifting clouds (brooding dark clouds on Monsoon)
         if (!isNight) {
-            uint16_t clC = (hr < 7.5f || hr >= 16.5f) ? rgb565(248, 198, 188) : kPearl;
-            for (int c = 0; c < 3; ++c) {
-                int cx = (static_cast<int>(c * 116 + t * (1.2f + c * 0.3f))) % (w + 60) - 30;
-                int cy = 42 + c * 22;
-                g.fillCircle(cx, cy, 10, clC, 150);
-                g.fillCircle(cx + 12, cy - 3, 12, clC, 165);
-                g.fillCircle(cx + 26, cy + 1, 9, clC, 145);
-                g.fillRoundRect(cx - 4, cy, 34, 10, 5, clC, 155);
+            uint16_t clC = (isSeason && szn == Season::MONSOON) ? rgb565(42, 68, 82)
+                : (!isSeason && (hr < 7.5f || hr >= 16.5f)) ? rgb565(248, 198, 188) : kPearl;
+            uint8_t clA = (isSeason && szn == Season::MONSOON) ? 215 : 155;
+            for (int c = 0; c < 4; ++c) {
+                int cx = (static_cast<int>(c * 96 + t * (1.2f + c * 0.35f))) % (w + 68) - 34;
+                int cy = 34 + (c % 3) * 20;
+                g.fillCircle(cx, cy, 11, clC, clA);
+                g.fillCircle(cx + 14, cy - 4, 13, clC, clA);
+                g.fillCircle(cx + 28, cy + 1, 10, clC, clA);
+                g.fillRoundRect(cx - 4, cy, 38, 11, 5, clC, clA);
             }
         }
 
-        if (isSeason && szn == Season::SUMMER) {
-            for (int y = 184; y < h; ++y) {
-                uint16_t wc = blend565(rgb565(32, 168, 224), rgb565(14, 92, 164), static_cast<uint8_t>(((y - 184) * 255) / (h - 184)));
-                g.fillRect(0, y, w, 1, wc);
-            }
-            for (int i = 0; i < 8; ++i) {
-                int wx = (static_cast<int>(i * 48 + t * 2.0f)) % (w + 24) - 12;
-                g.fillRoundRect(wx, 190 + (i % 4) * 11, 22, 2, 1, kPearl, 120);
-            }
-        } else {
-            uint16_t hill1 = isNight ? rgb565(20, 18, 48)
-                : (isSeason && szn == Season::SPRING) ? rgb565(128, 192, 134)
-                : (isSeason && szn == Season::AUTUMN) ? rgb565(146, 78, 66)
-                : (isSeason && szn == Season::WINTER) ? rgb565(202, 222, 240)
-                : ((hr < 7.5f || hr >= 16.5f) ? rgb565(82, 46, 86) : rgb565(98, 158, 192));
-            uint16_t hill2 = isNight ? rgb565(12, 10, 32)
-                : (isSeason && szn == Season::SPRING) ? rgb565(92, 158, 104)
-                : (isSeason && szn == Season::AUTUMN) ? rgb565(98, 48, 52)
-                : (isSeason && szn == Season::WINTER) ? rgb565(232, 242, 250)
-                : ((hr < 7.5f || hr >= 16.5f) ? rgb565(54, 30, 62) : rgb565(74, 126, 158));
-            for (int x = 0; x < w; x += 2) {
-                int h1 = 186 + static_cast<int>(10.0f * std::sin(x * 0.022f));
-                int h2 = 204 + static_cast<int>(8.0f * std::cos(x * 0.03f + 1.2f));
-                g.fillRect(x, h1, 2, h - h1, hill1);
-                g.fillRect(x, h2, 2, h - h2, hill2);
-            }
+        // Rolling hills
+        uint16_t hill1 = isNight ? rgb565(20, 18, 48)
+            : (isSeason && szn == Season::SPRING)     ? rgb565(126, 202, 108)
+            : (isSeason && szn == Season::SUMMER)     ? rgb565(154, 196, 86)
+            : (isSeason && szn == Season::MONSOON)    ? rgb565(34, 84, 72)
+            : (isSeason && szn == Season::AUTUMN)     ? rgb565(186, 128, 62)
+            : (isSeason && szn == Season::PRE_WINTER) ? rgb565(112, 118, 106)
+            : (isSeason && szn == Season::WINTER)     ? rgb565(216, 232, 246)
+            : ((hr < 7.5f || hr >= 16.5f) ? rgb565(82, 46, 86) : rgb565(86, 168, 178));
+        uint16_t hill2 = isNight ? rgb565(12, 10, 32)
+            : (isSeason && szn == Season::SPRING)     ? rgb565(86, 168, 78)
+            : (isSeason && szn == Season::SUMMER)     ? rgb565(122, 162, 62)
+            : (isSeason && szn == Season::MONSOON)    ? rgb565(24, 64, 56)
+            : (isSeason && szn == Season::AUTUMN)     ? rgb565(138, 86, 44)
+            : (isSeason && szn == Season::PRE_WINTER) ? rgb565(82, 88, 82)
+            : (isSeason && szn == Season::WINTER)     ? rgb565(238, 246, 252)
+            : ((hr < 7.5f || hr >= 16.5f) ? rgb565(54, 30, 62) : rgb565(64, 134, 148));
+        for (int x = 0; x < w; x += 2) {
+            int h1 = 182 + static_cast<int>(10.0f * std::sin(x * 0.022f));
+            int h2 = 200 + static_cast<int>(8.0f * std::cos(x * 0.028f + 1.1f));
+            g.fillRect(x, h1, 2, h - h1, hill1);
+            g.fillRect(x, h2, 2, h - h2, hill2);
         }
 
-        if (isSeason && szn == Season::SPRING) {
+        // Signature Season Tree (left side, clear of center robot eyes!) inspired by img-1
+        if (isSeason) {
+            int sway = (szn == Season::MONSOON) ? static_cast<int>(4.0f * std::sin(t * 0.4f)) : static_cast<int>(1.5f * std::sin(t * 0.12f));
+            int tx = 48;
+            uint16_t bark = (szn == Season::WINTER) ? rgb565(46, 68, 92) : rgb565(88, 52, 32);
+            g.fillRect(tx - 5, 114, 10, 74, bark);
+            g.fillRect(tx - 3, 106, 6, 12, bark);
+            // Branches
+            for (int b = 0; b < 24; ++b) {
+                g.px(tx - 2 - b + sway / 2, 118 - b / 2, bark);
+                g.px(tx - 2 - b + sway / 2, 119 - b / 2, bark);
+                g.px(tx + 3 + b + sway / 2, 116 - b / 2, bark);
+                g.px(tx + 3 + b + sway / 2, 117 - b / 2, bark);
+            }
+            if (szn == Season::SPRING || szn == Season::SUMMER || szn == Season::MONSOON) {
+                uint16_t c1 = (szn == Season::SPRING) ? rgb565(56, 152, 58) : (szn == Season::SUMMER ? rgb565(108, 168, 52) : rgb565(26, 98, 72));
+                uint16_t c2 = (szn == Season::SPRING) ? rgb565(98, 198, 76) : (szn == Season::SUMMER ? rgb565(152, 206, 72) : rgb565(42, 126, 92));
+                g.fillCircle(tx - 20 + sway, 102, 18, c1);
+                g.fillCircle(tx + 20 + sway, 100, 17, c1);
+                g.fillCircle(tx + sway, 78, 22, c2);
+                g.fillCircle(tx - 12 + sway, 84, 16, c2);
+                g.fillCircle(tx + 14 + sway, 86, 16, c2);
+                if (szn == Season::SPRING) {
+                    static const int kBl[6][2] = {{-14,82},{4,68},{18,88},{-22,100},{8,94},{2,80}};
+                    for (int i = 0; i < 6; ++i) g.fillCircle(tx + kBl[i][0] + sway, kBl[i][1], 3, (i % 2 == 0) ? rgb565(255, 190, 218) : kPearl);
+                }
+            } else if (szn == Season::WINTER) {
+                // Frost-rimmed bare branches
+                for (int b = 0; b < 22; ++b) {
+                    g.px(tx - 2 - b, 117 - b / 2, kPearl);
+                    g.px(tx + 3 + b, 115 - b / 2, kPearl);
+                }
+            }
+
+            // Grass tufts & seasonal wildflowers
+            uint16_t tuft = (szn == Season::WINTER) ? rgb565(184, 212, 232)
+                : (szn == Season::AUTUMN) ? rgb565(118, 68, 32)
+                : (szn == Season::PRE_WINTER) ? rgb565(72, 78, 72) : rgb565(36, 116, 46);
             for (int i = 0; i < 20; ++i) {
-                int px = (static_cast<int>(i * 39 + t * 2.0f + 8 * std::sin(t * 0.14f + i))) % (w + 12) - 6;
-                int py = (static_cast<int>(i * 29 + t * (1 + i % 2))) % h;
-                g.fillRoundRect(px, py, 5, 3, 1, (i % 2 == 0) ? rgb565(255, 178, 210) : rgb565(255, 224, 238), 220);
+                int gx = i * 16 + 4;
+                g.fillRect(gx, 224, 2, 16, tuft);
+                g.fillRect(gx + 5, 228, 2, 12, tuft);
             }
-            for (int i = 0; i < 5; ++i) {
-                g.fillCircle(12 + i * 16, 206 - (i % 2) * 8, 6, rgb565(255, 172, 206), 210);
-                g.fillCircle(w - 14 - i * 15, 204 - (i % 2) * 7, 5, rgb565(255, 196, 222), 210);
+            if (szn == Season::SPRING || szn == Season::SUMMER) {
+                for (int i = 0; i < 7; ++i) {
+                    int fx = 92 + i * 32;
+                    int fy = 196 + (i % 3) * 10;
+                    g.fillCircle(fx, fy, 4, (szn == Season::SPRING) ? ((i % 2 == 0) ? kPearl : kRose) : kAmber);
+                    g.fillCircle(fx, fy, 2, (szn == Season::SPRING) ? kAmber : rgb565(198, 108, 32));
+                }
             }
-        } else if (isSeason && szn == Season::AUTUMN) {
-            for (int i = 0; i < 18; ++i) {
-                int lx = (static_cast<int>(i * 41 + t * 1.8f + 10 * std::sin(t * 0.12f + i))) % (w + 12) - 6;
-                int ly = (static_cast<int>(i * 31 + t * (1 + i % 2))) % h;
-                uint16_t lc = (i % 3 == 0) ? rgb565(232, 92, 48) : ((i % 2 == 0) ? rgb565(252, 164, 52) : rgb565(184, 56, 48));
-                g.fillRoundRect(lx, ly, 6, 4, 2, lc, 225);
+
+            // Seasonal live animated particles!
+            if (szn == Season::SPRING) {
+                // Butterflies fluttering across the hills
+                for (int i = 0; i < 3; ++i) {
+                    int bx = (static_cast<int>(90 + i * 80 + t * (1.8f + i * 0.4f))) % (w + 16) - 8;
+                    int by = 148 + (i % 2) * 28 + static_cast<int>(8.0f * std::sin(t * 0.35f + i * 2.0f));
+                    uint16_t bc = (i == 0) ? kRose : (i == 1 ? kAmber : kViolet);
+                    g.fillCircle(bx - 3, by, 3, bc);
+                    g.fillCircle(bx + 3, by, 3, bc);
+                }
+            } else if (szn == Season::SUMMER || (!isSeason && hr >= 16.5f && hr < 19.0f)) {
+                for (int i = 0; i < 3; ++i) {
+                    int bx = (static_cast<int>(i * 96 + t * 2.0f)) % (w + 20) - 10;
+                    int by = 56 + i * 18 + static_cast<int>(4.0f * std::sin(t * 0.25f + i));
+                    g.px(bx - 4, by - 2, kMidnight); g.px(bx - 2, by - 1, kMidnight); g.px(bx, by, kMidnight);
+                    g.px(bx + 2, by - 1, kMidnight); g.px(bx + 4, by - 2, kMidnight);
+                }
+            } else if (szn == Season::MONSOON) {
+                // Crisp slanted raindrops + puddle ripples
+                for (int i = 0; i < 42; ++i) {
+                    int rx = (static_cast<int>(i * 29 + t * 5)) % w;
+                    int ry = (static_cast<int>(i * 43 + t * 9)) % h;
+                    for (int k = 0; k < 6; ++k) g.pxA(rx - k / 2, ry + k, rgb565(184, 232, 248), 180);
+                }
+                for (int i = 0; i < 4; ++i) {
+                    int rpx = 104 + i * 54;
+                    int rw = 6 + static_cast<int>((t + i * 7) % 12U);
+                    g.strokeRoundRect(rpx - rw / 2, 212 + (i % 2) * 10, rw, 3, 1, kCyan, 120);
+                }
+            } else if (szn == Season::AUTUMN) {
+                for (int i = 0; i < 18; ++i) {
+                    int lx = (static_cast<int>(i * 41 + t * 1.9f + 10 * std::sin(t * 0.14f + i))) % (w + 12) - 6;
+                    int ly = (static_cast<int>(i * 31 + t * (1 + i % 2))) % h;
+                    uint16_t lc = (i % 3 == 0) ? rgb565(232, 92, 48) : ((i % 2 == 0) ? rgb565(252, 164, 52) : rgb565(184, 56, 48));
+                    g.fillRoundRect(lx, ly, 6, 4, 2, lc, 225);
+                }
+            } else if (szn == Season::PRE_WINTER) {
+                // Drifting cool translucent mist bands across hills
+                for (int m = 0; m < 3; ++m) {
+                    int mx = (static_cast<int>(m * 118 + t * (0.9f + m * 0.3f))) % (w + 90) - 45;
+                    g.fillRoundRect(mx, 164 + m * 16, 124, 14, 7, kPearl, 72);
+                }
+                for (int i = 0; i < 6; ++i) {
+                    int lx = (static_cast<int>(i * 59 + t * 2.2f)) % w;
+                    int ly = (static_cast<int>(i * 37 + t * 1.4f)) % h;
+                    g.fillRoundRect(lx, ly, 5, 3, 1, rgb565(168, 128, 92), 195);
+                }
+            } else if (szn == Season::WINTER) {
+                for (int i = 0; i < 32; ++i) {
+                    int sx = (static_cast<int>(i * 31 + 6 * std::sin(t * 0.1f + i))) % w;
+                    int sy = (static_cast<int>(i * 23 + t * (1 + i % 2))) % h;
+                    g.fillCircle(sx, sy, (i % 5 == 0) ? 2 : 1, kPearl, 220);
+                }
             }
-        } else if (isSeason && szn == Season::WINTER) {
-            for (int i = 0; i < 28; ++i) {
-                int sx = (static_cast<int>(i * 31 + 6 * std::sin(t * 0.1f + i))) % w;
-                int sy = (static_cast<int>(i * 23 + t * (1 + i % 2))) % h;
-                g.fillCircle(sx, sy, (i % 5 == 0) ? 2 : 1, kPearl, 210);
+        } else if (isNight && !isMidnight) {
+            // Evening/Night fireflies drifting over the hills
+            for (int i = 0; i < 10; ++i) {
+                int fx = (static_cast<int>(i * 37 + 12 * std::sin(t * 0.15f + i))) % w;
+                int fy = 172 + (i * 17) % 54;
+                uint8_t a = static_cast<uint8_t>(110 + 135 * std::sin(t * 0.32f + i * 1.5f));
+                g.fillCircle(fx, fy, 2, kAmber, a);
             }
+        } else if (hr >= 5.5f && hr < 11.5f) {
+            // Gentle morning mist band
+            int mx = (static_cast<int>(t * 0.8f)) % (w + 80) - 40;
+            g.fillRoundRect(mx, 180, 140, 12, 6, kPearl, 68);
+        } else if (hr >= 16.5f && hr < 19.0f) {
+            // Evening birds
+            for (int i = 0; i < 3; ++i) {
+                int bx = (static_cast<int>(i * 90 + t * 2.0f)) % (w + 20) - 10;
+                int by = 60 + i * 16 + static_cast<int>(4.0f * std::sin(t * 0.25f + i));
+                g.px(bx - 3, by - 2, kMidnight); g.px(bx - 1, by - 1, kMidnight); g.px(bx, by, kMidnight);
+                g.px(bx + 1, by - 1, kMidnight); g.px(bx + 3, by - 2, kMidnight);
+            }
+        }
+    } else if (wp == Wallpaper::LANTERNS) {
+        // Warm glowing paper sky lanterns rising over a reflective twilight lake
+        for (int y = 0; y < h; ++y) {
+            uint16_t bg = blend565(rgb565(14, 16, 48), rgb565(68, 36, 72), static_cast<uint8_t>((y * 255) / h));
+            g.fillRect(0, y, w, 1, bg);
+        }
+        g.fillRect(0, 188, w, h - 188, rgb565(16, 22, 52));
+        for (int i = 0; i < 12; ++i) {
+            int lx = (i * 53 + 18 + static_cast<int>(6.0f * std::sin(t * 0.1f + i))) % (w - 20) + 10;
+            int ly = 186 - (static_cast<int>(t * (1.2f + (i % 3) * 0.45f) + i * 27) % 210);
+            int sz = (i % 3 == 0) ? 9 : 6;
+            g.fillCircle(lx, ly, sz + 8, kAmber, 48);
+            g.fillRoundRect(lx - sz / 2, ly - sz, sz, sz + 4, 2, rgb565(255, 198, 92));
+            g.fillCircle(lx, ly - sz / 2, 2, kPearl, 210);
+            if (ly > 90) g.fillRoundRect(lx - sz / 2, 192 + (186 - ly) / 3, sz, 2, 1, kAmber, 95);
+        }
+    } else if (wp == Wallpaper::BUBBLES) {
+        // Translucent iridescent rising bubbles over a dreamy plum-teal gradient
+        for (int y = 0; y < h; ++y) {
+            uint16_t bg = blend565(rgb565(24, 16, 56), rgb565(20, 74, 98), static_cast<uint8_t>((y * 255) / h));
+            g.fillRect(0, y, w, 1, bg);
+        }
+        for (int i = 0; i < 14; ++i) {
+            int r = 7 + (i % 4) * 5;
+            int bx = (i * 47 + 20 + static_cast<int>(9.0f * std::sin(t * 0.12f + i))) % (w - 16) + 8;
+            int by = h + 16 - (static_cast<int>(t * (1.4f + (i % 3) * 0.5f) + i * 31) % (h + 36));
+            uint16_t bc = (i % 3 == 0) ? kCyan : ((i % 2 == 0) ? kRose : kViolet);
+            g.fillCircle(bx, by, r, bc, 42);
+            g.strokeRoundRect(bx - r, by - r, r * 2, r * 2, r, bc, 185);
+            g.fillCircle(bx - r / 3, by - r / 3, std::max(1, r / 4), kPearl, 220);
+        }
+    } else if (wp == Wallpaper::STARWARP) {
+        // Smooth radial depth starfield matched to the user's chosen eye color!
+        uint16_t wc = kCyan;
+        switch (nasha::face_studio::getState().eyeColor) {
+            case 1: wc = kMint; break;
+            case 2: wc = kAmber; break;
+            case 3: wc = kRose; break;
+            case 4: wc = kViolet; break;
+            default: wc = kCyan; break;
+        }
+        g.fillRect(0, 0, w, h, rgb565(6, 6, 18));
+        for (int i = 0; i < 36; ++i) {
+            float ang = i * 0.628318f + (i / 10) * 0.21f;
+            float dist = static_cast<float>((static_cast<int>(t * 4) + i * 19) % 190);
+            int sx = 160 + static_cast<int>(std::cos(ang) * dist);
+            int sy = 120 + static_cast<int>(std::sin(ang) * dist * 0.78f);
+            int px = 160 + static_cast<int>(std::cos(ang) * (dist + 7));
+            int py = 120 + static_cast<int>(std::sin(ang) * (dist + 7) * 0.78f);
+            uint16_t sc = (i % 4 == 0) ? wc : kPearl;
+            g.fillCircle(sx, sy, (dist > 110) ? 2 : 1, sc, static_cast<uint8_t>(std::min(255, 80 + static_cast<int>(dist))));
+            g.pxA(px, py, sc, 150);
         }
     }
 }
@@ -2188,9 +2405,8 @@ static void drawFooter(const Gfx& g, const RuntimeStatus& st, const char* rightT
 // ============================================================
 // Screen Renderers (All 15 Live!)
 // ============================================================
-static uint16_t getCustomEyeColor(FaceExpr expr) {
-    if (expr == FaceExpr::LISTENING) return kMint;
-    if (expr == FaceExpr::THINKING)  return kAmber;
+static uint16_t getCustomEyeColor(FaceExpr /*expr*/) {
+    // Always keep the user's chosen eye color locked & synced across IDLE, LISTENING, THINKING & SPEAKING
     const auto& fs = nasha::face_studio::getState();
     switch (fs.eyeColor) {
         case 1: return kMint;
@@ -2657,46 +2873,49 @@ static void drawWallpapers(const Gfx& g, const RuntimeStatus& st) {
             std::memcpy(g.fb + (y + 52) * g.w + 17, s_wpPrev + y * 128, 128 * sizeof(uint16_t));
         }
     }
-    // Symmetric preview visor halo & eyes centered at x=81 (both eyes cleanly inside halo!)
+    // Symmetric preview visor halo & eyes centered at x=81 (clear room below for active wallpaper name!)
     if (s_cfg.visorHalo) {
-        g.fillRoundRect(30, 72, 102, 54, 16, kMidnight, 145);
-        g.strokeRoundRect(30, 72, 102, 54, 16, kLavender, 90);
+        g.fillRoundRect(32, 66, 98, 52, 16, kMidnight, 145);
+        g.strokeRoundRect(32, 66, 98, 52, 16, kLavender, 90);
     }
     uint16_t pvCol = getCustomEyeColor(FaceExpr::IDLE);
-    g.fillRoundRect(51, 87, 22, 22, 8, pvCol, 230);
-    g.fillRoundRect(89, 87, 22, 22, 8, pvCol, 230);
-    g.fillCircle(57, 93, 2, kPearl, 220);
-    g.fillCircle(95, 93, 2, kPearl, 220);
-    g.textC(81, 138, getWallpaperName(s_cfg.wallpaper), kPearl, 1, 118);
-    static const Wallpaper kWpAll[20] = {
+    g.fillRoundRect(52, 81, 20, 20, 7, pvCol, 230);
+    g.fillRoundRect(90, 81, 20, 20, 7, pvCol, 230);
+    g.fillCircle(58, 87, 2, kPearl, 220);
+    g.fillCircle(96, 87, 2, kPearl, 220);
+    g.textC(81, 142, getWallpaperName(s_cfg.wallpaper), kPearl, 1, 122);
+    static const Wallpaper kWpAll[23] = {
         Wallpaper::LIVE_SKY,  Wallpaper::AUTO_SEASON,
-        Wallpaper::RAIN,      Wallpaper::GALAXY,
-        Wallpaper::STARS,     Wallpaper::HEARTS,
-        Wallpaper::OCEAN,     Wallpaper::FLOWERS,
-        Wallpaper::SNOW,      Wallpaper::WINTER,
-        Wallpaper::SUMMER,    Wallpaper::SPRING,
-        Wallpaper::SUNSET,    Wallpaper::AUTUMN,
-        Wallpaper::AURORA,    Wallpaper::FIREFLIES,
-        Wallpaper::CYBER,     Wallpaper::SAKURA,
-        Wallpaper::NEBULA,    Wallpaper::DEFAULT_LOVEBOT
+        Wallpaper::LANTERNS,  Wallpaper::BUBBLES,
+        Wallpaper::STARWARP,  Wallpaper::RAIN,
+        Wallpaper::GALAXY,    Wallpaper::STARS,
+        Wallpaper::HEARTS,    Wallpaper::OCEAN,
+        Wallpaper::FLOWERS,   Wallpaper::SNOW,
+        Wallpaper::WINTER,    Wallpaper::SUMMER,
+        Wallpaper::SPRING,    Wallpaper::SUNSET,
+        Wallpaper::AUTUMN,    Wallpaper::AURORA,
+        Wallpaper::FIREFLIES, Wallpaper::CYBER,
+        Wallpaper::SAKURA,    Wallpaper::NEBULA,
+        Wallpaper::DEFAULT_LOVEBOT
     };
     int start = s_page * 6;
-    for (int i = 0; i < 6 && (start + i) < 20; ++i) {
+    for (int i = 0; i < 6 && (start + i) < 23; ++i) {
         int x = 160 + (i % 2) * 76, y = 44 + (i / 2) * 38;
         bool sel = (s_cfg.wallpaper == kWpAll[start + i]);
         g.card(x, y, 70, 32, 8, sel);
         g.textC(x + 35, y + 12, getWallpaperName(kWpAll[start + i]), sel ? kCyan : kPearl, 1, 64);
     }
-    char b1[24], b2[24];
+    char b1[24], b2[24], b3[28];
     snprintf(b1, sizeof(b1), "HALO:%s", s_cfg.visorHalo ? "ON" : "OFF");
     if (s_cfg.wallpaper == Wallpaper::AUTO_SEASON) {
         snprintf(b2, sizeof(b2), "SZN:%s", getSeasonName(s_seasonOverride));
     } else {
         snprintf(b2, sizeof(b2), "SPD:%u%%", s_cfg.speedPct);
     }
+    snprintf(b3, sizeof(b3), "%s", getWallpaperName(s_cfg.wallpaper));
     g.card(10, 166, 94, 30, 8, s_cfg.visorHalo); g.textC(57, 177, b1, kPearl, 1, 86);
     g.card(112, 166, 94, 30, 8, s_cfg.wallpaper == Wallpaper::AUTO_SEASON); g.textC(159, 177, b2, kCyan, 1, 86);
-    g.card(214, 166, 96, 30, 8, false); g.textC(262, 177, "SET RAIN", kCyan, 1, 88);
+    g.card(214, 166, 96, 30, 8, true); g.textC(262, 177, b3, kMint, 1, 88);
     drawFooter(g, st, s_cfg.loopAnim ? "LOOP ON" : "LOOP OFF", s_page, 4);
 }
 
@@ -2900,8 +3119,48 @@ static void drawMiniFaceCard(const Gfx& g, int x, int y, int w, int h, uint32_t 
     const auto& fs = nasha::face_studio::getState();
     const uint16_t eyeCol = getCustomEyeColor(FaceExpr::IDLE);
     g.card(x, y, w, h, 14, true);
+    const bool compact = (h <= 64);
     int cx = x + w / 2;
-    int cy = y + h / 2 - 8;
+    int cy = compact ? (y + h / 2 + 5) : (y + h / 2 - 8);
+    if (compact) {
+        // Compact avatar inside Evolution banner — crown/sprout/antenna cleanly INSIDE the card (zero header overlap!)
+        if (s_cfg.visorHalo) {
+            g.fillRoundRect(cx - 28, cy - 16, 56, 32, 10, kMidnight, 185);
+            g.strokeRoundRect(cx - 28, cy - 16, 56, 32, 10, eyeCol, 150);
+        }
+        if (fs.level >= 7) {
+            g.fillRect(cx - 8, y + 6, 16, 4, kAmber);
+            g.fillCircle(cx - 7, y + 5, 2, kAmber);
+            g.fillCircle(cx, y + 4, 2, kAmber);
+            g.fillCircle(cx + 7, y + 5, 2, kAmber);
+        } else if (fs.level >= 3) {
+            g.fillRect(cx - 1, y + 6, 2, 6, kMint);
+            g.fillCircle(cx - 4, y + 5, 3, kMint);
+            g.fillCircle(cx + 4, y + 5, 3, kMint);
+        } else {
+            g.fillRect(cx - 1, y + 6, 2, 6, kLavender);
+            g.fillCircle(cx, y + 5, 2, eyeCol);
+        }
+        if (fs.eyeStyle == 2) {
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    g.fillRect(cx - 18 + c * 4, cy - 7 + r * 4, 3, 3, eyeCol);
+                    g.fillRect(cx + 7 + c * 4, cy - 7 + r * 4, 3, 3, eyeCol);
+                }
+            }
+        } else if (fs.eyeStyle == 3) {
+            g.fillRoundRect(cx - 20, cy - 5, 16, 8, 4, eyeCol);
+            g.fillRoundRect(cx + 4, cy - 5, 16, 8, 4, eyeCol);
+        } else {
+            int rad = (fs.eyeStyle == 1) ? 7 : 5;
+            g.fillRoundRect(cx - 20, cy - 9, 14, 14, rad, eyeCol);
+            g.fillRoundRect(cx + 6, cy - 9, 14, 14, rad, eyeCol);
+            g.fillCircle(cx - 15, cy - 4, 2, kPearl, 230);
+            g.fillCircle(cx + 11, cy - 4, 2, kPearl, 230);
+        }
+        for (int i = -5; i <= 5; ++i) g.fillCircle(cx + i, cy + 9 - (i * i) / 10, 1, eyeCol, 220);
+        return;
+    }
     if (s_cfg.visorHalo) {
         g.fillRoundRect(cx - 44, cy - 26, 88, 52, 16, kMidnight, 185);
         g.strokeRoundRect(cx - 44, cy - 26, 88, 52, 16, eyeCol, 150);

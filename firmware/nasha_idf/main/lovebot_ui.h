@@ -45,15 +45,20 @@ enum class Wallpaper : uint8_t {
     SD_PHOTO,
     SD_GIF,
     LIVE_SKY,
-    AUTO_SEASON
+    AUTO_SEASON,
+    LANTERNS,
+    BUBBLES,
+    STARWARP
 };
 
 enum class Season : uint8_t {
     AUTO = 0,
     SPRING = 1,
     SUMMER = 2,
-    AUTUMN = 3,
-    WINTER = 4
+    MONSOON = 3,
+    AUTUMN = 4,
+    PRE_WINTER = 5,
+    WINTER = 6
 };
 
 enum class FaceExpr : uint8_t {

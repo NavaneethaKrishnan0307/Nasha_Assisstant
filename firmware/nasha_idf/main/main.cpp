@@ -423,7 +423,9 @@ static void handleSerialLine(const std::string& rawLine) {
         S s = S::AUTO;
         if (arg == "spring") s = S::SPRING;
         else if (arg == "summer") s = S::SUMMER;
+        else if (arg == "monsoon" || arg == "rain") s = S::MONSOON;
         else if (arg == "autumn" || arg == "fall") s = S::AUTUMN;
+        else if (arg == "prewinter" || arg == "pre_winter" || arg == "pre-winter") s = S::PRE_WINTER;
         else if (arg == "winter") s = S::WINTER;
         nasha::ui::setSeasonOverride(s);
         nasha::ui::setWallpaper(nasha::ui::Wallpaper::AUTO_SEASON);
