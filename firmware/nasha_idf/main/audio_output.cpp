@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include <cmath>
 #include <cstring>
 
@@ -22,16 +23,69 @@ static constexpr size_t kLanPrebufferBytes     = 19200;       // 0.4 s fast star
 static constexpr size_t kRemoteTtsPrebufBytes  = 96000;       // 2.0 s cushion for remote HTTPS TTS downloads over hotspots
 static constexpr size_t kFullUtterCapBytes     = 576000;      // 12.0 s full-utterance buffer for remote WSS (zero stops!)
 static constexpr size_t kTtsRebufferBytes      = 24000;       // 0.5 s re-prebuffer after true DMA-grace underrun
-static constexpr size_t kMusicLanPrebufBytes     = 21600;       // 0.45 s zero-break multi-device cushion for LAN UDP
-static constexpr size_t kMusicLanWarmResumeBytes = 15360;       // 0.32 s smooth resume for LAN UDP
-static constexpr size_t kMusicWssPrebufBytes     = 480000;      // 10.0 s cushion in 2 MB PSRAM (absorbs 5-9 s cellular stalls cleanly!)
-static constexpr size_t kMusicWssWarmResumeBytes = 480000;      // 10.0 s warm resume cushion for remote WSS only
-static constexpr int64_t kUnderrunGraceMs      = 150;         // DMA still holds 213 ms; ignore brief ring-empty dips
 static constexpr int64_t kDmaTailDrainMs       = 220;         // Wait for 10x512 I2S DMA tail to drain before marking TTS done
-static constexpr uint32_t kSilentWssFlushCount = 15;          // ~3.0 s sustained silence @ 200 ms packets before flushing (keeps quiet song breaks intact!)
-static constexpr uint32_t kSilentUdpFlushCount = 35;          // ~0.70 s sustained silence @ 20 ms packets (keeps quiet vocal pauses intact!)
 static constexpr size_t kFadeInSamples         = 96;          // 4 ms pop-free start ramp @ 24 kHz
 static constexpr size_t kFadeOutSamples        = 96;          // 4 ms pop-free stop/tail ramp @ 24 kHz
+
+// Runtime-adjustable tuning (loaded from NVS "nasha_tune" at boot; exact 7ed4a25 defaults).
+static const char* kTuneNvsNs = "nasha_tune";
+static AudioTuning s_tuning;
+static volatile size_t   s_cfgMusicLanPrebufBytes     = 21600;   // 450 ms @ 24 kHz mono s16le
+static volatile size_t   s_cfgMusicLanWarmResumeBytes = 15360;   // 320 ms
+static volatile size_t   s_cfgMusicWssPrebufBytes     = 480000;  // 10.0 s
+static volatile size_t   s_cfgMusicWssWarmResumeBytes = 480000;  // 10.0 s
+static volatile int64_t  s_cfgUnderrunGraceMs         = 150;
+static volatile uint32_t s_cfgSilentUdpFlushCount     = 35;      // 700 ms @ 20 ms chunks
+static volatile uint32_t s_cfgSilentWssFlushCount     = 15;      // 3.0 s @ 200 ms chunks
+
+static inline uint32_t clampU32(uint32_t v, uint32_t lo, uint32_t hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static void applyTuningDerived(const AudioTuning& t) {
+    // 24 kHz * 2 bytes/sample = 48 bytes per ms (always even-aligned).
+    s_cfgMusicLanPrebufBytes     = (static_cast<size_t>(t.musicLanPrebufMs) * 48U) & ~1U;
+    s_cfgMusicLanWarmResumeBytes = (static_cast<size_t>(t.musicLanWarmResumeMs) * 48U) & ~1U;
+    size_t wssBytes = (static_cast<size_t>(t.musicWssPrebufMs) * 48U) & ~1U;
+    if (wssBytes > kRingCapacityBytes / 2U) wssBytes = kRingCapacityBytes / 2U;
+    s_cfgMusicWssPrebufBytes     = wssBytes;
+    s_cfgMusicWssWarmResumeBytes = wssBytes;
+    s_cfgUnderrunGraceMs         = static_cast<int64_t>(t.underrunGraceMs);
+    uint32_t udpChunks = (t.silentUdpFlushMs + 10U) / 20U;
+    s_cfgSilentUdpFlushCount     = clampU32(udpChunks, 5U, 150U);
+    uint32_t wssChunks = (t.silentWssFlushMs + 100U) / 200U;
+    s_cfgSilentWssFlushCount     = clampU32(wssChunks, 3U, 40U);
+}
+
+static void loadTuningFromNvs() {
+    AudioTuning t;
+    nvs_handle_t h;
+    if (nvs_open(kTuneNvsNs, NVS_READONLY, &h) == ESP_OK) {
+        uint32_t val = 0;
+        if (nvs_get_u32(h, "lan_pre", &val) == ESP_OK) t.musicLanPrebufMs = clampU32(val, 100U, 1200U);
+        if (nvs_get_u32(h, "lan_warm", &val) == ESP_OK) t.musicLanWarmResumeMs = clampU32(val, 80U, 800U);
+        if (nvs_get_u32(h, "ur_grace", &val) == ESP_OK) t.underrunGraceMs = clampU32(val, 50U, 400U);
+        if (nvs_get_u32(h, "udp_sil", &val) == ESP_OK) t.silentUdpFlushMs = clampU32(val, 200U, 2000U);
+        if (nvs_get_u32(h, "wss_pre", &val) == ESP_OK) t.musicWssPrebufMs = clampU32(val, 2000U, 15000U);
+        if (nvs_get_u32(h, "wss_sil", &val) == ESP_OK) t.silentWssFlushMs = clampU32(val, 1000U, 6000U);
+        if (nvs_get_u32(h, "udp_rbuf", &val) == ESP_OK) t.udpRcvBufKb = clampU32(val, 32U, 96U);
+        if (nvs_get_u32(h, "idle_to", &val) == ESP_OK) t.streamIdleTimeoutMs = clampU32(val, 2000U, 8000U);
+        if (nvs_get_u32(h, "vol_pct", &val) == ESP_OK) t.volumePct = clampU32(val, 0U, 100U);
+        nvs_close(h);
+    }
+    s_tuning = t;
+    applyTuningDerived(t);
+    setVolume(static_cast<float>(t.volumePct) / 100.0f);
+    ESP_LOGI(TAG, "Loaded audio tuning: lanPre=%lums warm=%lums ur=%lums udpSil=%lums wssPre=%lums rbuf=%luKB idle=%lums vol=%lu%%",
+             static_cast<unsigned long>(t.musicLanPrebufMs),
+             static_cast<unsigned long>(t.musicLanWarmResumeMs),
+             static_cast<unsigned long>(t.underrunGraceMs),
+             static_cast<unsigned long>(t.silentUdpFlushMs),
+             static_cast<unsigned long>(t.musicWssPrebufMs),
+             static_cast<unsigned long>(t.udpRcvBufKb),
+             static_cast<unsigned long>(t.streamIdleTimeoutMs),
+             static_cast<unsigned long>(t.volumePct));
+}
 
 static i2s_chan_handle_t s_txChan = nullptr;
 static uint8_t* s_ringBuf = nullptr;
@@ -236,11 +290,11 @@ static void playbackTask(void*) {
                     int64_t nowMs = esp_timer_get_time() / 1000LL;
                     if (s_emptySinceMs == 0) {
                         s_emptySinceMs = nowMs;
-                    } else if (nowMs - s_emptySinceMs >= kUnderrunGraceMs) {
+                    } else if (nowMs - s_emptySinceMs >= s_cfgUnderrunGraceMs) {
                         s_emptySinceMs = 0;
                         s_underrunCount = s_underrunCount + 1;
-                        size_t target = s_musicIsLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes;
-                        ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering %.1f s (%s) for smooth playback",
+                        size_t target = s_musicIsLanUdp ? s_cfgMusicLanPrebufBytes : s_cfgMusicWssPrebufBytes;
+                        ESP_LOGW(TAG, "Music buffer underrun #%lu — rebuffering %.2f s (%s) for smooth playback",
                                  static_cast<unsigned long>(s_underrunCount),
                                  static_cast<double>(target) / 48000.0,
                                  s_musicIsLanUdp ? "LAN UDP" : "WSS");
@@ -251,7 +305,7 @@ static void playbackTask(void*) {
                     int64_t nowMs = esp_timer_get_time() / 1000LL;
                     if (s_emptySinceMs == 0) {
                         s_emptySinceMs = nowMs;
-                    } else if (nowMs - s_emptySinceMs >= kUnderrunGraceMs) {
+                    } else if (nowMs - s_emptySinceMs >= s_cfgUnderrunGraceMs) {
                         s_emptySinceMs = 0;
                         s_underrunCount = s_underrunCount + 1;
                         s_ttsUtterUnderruns = s_ttsUtterUnderruns + 1;
@@ -308,6 +362,8 @@ static void playbackTask(void*) {
 
 esp_err_t init() {
     if (s_txChan) return ESP_OK;
+
+    loadTuningFromNvs();
 
     if (!s_ringMtx) {
         s_ringMtx = xSemaphoreCreateMutex();
@@ -592,7 +648,7 @@ void startMusicStream(bool isLanUdp) {
     s_musicIsLanUdp = isLanUdp;
     s_musicPaused = false;
     s_consecutiveSilentChunks = 0;
-    s_prebufferTarget = isLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes;
+    s_prebufferTarget = isLanUdp ? s_cfgMusicLanPrebufBytes : s_cfgMusicWssPrebufBytes;
     s_streaming = true;
 }
 
@@ -603,8 +659,8 @@ void pushMusicPcm24k(const uint8_t* pcm24k, size_t len, bool isNonSilent, bool i
 
     if (!isNonSilent) {
         // Exact Mobile-2 receiver behavior: never push silent music chunks into the ring buffer.
-        // After ~300 ms of silence, flush immediately so pausing/stopping stops sound right away.
-        uint32_t threshold = isLanUdp ? kSilentUdpFlushCount : kSilentWssFlushCount;
+        // After sustained silence, flush immediately so pausing/stopping stops sound promptly.
+        uint32_t threshold = isLanUdp ? s_cfgSilentUdpFlushCount : s_cfgSilentWssFlushCount;
         uint32_t streak = s_consecutiveSilentChunks + 1;
         s_consecutiveSilentChunks = streak;
         if (streak >= threshold && !s_musicPaused) {
@@ -620,8 +676,8 @@ void pushMusicPcm24k(const uint8_t* pcm24k, size_t len, bool isNonSilent, bool i
         s_musicIsLanUdp = isLanUdp;
         s_musicPaused = false;
         s_prebufferTarget = isLanUdp
-            ? (warmResume ? kMusicLanWarmResumeBytes : kMusicLanPrebufBytes)
-            : (warmResume ? kMusicWssWarmResumeBytes : kMusicWssPrebufBytes);
+            ? (warmResume ? s_cfgMusicLanWarmResumeBytes : s_cfgMusicLanPrebufBytes)
+            : (warmResume ? s_cfgMusicWssWarmResumeBytes : s_cfgMusicWssPrebufBytes);
         s_prebuffering = true;
         s_streaming = true;
         if (warmResume) {
@@ -650,7 +706,7 @@ void pauseMusicStream() {
         s_tail = 0;
         s_count = 0;
         s_prebuffering = true;
-        s_prebufferTarget = s_musicIsLanUdp ? kMusicLanWarmResumeBytes : kMusicWssWarmResumeBytes;
+        s_prebufferTarget = s_musicIsLanUdp ? s_cfgMusicLanWarmResumeBytes : s_cfgMusicWssWarmResumeBytes;
         s_emptySinceMs = 0;
         xSemaphoreGive(s_ringMtx);
     }
@@ -913,6 +969,57 @@ bool isChimePlaying() {
 uint32_t getPacketsReceived() { return s_packetsRx; }
 uint32_t getPacketsDropped() { return s_packetsDropped; }
 uint32_t getUnderrunCount() { return s_underrunCount; }
+
+AudioTuning getTuning() {
+    AudioTuning copy = s_tuning;
+    copy.volumePct = static_cast<uint32_t>(s_volume * 100.0f + 0.5f);
+    return copy;
+}
+
+void setTuning(const AudioTuning& raw, bool persistNvs) {
+    AudioTuning t;
+    t.musicLanPrebufMs     = clampU32(raw.musicLanPrebufMs, 100U, 1200U);
+    t.musicLanWarmResumeMs = clampU32(raw.musicLanWarmResumeMs, 80U, 800U);
+    t.underrunGraceMs      = clampU32(raw.underrunGraceMs, 50U, 400U);
+    t.silentUdpFlushMs     = clampU32(raw.silentUdpFlushMs, 200U, 2000U);
+    t.musicWssPrebufMs     = clampU32(raw.musicWssPrebufMs, 2000U, 15000U);
+    t.silentWssFlushMs     = clampU32(raw.silentWssFlushMs, 1000U, 6000U);
+    t.udpRcvBufKb          = clampU32(raw.udpRcvBufKb, 32U, 96U);
+    t.streamIdleTimeoutMs  = clampU32(raw.streamIdleTimeoutMs, 2000U, 8000U);
+    t.volumePct            = clampU32(raw.volumePct, 0U, 100U);
+
+    s_tuning = t;
+    applyTuningDerived(t);
+    setVolume(static_cast<float>(t.volumePct) / 100.0f);
+
+    if (persistNvs) {
+        nvs_handle_t h;
+        if (nvs_open(kTuneNvsNs, NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_u32(h, "lan_pre", t.musicLanPrebufMs);
+            nvs_set_u32(h, "lan_warm", t.musicLanWarmResumeMs);
+            nvs_set_u32(h, "ur_grace", t.underrunGraceMs);
+            nvs_set_u32(h, "udp_sil", t.silentUdpFlushMs);
+            nvs_set_u32(h, "wss_pre", t.musicWssPrebufMs);
+            nvs_set_u32(h, "wss_sil", t.silentWssFlushMs);
+            nvs_set_u32(h, "udp_rbuf", t.udpRcvBufKb);
+            nvs_set_u32(h, "idle_to", t.streamIdleTimeoutMs);
+            nvs_set_u32(h, "vol_pct", t.volumePct);
+            nvs_commit(h);
+            nvs_close(h);
+        }
+    }
+    ESP_LOGI(TAG, "Applied audio tuning (nvs=%d): lanPre=%lums warm=%lums ur=%lums udpSil=%lums wssPre=%lums rbuf=%luKB idle=%lums vol=%lu%%",
+             persistNvs ? 1 : 0,
+             static_cast<unsigned long>(t.musicLanPrebufMs),
+             static_cast<unsigned long>(t.musicLanWarmResumeMs),
+             static_cast<unsigned long>(t.underrunGraceMs),
+             static_cast<unsigned long>(t.silentUdpFlushMs),
+             static_cast<unsigned long>(t.musicWssPrebufMs),
+             static_cast<unsigned long>(t.udpRcvBufKb),
+             static_cast<unsigned long>(t.streamIdleTimeoutMs),
+             static_cast<unsigned long>(t.volumePct));
+}
+
 void setReferenceCallback(ReferenceCallback cb) { s_refCb = cb; }
 
 }  // namespace nasha::audio_out

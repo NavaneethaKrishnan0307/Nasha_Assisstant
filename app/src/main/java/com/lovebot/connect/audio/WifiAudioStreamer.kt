@@ -273,8 +273,9 @@ class WifiAudioStreamer(
 
                     // Split payloads >1280 B so UDP packets never fragment or exceed ESP32's 4096 B buffer
                     // (critical when hot-swapping mid-song from 200 ms Cloudflare Relay to Local Wi-Fi UDP).
+                    val lanCfg = AudioTuningStore.current().lan
                     val frameAlign = (chunk.channels * 2).coerceAtLeast(2)
-                    val maxSubBytes = (1280 / frameAlign) * frameAlign
+                    val maxSubBytes = (lanCfg.maxUdpPayloadBytes.coerceIn(512, 1400) / frameAlign) * frameAlign
                     val totalBytes = chunk.pcmBytes.size
                     val baseRelTs = (chunk.timestampMs - streamStartTimeMs).coerceAtLeast(0L)
                     var offset = 0
@@ -317,7 +318,8 @@ class WifiAudioStreamer(
                                 target.needSync = true
                             }
                             if (multiTarget && tIdx < connectedTargets.lastIndex) {
-                                delay(1L) // Smooth inter-target pacing prevents hotspot AP burst drops
+                                val paceMs = lanCfg.interTargetPacingMs.coerceIn(0, 5).toLong()
+                                if (paceMs > 0L) delay(paceMs) // Runtime-tuned gap between devices
                             }
                         }
                         if (totalBytes == 0) break
@@ -332,7 +334,7 @@ class WifiAudioStreamer(
                         }
                     } else {
                         consecutiveSendErrors++
-                        if (consecutiveSendErrors >= 10) {
+                        if (consecutiveSendErrors >= lanCfg.reconnectErrorThreshold.coerceIn(3, 20)) {
                             connected = false
                             targets.forEach { it.connected = false; it.needSync = true }
                             latestWifiStatus = WifiConnectionStatus.RECONNECTING
@@ -374,7 +376,7 @@ class WifiAudioStreamer(
         monitorJob = scope.launch(Dispatchers.IO) {
             try {
                 while (isActive && active.get()) {
-                    delay(1200L)
+                    delay(AudioTuningStore.current().lan.statusPollIntervalMs.coerceIn(500, 3000).toLong())
                     if (!active.get()) break
                     var status: LoveBotAudioOutputStatus? = null
                     for (target in targets) {

@@ -150,6 +150,9 @@ fun LoveBotApp() {
     var showVoiceAssistant by remember {
         mutableStateOf(false)
     }
+    var showAudioTuner by remember {
+        mutableStateOf(false)
+    }
     var showNotificationsSheet by remember {
         mutableStateOf(false)
     }
@@ -354,6 +357,14 @@ fun LoveBotApp() {
                 isDarkMode = isDarkMode,
                 onBackClick = {
                     showYouTubeStreamScreen = false
+                }
+            )
+        }
+        else if (showAudioTuner) {
+            AudioTunerScreen(
+                isDarkMode = isDarkMode,
+                onBackClick = {
+                    showAudioTuner = false
                 }
             )
         }
@@ -769,6 +780,30 @@ fun LoveBotApp() {
                     ) {
                         showYouTubeStreamScreen = true
                     }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    FeatureCard(
+                        title = "Audio Tuner",
+                        icon = {
+                            Icon(
+                                Icons.Filled.Tune,
+                                contentDescription = "Audio Tuner",
+                                tint = if (isDarkMode) Color(0xFF1DB954) else Color(0xFF1B8A50)
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        isDarkMode = isDarkMode
+                    ) {
+                        showAudioTuner = true
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))

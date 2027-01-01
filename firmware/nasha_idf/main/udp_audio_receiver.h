@@ -24,5 +24,6 @@ esp_err_t start(uint16_t port = 8888);
 void stop();
 Stats getStats();
 void clearBuffer();
+void applyTuning(uint32_t rcvBufKb, uint32_t streamTimeoutMs);
 
 }  // namespace nasha::udp_audio

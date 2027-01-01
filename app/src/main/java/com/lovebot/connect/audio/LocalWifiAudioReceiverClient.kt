@@ -99,17 +99,60 @@ class LocalWifiAudioReceiverClient(
     @Volatile
     private var lastChunkSilent: Boolean = false
 
+    @Volatile
+    private var activeSink: ReceiverPcmSink? = null
+
+    @Volatile
+    private var cfgPrebufferChunks: Int = 8
+
+    @Volatile
+    private var cfgPollTimeoutMs: Long = 200L
+
+    @Volatile
+    private var cfgSilentFlushChunks: Int = SILENT_CHUNKS_TO_REPORT
+
+    @Volatile
+    private var cfgIdleTimeoutMs: Long = 4000L
+
+    @Volatile
+    private var cfgCacheLocalIp: Boolean = true
+
+    fun applyLiveTuning(
+        phone: PhoneReceiverProfile,
+        lan: LanStreamProfile
+    ) {
+        cfgPrebufferChunks = phone.prebufferChunks.coerceIn(2, 20)
+        cfgPollTimeoutMs = phone.pollTimeoutMs.toLong().coerceIn(80L, 500L)
+        cfgSilentFlushChunks = ((phone.silentFlushMs + 10) / 20).coerceIn(10, 100)
+        cfgIdleTimeoutMs = lan.streamIdleTimeoutMs.toLong().coerceIn(2000L, 8000L)
+        cfgCacheLocalIp = phone.cacheLocalIp
+        (activeSink as? AndroidAudioTrackSink)?.updateBufferMs(phone.bufferMs)
+        try {
+            udpSocket?.receiveBufferSize = lan.phoneSocketRcvBufKb.coerceIn(64, 512) * 1024
+        } catch (_: Exception) {}
+    }
+
     fun startListening(
         scope: CoroutineScope,
         httpPort: Int = DEFAULT_HTTP_PORT,
         udpPort: Int = DEFAULT_UDP_PORT,
-        prebufferChunks: Int = 8,
+        prebufferChunks: Int = AudioTuningStore.activeLanPhoneProfile().prebufferChunks,
         onStateUpdate: (LocalWifiReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 40)
+        val phoneCfg = AudioTuningStore.activeLanPhoneProfile()
+        val lanCfg = AudioTuningStore.current().lan
+        cfgPrebufferChunks = prebufferChunks.coerceIn(2, 20)
+        cfgPollTimeoutMs = phoneCfg.pollTimeoutMs.toLong().coerceIn(80L, 500L)
+        cfgSilentFlushChunks = ((phoneCfg.silentFlushMs + 10) / 20).coerceIn(10, 100)
+        cfgIdleTimeoutMs = lanCfg.streamIdleTimeoutMs.toLong().coerceIn(2000L, 8000L)
+        cfgCacheLocalIp = phoneCfg.cacheLocalIp
+
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = phoneCfg.capacityChunks.coerceIn(12, 80))
         val sink = sinkFactory()
+        (sink as? AndroidAudioTrackSink)?.updateBufferMs(phoneCfg.bufferMs)
+        activeSink = sink
         val prebuffering = AtomicBoolean(true)
 
         active.set(true)
@@ -160,7 +203,7 @@ class LocalWifiAudioReceiverClient(
         val boundUdp = try {
             DatagramSocket(null).apply {
                 reuseAddress = true
-                receiveBufferSize = 262_144 // 256 KB kernel cushion prevents RcvbufErrors on dual-target/BT streams
+                receiveBufferSize = lanCfg.phoneSocketRcvBufKb.coerceIn(64, 512) * 1024 // Runtime-tuned kernel cushion
                 bind(InetSocketAddress(udpPort))
                 soTimeout = 1000
             }.also { udpSocket = it }
@@ -190,10 +233,11 @@ class LocalWifiAudioReceiverClient(
         fun emitState() {
             val hPort = actualHttpPort.get()
             val uPort = actualUdpPort.get()
+            val currentIps = if (cfgCacheLocalIp) ips else detectLocalIpv4Addresses().ifEmpty { ips }
             onStateUpdate(
                 LocalWifiReceiverState(
-                    localIpAddresses = ips,
-                    primaryEndpoint = ips.firstOrNull()?.let { "$it:$hPort" }.orEmpty(),
+                    localIpAddresses = currentIps,
+                    primaryEndpoint = currentIps.firstOrNull()?.let { "$it:$hPort" }.orEmpty(),
                     httpPort = hPort,
                     udpPort = uPort,
                     isListening = active.get(),
@@ -341,7 +385,7 @@ class LocalWifiAudioReceiverClient(
                         emitState()
                     }
 
-                    if (receiving.get() && lastPacketMs > 0L && (System.currentTimeMillis() - lastPacketMs > 4000L)) {
+                    if (receiving.get() && lastPacketMs > 0L && (System.currentTimeMillis() - lastPacketMs > cfgIdleTimeoutMs)) {
                         receiving.set(false)
                         playing.set(false)
                         lastChunkSilent = false
@@ -363,7 +407,7 @@ class LocalWifiAudioReceiverClient(
                     }
 
                     if (prebuffering.get()) {
-                        if (jitterQueue.size() >= prebufferChunks.coerceAtLeast(1)) {
+                        if (jitterQueue.size() >= cfgPrebufferChunks.coerceAtLeast(1)) {
                             prebuffering.set(false)
                         } else {
                             playing.set(false)
@@ -372,7 +416,7 @@ class LocalWifiAudioReceiverClient(
                         }
                     }
 
-                    val chunk = jitterQueue.poll(timeoutMs = 200L)
+                    val chunk = jitterQueue.poll(timeoutMs = cfgPollTimeoutMs)
                     if (chunk != null) {
                         if (chunk.pcmBytes.isNotEmpty()) {
                             lastChunkSilent = chunk.isSilent
@@ -384,14 +428,15 @@ class LocalWifiAudioReceiverClient(
                                 // AudioPlaybackCapture and Mobile 1 is sending silence.
                                 playing.set(false)
                                 consecutiveSilentChunks++
-                                if (consecutiveSilentChunks == SILENT_CHUNKS_TO_REPORT) {
-                                    // ~300 ms of silence = source stopped/paused:
+                                val flushLimit = cfgSilentFlushChunks
+                                if (consecutiveSilentChunks == flushLimit) {
+                                    // Sustained silence = source stopped/paused:
                                     // flush buffered audio so the stop is prompt.
                                     sink.flushSilence()
                                     jitterQueue.clear()
                                     prebuffering.set(true)
                                 }
-                                if (consecutiveSilentChunks >= SILENT_CHUNKS_TO_REPORT && latestStatus != ReceiverStatus.CONNECTED_BUFFERING) {
+                                if (consecutiveSilentChunks >= flushLimit && latestStatus != ReceiverStatus.CONNECTED_BUFFERING) {
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                                     latestMessage = "Receiving silent PCM from Mobile 1 — the source app (e.g. Spotify) may block audio capture. Try a local/downloaded song in a capturable player."
                                     emitState()
@@ -655,12 +700,23 @@ object LocalWifiPhoneReceiverManager {
         }
     }
 
-    fun startListening() {
+    fun startListening(context: android.content.Context? = null) {
+        if (context != null) {
+            AudioTuningStore.ensureLoaded(context)
+        }
         activeClient?.stopListening()
         val client = LocalWifiAudioReceiverClient().also { activeClient = it }
         client.startListening(scope = scope) { nextState ->
             _state.value = nextState
         }
+    }
+
+    fun applyLiveTuning(context: android.content.Context) {
+        AudioTuningStore.ensureLoaded(context)
+        activeClient?.applyLiveTuning(
+            phone = AudioTuningStore.activeLanPhoneProfile(),
+            lan = AudioTuningStore.current().lan
+        )
     }
 
     fun stopListening() {

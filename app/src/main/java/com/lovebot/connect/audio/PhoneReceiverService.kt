@@ -61,7 +61,7 @@ class PhoneReceiverService : Service() {
                     AudioTransportMode.CLOUDFLARE_RELAY ->
                         CloudflarePhoneReceiverManager.startListening(this)
                     AudioTransportMode.LOCAL_WIFI_UDP ->
-                        LocalWifiPhoneReceiverManager.startListening()
+                        LocalWifiPhoneReceiverManager.startListening(this)
                 }
                 return START_NOT_STICKY
             }
@@ -187,7 +187,7 @@ class PhoneReceiverService : Service() {
                     AudioTransportMode.CLOUDFLARE_RELAY ->
                         CloudflarePhoneReceiverManager.startListening(context)
                     AudioTransportMode.LOCAL_WIFI_UDP ->
-                        LocalWifiPhoneReceiverManager.startListening()
+                        LocalWifiPhoneReceiverManager.startListening(context)
                 }
             }
         }

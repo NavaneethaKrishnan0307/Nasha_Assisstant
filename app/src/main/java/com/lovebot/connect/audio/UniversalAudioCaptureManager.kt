@@ -153,6 +153,7 @@ object UniversalAudioCaptureManager {
     }
 
     fun syncPreferencesAndPermissions(context: Context) {
+        AudioTuningStore.ensureLoaded(context)
         val prefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
         val savedHost = prefs.getString(PREF_RECEIVER_TARGETS, null)
             ?.takeIf { it.isNotBlank() }
@@ -831,6 +832,22 @@ object UniversalAudioCaptureManager {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    fun applyTunedPrefs(context: Context) {
+        AudioTuningStore.ensureLoaded(context)
+        val cfg = AudioTuningStore.current()
+        val isCloud = _state.value.transportMode == AudioTransportMode.CLOUDFLARE_RELAY
+        val effRate = if (isCloud) cfg.cloudRelay.sampleRateHz else cfg.lan.sampleRateHz
+        val effPacketMs = cfg.cloudRelay.packetDurationMs
+        context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putInt(PREF_RELAY_SAMPLE_RATE, effRate)
+            .putInt(PREF_PACKET_DURATION_MS, effPacketMs)
+            .putBoolean("lan_audio_v1_24k", true)
+            .putBoolean("relay_audio_v3_16k_200ms", true)
+            .apply()
+        _state.update { it.copy(sampleRateHz = effRate, packetDurationMs = effPacketMs) }
     }
 
     internal fun updateState(transform: (AudioStreamingState) -> AudioStreamingState) {

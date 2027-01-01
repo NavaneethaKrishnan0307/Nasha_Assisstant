@@ -64,7 +64,8 @@ class UniversalAudioCaptureService : Service() {
         }
     )
     private val wifiStreamer = WifiAudioStreamer()
-    private val audioQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 40) // 8.0 s cushion @ 200 ms
+    @Volatile
+    private var audioQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 40) // Runtime-tuned capacity
     private val isCapturing = AtomicBoolean(false)
 
     private var relayClient: CloudflareAudioRelayClient? = null
@@ -323,6 +324,12 @@ class UniversalAudioCaptureService : Service() {
             return
         }
 
+        AudioTuningStore.ensureLoaded(this)
+        val lanTune = AudioTuningStore.current().lan
+        val cloudTune = AudioTuningStore.current().cloudRelay
+        audioQueue = AudioStreamProtocol.BufferedAudioQueue(
+            capacityChunks = lanTune.txQueueCapacityChunks.coerceIn(20, 80)
+        )
         val (record, captureRateHz, captureChannels) = initialized
         audioRecord = record
         audioQueue.clear()
@@ -336,19 +343,23 @@ class UniversalAudioCaptureService : Service() {
         activeDeviceIds = deviceIds
         activeLocalHost = localHost
         activeSampleRateHz = targetSampleRateHz
-        activePacketMs = packetMs
+        activePacketMs = if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
+            cloudTune.packetDurationMs
+        } else {
+            packetMs
+        }
 
         Log.i(
             "UniversalAudioCaptureSvc",
-            "Capture session starting: mode=${transportMode.name} rate=$targetSampleRateHz pktMs=$packetMs cap=${captureRateHz}x$captureChannels dev=$deviceId host=$localHost"
+            "Capture session starting: mode=${transportMode.name} rate=$targetSampleRateHz pktMs=$activePacketMs cap=${captureRateHz}x$captureChannels dev=$deviceId host=$localHost"
         )
         startTransportSender(transportMode)
         registerNetworkAutoSwitchCallback()
 
         val effectiveChunkMs = if (transportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
-            packetMs
+            cloudTune.packetDurationMs
         } else {
-            AudioStreamProtocol.DEFAULT_CHUNK_MS
+            lanTune.chunkDurationMs
         }
 
         captureJob = serviceScope.launch(Dispatchers.IO) {
@@ -443,9 +454,10 @@ class UniversalAudioCaptureService : Service() {
                     if (monoPcm.isEmpty()) continue
 
                     val curChunkMs = if (activeTransportMode == AudioTransportMode.CLOUDFLARE_RELAY) {
-                        activePacketMs.coerceIn(AudioStreamProtocol.MIN_RELAY_PACKET_MS, AudioStreamProtocol.MAX_RELAY_PACKET_MS)
+                        AudioTuningStore.current().cloudRelay.packetDurationMs
+                            .coerceIn(AudioStreamProtocol.MIN_RELAY_PACKET_MS, AudioStreamProtocol.MAX_RELAY_PACKET_MS)
                     } else {
-                        AudioStreamProtocol.DEFAULT_CHUNK_MS
+                        AudioTuningStore.current().lan.chunkDurationMs.coerceIn(10, 40)
                     }
                     val curPacketBytes = ((targetSampleRateHz * curChunkMs) / 1000) * 2
                     accumulator.write(monoPcm)

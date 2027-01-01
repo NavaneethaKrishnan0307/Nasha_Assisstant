@@ -21,7 +21,8 @@ static constexpr uint8_t  kCodecPcmS16Le    = 0;
 static constexpr uint8_t  kFlagNonSilent    = 0x01;
 static constexpr uint8_t  kFlagSyncMarker   = 0x02;
 static constexpr uint32_t kTargetRateHz     = 24000;
-static constexpr int64_t  kStreamTimeoutMs  = 4000; // Matches LocalWifiAudioReceiverClient.kt
+static volatile int64_t   s_streamTimeoutMs = 4000; // Runtime-adjustable (2000..8000 ms)
+static volatile uint32_t  s_rcvBufBytes     = 65536; // Runtime-adjustable (32..96 KB)
 static constexpr size_t   kMaxUdpPacket     = 4096;
 static constexpr size_t   kMaxOutSamples    = 2048;
 
@@ -154,7 +155,10 @@ static void udpReceiverTask(void* param) {
 
     int reuse = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    int rcvBuf = 65536;
+    auto initTune = nasha::audio_out::getTuning();
+    s_rcvBufBytes = initTune.udpRcvBufKb * 1024U;
+    s_streamTimeoutMs = static_cast<int64_t>(initTune.streamIdleTimeoutMs);
+    int rcvBuf = static_cast<int>(s_rcvBufBytes);
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
     struct timeval tv = {};
@@ -190,7 +194,7 @@ static void udpReceiverTask(void* param) {
         int64_t nowMs = esp_timer_get_time() / 1000LL;
 
         if (n <= 0) {
-            if (s_receiving && s_lastPacketMs > 0 && (nowMs - s_lastPacketMs > kStreamTimeoutMs)) {
+            if (s_receiving && s_lastPacketMs > 0 && (nowMs - s_lastPacketMs > s_streamTimeoutMs)) {
                 s_receiving = false;
                 hasLastSeq = false;
                 resetResamplerState();
@@ -329,6 +333,23 @@ void clearBuffer() {
     s_receiving = false;
     nasha::audio_out::endMusicStream();
     nasha::audio_out::cancelAndClear();
+}
+
+void applyTuning(uint32_t rcvBufKb, uint32_t streamTimeoutMs) {
+    if (rcvBufKb < 32U) rcvBufKb = 32U;
+    if (rcvBufKb > 96U) rcvBufKb = 96U;
+    if (streamTimeoutMs < 2000U) streamTimeoutMs = 2000U;
+    if (streamTimeoutMs > 8000U) streamTimeoutMs = 8000U;
+    s_rcvBufBytes = rcvBufKb * 1024U;
+    s_streamTimeoutMs = static_cast<int64_t>(streamTimeoutMs);
+    int sock = s_sock;
+    if (sock >= 0) {
+        int rcvBuf = static_cast<int>(s_rcvBufBytes);
+        setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+    }
+    ESP_LOGI(TAG, "UDP tuning updated live: rcvBuf=%lu KB, idleTimeout=%lu ms",
+             static_cast<unsigned long>(rcvBufKb),
+             static_cast<unsigned long>(streamTimeoutMs));
 }
 
 }  // namespace nasha::udp_audio

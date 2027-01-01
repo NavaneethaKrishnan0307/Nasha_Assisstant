@@ -58,6 +58,23 @@ uint32_t getPacketsReceived();
 uint32_t getPacketsDropped();
 uint32_t getUnderrunCount();
 
+// Runtime-adjustable audio buffering & silence-flush tuning (persisted in NVS "nasha_tune").
+// Defaults match exact tuned 7ed4a25 values.
+struct AudioTuning {
+    uint32_t musicLanPrebufMs = 450;       // 100..1200 ms
+    uint32_t musicLanWarmResumeMs = 320;   // 80..800 ms
+    uint32_t underrunGraceMs = 150;        // 50..400 ms
+    uint32_t silentUdpFlushMs = 700;       // 200..2000 ms (20 ms chunks)
+    uint32_t musicWssPrebufMs = 10000;     // 2000..15000 ms
+    uint32_t silentWssFlushMs = 3000;      // 1000..6000 ms (200 ms chunks)
+    uint32_t udpRcvBufKb = 64;             // 32..96 KB
+    uint32_t streamIdleTimeoutMs = 4000;   // 2000..8000 ms
+    uint32_t volumePct = 85;               // 0..100 %
+};
+
+AudioTuning getTuning();
+void setTuning(const AudioTuning& t, bool persistNvs = true);
+
 // Optional reference tap for Phase 9 AEC (called with played 16-bit mono samples).
 using ReferenceCallback = void(*)(const int16_t* pcm16, size_t samples, uint32_t sampleRateHz);
 void setReferenceCallback(ReferenceCallback cb);

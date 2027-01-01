@@ -74,11 +74,24 @@ interface ReceiverPcmSink {
 }
 
 class AndroidAudioTrackSink(
-    private val bufferMs: Int = 240
+    @Volatile private var bufferMs: Int = 240
 ) : ReceiverPcmSink {
     private var track: AudioTrack? = null
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
+
+    @Synchronized
+    fun updateBufferMs(newBufferMs: Int) {
+        val clamped = newBufferMs.coerceIn(80, 600)
+        if (clamped == bufferMs) return
+        bufferMs = clamped
+        val rate = configuredRate
+        val ch = configuredChannels
+        if (track != null && rate > 0 && ch > 0) {
+            release()
+            configure(rate, ch)
+        }
+    }
 
     @Synchronized
     override fun configure(sampleRateHz: Int, channels: Int) {
@@ -203,6 +216,29 @@ class CloudflareAudioReceiverClient(
     @Volatile
     private var currentChannels: Int = AudioStreamProtocol.DEFAULT_RELAY_CHANNELS
 
+    @Volatile
+    private var activeSink: ReceiverPcmSink? = null
+
+    @Volatile
+    private var cfgPrebufferChunks: Int = 3
+
+    @Volatile
+    private var cfgPollTimeoutMs: Long = 300L
+
+    @Volatile
+    private var cfgSilentFlushChunks: Int = 3
+
+    fun applyLiveTuning(
+        phone: PhoneReceiverProfile,
+        cloud: CloudRelayProfile
+    ) {
+        cfgPrebufferChunks = phone.prebufferChunks.coerceIn(1, 10)
+        cfgPollTimeoutMs = maxOf(phone.pollTimeoutMs, cloud.phonePollTimeoutMs).toLong().coerceIn(120L, 500L)
+        val pktMs = cloud.packetDurationMs.coerceIn(100, 200)
+        cfgSilentFlushChunks = ((phone.silentFlushMs + pktMs / 2) / pktMs).coerceIn(2, 12)
+        (activeSink as? AndroidAudioTrackSink)?.updateBufferMs(phone.bufferMs)
+    }
+
     data class RegistrationResult(
         val deviceId: String,
         val pairingCode: String,
@@ -316,8 +352,27 @@ class CloudflareAudioReceiverClient(
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 64)
+        val phoneCfg = AudioTuningStore.activeCloudPhoneProfile()
+        val cloudCfg = AudioTuningStore.current().cloudRelay
+        val effPrebuf = if (phoneCfg.id == "other_cloud") {
+            cloudCfg.phonePrebufferChunks
+        } else {
+            phoneCfg.prebufferChunks
+        }.coerceIn(1, 10)
+        val effBufferMs = if (phoneCfg.id == "other_cloud") {
+            cloudCfg.phoneBufferMs
+        } else {
+            phoneCfg.bufferMs
+        }.coerceIn(120, 600)
+        cfgPrebufferChunks = effPrebuf
+        cfgPollTimeoutMs = maxOf(phoneCfg.pollTimeoutMs, cloudCfg.phonePollTimeoutMs).toLong().coerceIn(120L, 500L)
+        val pktMs = cloudCfg.packetDurationMs.coerceIn(100, 200)
+        cfgSilentFlushChunks = ((phoneCfg.silentFlushMs + pktMs / 2) / pktMs).coerceIn(2, 12)
+
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = phoneCfg.capacityChunks.coerceIn(12, 80))
         val sink = sinkFactory()
+        (sink as? AndroidAudioTrackSink)?.updateBufferMs(effBufferMs)
+        activeSink = sink
         val cleanBase = normalizeHttpBase(baseUrl)
 
         active.set(true)
@@ -447,7 +502,7 @@ class CloudflareAudioReceiverClient(
                     // Poll timeout must exceed the packet interval (100-200 ms):
                     // the previous 80 ms timeout declared an underrun on almost
                     // every normally-timed packet gap, causing crackle/gaps.
-                    val chunk = jitterQueue.poll(timeoutMs = 300L)
+                    val chunk = jitterQueue.poll(timeoutMs = cfgPollTimeoutMs)
                     if (chunk != null) {
                         if (chunk.pcmBytes.isNotEmpty()) {
                             if (chunk.isSilent) {
@@ -457,7 +512,7 @@ class CloudflareAudioReceiverClient(
                                 // not written to the speaker at all.
                                 playing.set(false)
                                 consecutiveSilentChunks++
-                                if (consecutiveSilentChunks >= 3 && !flushedForSilence) {
+                                if (consecutiveSilentChunks >= cfgSilentFlushChunks && !flushedForSilence) {
                                     flushedForSilence = true
                                     sink.flushSilence()
                                     jitterQueue.clear()
@@ -916,18 +971,37 @@ object CloudflarePhoneReceiverManager {
     }
 
     fun startListening(context: Context) {
+        AudioTuningStore.ensureLoaded(context)
         val (deviceId, deviceToken) = getOrCreateDeviceCredentials(context)
         val endpoint = getRelayEndpoint(context)
         activeClient?.stopListening()
         val client = CloudflareAudioReceiverClient(baseUrl = endpoint).also { activeClient = it }
+        val prebuf = AudioTuningStore.activeCloudPhoneProfile().prebufferChunks.coerceIn(1, 10)
         client.startListening(
             scope = scope,
             deviceId = deviceId,
             deviceToken = deviceToken,
-            deviceName = "LoveBot Phone Receiver"
+            deviceName = "LoveBot Phone Receiver",
+            prebufferChunks = prebuf
         ) { nextState ->
             _state.value = nextState
         }
+    }
+
+    fun applyLiveTuning(context: Context) {
+        AudioTuningStore.ensureLoaded(context)
+        val phoneCfg = AudioTuningStore.activeCloudPhoneProfile()
+        val cloudCfg = AudioTuningStore.current().cloudRelay
+        val effPhone = if (phoneCfg.id == "other_cloud") {
+            phoneCfg.copy(
+                bufferMs = cloudCfg.phoneBufferMs,
+                prebufferChunks = cloudCfg.phonePrebufferChunks,
+                pollTimeoutMs = cloudCfg.phonePollTimeoutMs
+            )
+        } else {
+            phoneCfg
+        }
+        activeClient?.applyLiveTuning(effPhone, cloudCfg)
     }
 
     fun stopListening() {

@@ -212,6 +212,65 @@ static esp_err_t handleAudioStreamStatus(httpd_req_t* req) {
     return err;
 }
 
+static esp_err_t sendTuningJson(httpd_req_t* req) {
+    auto t = nasha::audio_out::getTuning();
+    auto u = nasha::udp_audio::getStats();
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddNumberToObject(root, "musicLanPrebufMs", t.musicLanPrebufMs);
+    cJSON_AddNumberToObject(root, "musicLanWarmResumeMs", t.musicLanWarmResumeMs);
+    cJSON_AddNumberToObject(root, "underrunGraceMs", t.underrunGraceMs);
+    cJSON_AddNumberToObject(root, "silentUdpFlushMs", t.silentUdpFlushMs);
+    cJSON_AddNumberToObject(root, "musicWssPrebufMs", t.musicWssPrebufMs);
+    cJSON_AddNumberToObject(root, "silentWssFlushMs", t.silentWssFlushMs);
+    cJSON_AddNumberToObject(root, "udpRcvBufKb", t.udpRcvBufKb);
+    cJSON_AddNumberToObject(root, "streamIdleTimeoutMs", t.streamIdleTimeoutMs);
+    cJSON_AddNumberToObject(root, "volumePct", t.volumePct);
+    cJSON_AddNumberToObject(root, "underruns", static_cast<double>(u.underruns));
+    cJSON_AddNumberToObject(root, "packetsDropped", static_cast<double>(u.packetsDropped));
+    cJSON_AddNumberToObject(root, "bufferFillPct", static_cast<double>(u.bufferFillPct));
+    char* printed = cJSON_PrintUnformatted(root);
+    esp_err_t err = sendJsonClose(req, printed ? printed : "{\"ok\":true}");
+    if (printed) cJSON_free(printed);
+    cJSON_Delete(root);
+    return err;
+}
+
+static esp_err_t handleAudioTuningGet(httpd_req_t* req) {
+    return sendTuningJson(req);
+}
+
+static esp_err_t handleAudioTuningPost(httpd_req_t* req) {
+    std::string body = readBody(req, 1024);
+    auto t = nasha::audio_out::getTuning();
+    if (!body.empty()) {
+        cJSON* doc = cJSON_Parse(body.c_str());
+        if (!doc) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            return sendJsonClose(req, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
+        }
+        auto readNum = [&](const char* key, uint32_t& out) {
+            if (const cJSON* j = cJSON_GetObjectItem(doc, key); cJSON_IsNumber(j) && j->valuedouble >= 0.0) {
+                out = static_cast<uint32_t>(j->valuedouble + 0.5);
+            }
+        };
+        readNum("musicLanPrebufMs", t.musicLanPrebufMs);
+        readNum("musicLanWarmResumeMs", t.musicLanWarmResumeMs);
+        readNum("underrunGraceMs", t.underrunGraceMs);
+        readNum("silentUdpFlushMs", t.silentUdpFlushMs);
+        readNum("musicWssPrebufMs", t.musicWssPrebufMs);
+        readNum("silentWssFlushMs", t.silentWssFlushMs);
+        readNum("udpRcvBufKb", t.udpRcvBufKb);
+        readNum("streamIdleTimeoutMs", t.streamIdleTimeoutMs);
+        readNum("volumePct", t.volumePct);
+        cJSON_Delete(doc);
+    }
+    nasha::audio_out::setTuning(t, /*persistNvs=*/true);
+    auto applied = nasha::audio_out::getTuning();
+    nasha::udp_audio::applyTuning(applied.udpRcvBufKb, applied.streamIdleTimeoutMs);
+    return sendTuningJson(req);
+}
+
 static esp_err_t handleAudioControl(httpd_req_t* req) {
     std::string body = readBody(req, 1024);
     cJSON* doc = cJSON_Parse(body.c_str());
@@ -841,6 +900,8 @@ esp_err_t startServer() {
         {"/audio/stream/start",  HTTP_POST, handleAudioStreamStart,  nullptr},
         {"/audio/stream/stop",   HTTP_POST, handleAudioStreamStop,   nullptr},
         {"/audio/stream/status", HTTP_GET,  handleAudioStreamStatus, nullptr},
+        {"/audio/tuning",        HTTP_GET,  handleAudioTuningGet,    nullptr},
+        {"/audio/tuning",        HTTP_POST, handleAudioTuningPost,   nullptr},
         {"/audio/tts",           HTTP_POST, handleAudioTts,          nullptr},
         {"/upload",              HTTP_POST, handleAnimUpload,        nullptr},
         {"/upload/abort",        HTTP_POST, handleAnimAbort,         nullptr},
