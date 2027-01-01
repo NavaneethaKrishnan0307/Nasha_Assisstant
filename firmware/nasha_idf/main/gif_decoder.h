@@ -170,7 +170,8 @@ public:
 
 private:
     static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
-        return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+        uint16_t c = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+        return static_cast<uint16_t>((c >> 8) | (c << 8)); // Framebuffer is big-endian RGB565
     }
 
     void skipSubBlocks() {

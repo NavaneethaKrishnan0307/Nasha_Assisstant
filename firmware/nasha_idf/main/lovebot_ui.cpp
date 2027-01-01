@@ -3551,7 +3551,7 @@ static void drawEllipseRingA(const Gfx& g, int cx, int cy, int rx, int ry, uint1
         int px = cx + static_cast<int>(rx * std::cos(ang));
         int py = cy + static_cast<int>(ry * std::sin(ang));
         if (px >= 0 && px < g.w && py >= 26 && py < 154) {
-            g.fb[py * g.w + px] = blend565(g.fb[py * g.w + px], col, a);
+            g.fb[py * g.w + px] = be565(blend565(be565(g.fb[py * g.w + px]), col, a));
         }
     }
 }
@@ -3562,7 +3562,7 @@ static void drawLineA(const Gfx& g, int x0, int y0, int x1, int y1, uint16_t col
     int err = dx + dy;
     for (int step = 0; step < 360; ++step) {
         if (x0 >= 0 && x0 < g.w && y0 >= 26 && y0 < 154) {
-            g.fb[y0 * g.w + x0] = blend565(g.fb[y0 * g.w + x0], col, a);
+            g.fb[y0 * g.w + x0] = be565(blend565(be565(g.fb[y0 * g.w + x0]), col, a));
         }
         if (x0 == x1 && y0 == y1) break;
         int e2 = err * 2;
