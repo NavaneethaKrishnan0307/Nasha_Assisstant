@@ -19,10 +19,12 @@ import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.util.Log
 import androidx.annotation.RequiresApi
@@ -79,6 +81,8 @@ class UniversalAudioCaptureService : Service() {
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     private val networkCheckHandler = Handler(Looper.getMainLooper())
     private var pendingNetworkCheck: Runnable? = null
+    private var txWakeLock: PowerManager.WakeLock? = null
+    private var txWifiLock: WifiManager.WifiLock? = null
 
     @Volatile
     private var activeTransportMode: AudioTransportMode = AudioTransportMode.CLOUDFLARE_RELAY
@@ -353,6 +357,7 @@ class UniversalAudioCaptureService : Service() {
             "UniversalAudioCaptureSvc",
             "Capture session starting: mode=${transportMode.name} rate=$targetSampleRateHz pktMs=$activePacketMs cap=${captureRateHz}x$captureChannels dev=$deviceId host=$localHost"
         )
+        acquireTxLocks()
         startTransportSender(transportMode)
         registerNetworkAutoSwitchCallback()
 
@@ -387,6 +392,7 @@ class UniversalAudioCaptureService : Service() {
             val nashaMusicSessionId = "music-${System.currentTimeMillis()}"
             val silentThresholdChunks = (2500 / effectiveChunkMs).coerceAtLeast(10)
             var silentChunksDuringPlayback = 0
+            var lastUiEmitMs = 0L
 
             try {
                 record.startRecording()
@@ -487,25 +493,29 @@ class UniversalAudioCaptureService : Service() {
                         "Audio playback detected on Android, but captured stream is silent. This app may opt out of AudioPlaybackCapture or play DRM-protected content."
                     } else null
 
-                    UniversalAudioCaptureManager.updateState { cur ->
-                        val status = when {
-                            cur.wifiStatus == WifiConnectionStatus.RECONNECTING -> StreamingStatus.RECONNECTING
-                            showUnsupported -> StreamingStatus.UNSUPPORTED_APP
-                            else -> StreamingStatus.STREAMING
-                        }
-                        cur.copy(
-                            activeSourceApp = sourceLabel,
-                            isExternalPlaybackActive = playbackRunning,
-                            audioLevelNorm = stats.normalizedLevel,
-                            streamingStatus = status,
-                            unsupportedWarning = warningText,
-                            statusMessage = warningText ?: if (cur.wifiStatus == WifiConnectionStatus.CONNECTED) {
-                                val modeTag = if (activeTransportMode == AudioTransportMode.CLOUDFLARE_RELAY) "Cloudflare WSS" else "Local Wi-Fi"
-                                "Streaming $sourceLabel → LoveBot ($modeTag · ${targetSampleRateHz / 1000} kHz)"
-                            } else {
-                                cur.statusMessage
+                    val nowUiMs = System.currentTimeMillis()
+                    if (nowUiMs - lastUiEmitMs >= 100L || showUnsupported) {
+                        lastUiEmitMs = nowUiMs
+                        UniversalAudioCaptureManager.updateState { cur ->
+                            val status = when {
+                                cur.wifiStatus == WifiConnectionStatus.RECONNECTING -> StreamingStatus.RECONNECTING
+                                showUnsupported -> StreamingStatus.UNSUPPORTED_APP
+                                else -> StreamingStatus.STREAMING
                             }
-                        )
+                            cur.copy(
+                                activeSourceApp = sourceLabel,
+                                isExternalPlaybackActive = playbackRunning,
+                                audioLevelNorm = stats.normalizedLevel,
+                                streamingStatus = status,
+                                unsupportedWarning = warningText,
+                                statusMessage = warningText ?: if (cur.wifiStatus == WifiConnectionStatus.CONNECTED) {
+                                    val modeTag = if (activeTransportMode == AudioTransportMode.CLOUDFLARE_RELAY) "Cloudflare WSS" else "Local Wi-Fi"
+                                    "Streaming $sourceLabel → LoveBot ($modeTag · ${targetSampleRateHz / 1000} kHz)"
+                                } else {
+                                    cur.statusMessage
+                                }
+                            )
+                        }
                     }
 
                     audioQueue.offer(
@@ -876,6 +886,41 @@ class UniversalAudioCaptureService : Service() {
         } catch (_: Exception) {
         }
         audioQueue.clear()
+        releaseTxLocks()
+    }
+
+    private fun acquireTxLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && txWakeLock == null) {
+                txWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LoveBotConnect:AudioTx").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) {}
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null && txWifiLock == null) {
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                txWifiLock = wm.createWifiLock(mode, "LoveBotConnect:AudioTxWifi").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseTxLocks() {
+        try { txWakeLock?.release() } catch (_: Exception) {}
+        txWakeLock = null
+        try { txWifiLock?.release() } catch (_: Exception) {}
+        txWifiLock = null
     }
 
     private fun stopAllAndFinish(

@@ -178,6 +178,9 @@ class WifiAudioStreamer(
         }
 
         sendJob = scope.launch(Dispatchers.IO) {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+            } catch (_: Throwable) {}
             var socket: DatagramSocket? = null
             var connected = false
             var consecutiveSendErrors = 0
@@ -319,7 +322,9 @@ class WifiAudioStreamer(
                             }
                             if (multiTarget && tIdx < connectedTargets.lastIndex) {
                                 val paceMs = lanCfg.interTargetPacingMs.coerceIn(0, 5).toLong()
-                                if (paceMs > 0L) delay(paceMs) // Runtime-tuned gap between devices
+                                if (paceMs > 0L) {
+                                    try { Thread.sleep(paceMs) } catch (_: InterruptedException) {}
+                                }
                             }
                         }
                         if (totalBytes == 0) break
