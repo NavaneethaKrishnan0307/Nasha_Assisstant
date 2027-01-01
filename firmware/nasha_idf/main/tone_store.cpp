@@ -219,7 +219,8 @@ static void tonePlayerTask(void*) {
             exists = (stat(path.c_str(), &st) == 0 && st.st_size >= 2);
         }
         if (!exists) {
-            ESP_LOGW(TAG, "Custom tone not found on SD: %s", path.c_str());
+            ESP_LOGW(TAG, "Custom tone not found or SD read failed: %s -> fallback chime", path.c_str());
+            nasha::audio_out::playChime("LoveBot Chime", req.volumePct);
             continue;
         }
 
@@ -240,7 +241,8 @@ static void tonePlayerTask(void*) {
             f = std::fopen(path.c_str(), "rb");
         }
         if (!f) {
-            ESP_LOGW(TAG, "Failed to open SD tone: %s", path.c_str());
+            ESP_LOGW(TAG, "Failed to open SD tone: %s -> fallback chime", path.c_str());
+            nasha::audio_out::playChime("LoveBot Chime", req.volumePct);
             continue;
         }
 
@@ -275,10 +277,15 @@ static void tonePlayerTask(void*) {
         }
         if (!s_cancelPlay) {
             nasha::audio_out::endTonePlayback();
-            ESP_LOGI(TAG, "Played SD custom tone '%s' (%u B, %lu ms, vol=%d%%)",
-                     req.id.c_str(), static_cast<unsigned>(pushed),
-                     static_cast<unsigned long>(bytesToDurationMs(pushed)),
-                     static_cast<int>(nasha::audio_out::getToneVolume() * 100.0f + 0.5f));
+            if (pushed == 0) {
+                ESP_LOGW(TAG, "SD read returned 0 B for '%s' -> fallback chime", req.id.c_str());
+                nasha::audio_out::playChime("LoveBot Chime", req.volumePct);
+            } else {
+                ESP_LOGI(TAG, "Played SD custom tone '%s' (%u B, %lu ms, vol=%d%%)",
+                         req.id.c_str(), static_cast<unsigned>(pushed),
+                         static_cast<unsigned long>(bytesToDurationMs(pushed)),
+                         static_cast<int>(nasha::audio_out::getToneVolume() * 100.0f + 0.5f));
+            }
         } else {
             ESP_LOGI(TAG, "Stopped SD custom tone '%s' at %u B",
                      req.id.c_str(), static_cast<unsigned>(pushed));

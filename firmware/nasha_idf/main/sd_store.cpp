@@ -164,12 +164,12 @@ static esp_err_t tryMountOnce(uint32_t freqKhz) {
 
 esp_err_t retryMount() {
     if (s_mounted) return ESP_OK;
-    static const uint32_t kFreqs[3] = {4000, 1000, 400};
+    static const uint32_t kFreqs[2] = {1000, 400};
     esp_err_t lastErr = ESP_FAIL;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         lastErr = tryMountOnce(kFreqs[i]);
         if (lastErr == ESP_OK) break;
-        ESP_LOGW(TAG, "microSD try %d/3 @ %lu kHz failed: %s",
+        ESP_LOGW(TAG, "microSD try %d/2 @ %lu kHz failed: %s",
                  i + 1, static_cast<unsigned long>(kFreqs[i]), esp_err_to_name(lastErr));
         vTaskDelay(pdMS_TO_TICKS(150));
     }
