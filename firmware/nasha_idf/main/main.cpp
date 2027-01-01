@@ -16,6 +16,8 @@
 #include "arcade_games.h"
 #include "face_studio.h"
 #include "lovebot_ui.h"
+#include "nasha_tiny_ai.h"
+#include "tiny_llama.h"
 #include "sd_store.h"
 #include "telemetry_hub.h"
 #include "touch_xpt2046.h"
@@ -131,6 +133,117 @@ static void audioPipelineTask(void*) {
 
 static std::string s_activeDeviceId;
 static volatile bool s_peerOnline = false;
+static std::atomic<bool> s_storyTaskRunning{false};
+static char s_storyPromptBuf[96] = "Once upon a time";
+
+static void tinyStoryTask(void*) {
+    char prompt[sizeof(s_storyPromptBuf)];
+    std::strncpy(prompt, s_storyPromptBuf, sizeof(prompt) - 1);
+    prompt[sizeof(prompt) - 1] = '\0';
+    ESP_LOGI(TAG, "[LLM] Generating offline story: prompt='%s'", prompt);
+    nasha::ui::triggerReaction(nasha::ui::FaceExpr::THINKING, 15000, "Story yosikkuren...");
+
+    struct StreamCtx {
+        int64_t lastUiMs = 0;
+    } ctx;
+
+    float tokPerSec = 0.0f;
+    std::string story = nasha::tiny_llama::generate(
+        prompt, 96, 0.85f, 0.9f,
+        [](const char*, const char* fullSoFar, void* userCtx) {
+            auto* c = static_cast<StreamCtx*>(userCtx);
+            int64_t nowMs = esp_timer_get_time() / 1000LL;
+            if (nowMs - c->lastUiMs >= 450) {
+                c->lastUiMs = nowMs;
+                std::string s = fullSoFar ? fullSoFar : "";
+                for (char& ch : s) if (ch == '\n' || ch == '\r') ch = ' ';
+                std::string snip = (s.size() > 42) ? ("..." + s.substr(s.size() - 39)) : s;
+                nasha::ui::triggerReaction(nasha::ui::FaceExpr::SPEAKING, 8000, snip.c_str());
+            }
+        },
+        &ctx,
+        &tokPerSec
+    );
+
+    if (!story.empty()) {
+        std::string flat = story;
+        for (char& ch : flat) if (ch == '\n' || ch == '\r') ch = ' ';
+        std::string endSnip = (flat.size() > 48) ? (flat.substr(0, 45) + "...") : flat;
+        nasha::ui::triggerReaction(nasha::ui::FaceExpr::HAPPY, 7000, endSnip.c_str());
+        ESP_LOGI(TAG, "[LLM] Story done (%.2f tok/s, %u chars):\n%s",
+                 tokPerSec, static_cast<unsigned>(story.size()), story.c_str());
+    } else {
+        nasha::ui::triggerReaction(nasha::ui::FaceExpr::CRY, 4000, "LLM model load aagala!");
+        ESP_LOGW(TAG, "[LLM] Story generation returned empty text (model available=%d)",
+                 nasha::tiny_llama::isModelAvailable() ? 1 : 0);
+    }
+    s_storyTaskRunning.store(false);
+    vTaskDelete(nullptr);
+}
+
+static void startTinyStory(const char* prompt) {
+    if (s_storyTaskRunning.exchange(true)) {
+        ESP_LOGW(TAG, "[LLM] Story already generating — type 'story stop' to cancel");
+        return;
+    }
+    const char* p = (prompt && prompt[0]) ? prompt : "Once upon a time";
+    std::strncpy(s_storyPromptBuf, p, sizeof(s_storyPromptBuf) - 1);
+    s_storyPromptBuf[sizeof(s_storyPromptBuf) - 1] = '\0';
+    if (xTaskCreatePinnedToCore(tinyStoryTask, "nasha_llm", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+        s_storyTaskRunning.store(false);
+        ESP_LOGE(TAG, "[LLM] Failed to spawn nasha_llm task");
+    }
+}
+
+static void executeTinyAiAction(const nasha::tiny_ai::Reply& r) {
+    if (!r.action || r.action[0] == '\0') return;
+    if (std::strcmp(r.action, "arcade") == 0) {
+        nasha::ui::setScreen(nasha::ui::Screen::ARCADE, 0);
+    } else if (std::strcmp(r.action, "garden") == 0) {
+        nasha::ui::openGardenScreen();
+    } else if (std::strcmp(r.action, "home") == 0) {
+        nasha::ui::goHome();
+    } else if (std::strcmp(r.action, "story") == 0) {
+        startTinyStory("Once upon a time");
+    } else if (std::strcmp(r.action, "vol_up") == 0) {
+        nasha::audio_out::setVolume(std::fmin(1.0f, nasha::audio_out::getVolume() + 0.1f));
+    } else if (std::strcmp(r.action, "vol_down") == 0) {
+        nasha::audio_out::setVolume(std::fmax(0.1f, nasha::audio_out::getVolume() - 0.1f));
+    } else if (std::strcmp(r.action, "mute") == 0) {
+        nasha::audio_out::setMuted(true);
+    } else if (std::strcmp(r.action, "unmute") == 0) {
+        nasha::audio_out::setMuted(false);
+    } else if (std::strcmp(r.action, "bri_up") == 0) {
+        uint8_t b = nasha::ui::getConfig().brightnessPct;
+        nasha::ui::setBrightnessPct(static_cast<uint8_t>(std::min(100, static_cast<int>(b) + 15)));
+    } else if (std::strcmp(r.action, "bri_down") == 0) {
+        uint8_t b = nasha::ui::getConfig().brightnessPct;
+        nasha::ui::setBrightnessPct(static_cast<uint8_t>(std::max(25, static_cast<int>(b) - 15)));
+    } else if (std::strcmp(r.action, "music_pause") == 0) {
+        nasha::audio_out::pauseMusicStream();
+        nasha::display::pauseActiveMusic();
+        nasha::relay::sendControlJson("{\"type\":\"media_control\",\"action\":\"pause\"}");
+    } else if (std::strcmp(r.action, "music_resume") == 0) {
+        nasha::display::resumeActiveMusic();
+        nasha::relay::sendControlJson("{\"type\":\"media_control\",\"action\":\"play\"}");
+    } else if (std::strcmp(r.action, "music_next") == 0) {
+        nasha::relay::sendControlJson("{\"type\":\"media_control\",\"action\":\"next\"}");
+    }
+    nasha::display::requestRedraw();
+}
+
+static void handleOfflineAiPhrase(const char* phrase, const char* source) {
+    if (!phrase || phrase[0] == '\0') return;
+    auto r = nasha::tiny_ai::respond(phrase);
+    if (!r.matched) {
+        ESP_LOGI(TAG, "[AI:%s] No offline match for '%s'", source, phrase);
+        return;
+    }
+    ESP_LOGI(TAG, "[AI:%s] expr=%s action='%s' reply='%s'",
+             source, nasha::tiny_ai::exprToName(r.expr), r.action ? r.action : "", r.text.c_str());
+    nasha::ui::triggerReaction(r.expr, r.durationMs, r.text.c_str(), r.expr == nasha::ui::FaceExpr::LOVE);
+    executeTinyAiAction(r);
+}
 
 static bool isSleepTranscript(const char* rawText) {
     if (!rawText || rawText[0] == '\0') return false;
@@ -195,6 +308,11 @@ static void handleSerialLine(const std::string& rawLine) {
         ESP_LOGI(TAG, "  wakerms <100-10000> -> Set min speech RMS gate for wake (default 280)");
         ESP_LOGI(TAG, "  ns <off|0|1|2>  -> WebRTC noise cancellation (off, 0=mild, 1=med default, 2=aggr)");
         ESP_LOGI(TAG, "  cont on|off     -> Toggle continuous follow-up listening (default on)");
+        ESP_LOGI(TAG, "  ai <text>       -> Run offline Tiny Tanglish AI intent brain");
+        ESP_LOGI(TAG, "  story [prompt|stop] -> Generate offline llama2.c story (stories260K.bin)");
+        ESP_LOGI(TAG, "  expr <name>     -> Trigger Home eye reaction (happy|blush|excited|angry|cry|sleep|love|wink|surprised|idle)");
+        ESP_LOGI(TAG, "  addcmd <phrase>|<expr>|<reply> | cmds | delcmds -> Custom NVS commands");
+        ESP_LOGI(TAG, "  lang [tanglish|en|ta] | tpads [on|off] -> Language & GPIO 1/3/7 touch toggle");
         ESP_LOGI(TAG, "  disp idle|listen|think|speak|clear -> Preview TFT modes");
         return;
     }
@@ -429,6 +547,91 @@ static void handleSerialLine(const std::string& rawLine) {
         std::string arg = lower.substr(5);
         bool en = (arg == "on" || arg == "1" || arg == "true");
         nasha::wake::setContinuousListening(en);
+        return;
+    }
+
+    if (lower.rfind("ai ", 0) == 0) {
+        handleOfflineAiPhrase(line.c_str() + 3, "cli");
+        return;
+    }
+
+    if (lower == "story" || lower.rfind("story ", 0) == 0) {
+        std::string arg = (line.size() > 6) ? line.substr(6) : "";
+        std::string argLow = (lower.size() > 6) ? lower.substr(6) : "";
+        if (argLow == "stop" || argLow == "cancel") {
+            nasha::tiny_llama::stop();
+            ESP_LOGI(TAG, "[LLM] Stop requested");
+        } else {
+            startTinyStory(arg.empty() ? "Once upon a time" : arg.c_str());
+        }
+        return;
+    }
+
+    if (lower.rfind("expr ", 0) == 0) {
+        std::string name = lower.substr(5);
+        nasha::ui::FaceExpr ex = nasha::ui::FaceExpr::IDLE;
+        if (nasha::tiny_ai::parseExprName(name.c_str(), ex)) {
+            if (ex == nasha::ui::FaceExpr::IDLE) {
+                nasha::ui::clearReaction();
+                ESP_LOGI(TAG, "Reaction cleared -> IDLE");
+            } else {
+                uint32_t dur = (ex == nasha::ui::FaceExpr::SLEEPING) ? 0 : 6000;
+                nasha::ui::triggerReaction(ex, dur, nasha::tiny_ai::exprToName(ex), ex == nasha::ui::FaceExpr::LOVE);
+                ESP_LOGI(TAG, "Expression -> %s (dur=%lums)", nasha::tiny_ai::exprToName(ex), static_cast<unsigned long>(dur));
+            }
+            nasha::display::requestRedraw();
+        } else {
+            ESP_LOGW(TAG, "Unknown expr '%s' (happy|blush|excited|angry|cry|sleep|surprised|love|wink|idle)", name.c_str());
+        }
+        return;
+    }
+
+    if (lower.rfind("addcmd ", 0) == 0) {
+        std::string rest = line.substr(7);
+        size_t p1 = rest.find('|');
+        size_t p2 = (p1 == std::string::npos) ? std::string::npos : rest.find('|', p1 + 1);
+        if (p1 == std::string::npos || p2 == std::string::npos) {
+            ESP_LOGW(TAG, "Usage: addcmd <phrase>|<expr>|<reply>");
+        } else {
+            std::string phrase = rest.substr(0, p1);
+            std::string exName = rest.substr(p1 + 1, p2 - p1 - 1);
+            std::string reply  = rest.substr(p2 + 1);
+            bool ok = nasha::tiny_ai::addCustomCommand(phrase.c_str(), exName.c_str(), reply.c_str());
+            ESP_LOGI(TAG, "addcmd %s (total=%d)", ok ? "SAVED" : "FAILED", nasha::tiny_ai::getCustomCommandCount());
+        }
+        return;
+    }
+
+    if (lower == "cmds") {
+        ESP_LOGI(TAG, "Custom commands (%d):\n%s",
+                 nasha::tiny_ai::getCustomCommandCount(),
+                 nasha::tiny_ai::listCustomCommands().c_str());
+        return;
+    }
+
+    if (lower == "delcmds") {
+        nasha::tiny_ai::clearCustomCommands();
+        ESP_LOGI(TAG, "Cleared all custom offline commands");
+        return;
+    }
+
+    if (lower == "lang" || lower.rfind("lang ", 0) == 0) {
+        std::string arg = (lower.size() > 5) ? lower.substr(5) : "";
+        if (arg == "tanglish") nasha::tiny_ai::setLangMode(nasha::tiny_ai::LangMode::TANGLISH);
+        else if (arg == "en" || arg == "english") nasha::tiny_ai::setLangMode(nasha::tiny_ai::LangMode::ENGLISH);
+        else if (arg == "ta" || arg == "tamil" || arg == "roman_ta") nasha::tiny_ai::setLangMode(nasha::tiny_ai::LangMode::ROMAN_TA);
+        else if (!arg.empty()) ESP_LOGW(TAG, "Usage: lang tanglish|en|ta");
+        ESP_LOGI(TAG, "Tiny AI language = %s", nasha::tiny_ai::getLangModeName(nasha::tiny_ai::getLangMode()));
+        return;
+    }
+
+    if (lower == "tpads" || lower.rfind("tpads ", 0) == 0) {
+        std::string arg = (lower.size() > 6) ? lower.substr(6) : "";
+        if (arg == "on" || arg == "1" || arg == "true") nasha::ui::setTouchPadsEnabled(true);
+        else if (arg == "off" || arg == "0" || arg == "false") nasha::ui::setTouchPadsEnabled(false);
+        ESP_LOGI(TAG, "Touch pads (GPIO 1,3,7) = %s (GPIO 42 always active)",
+                 nasha::ui::areTouchPadsEnabled() ? "ON" : "OFF");
+        nasha::display::requestRedraw();
         return;
     }
 
@@ -937,6 +1140,11 @@ extern "C" void app_main(void) {
     nasha::sync::init();
     nasha::display::init();
     nasha::face_studio::init();
+    nasha::tiny_ai::init();
+    nasha::tiny_llama::init();
+    nasha::wake::setOfflineCommandCallback([](const char* phrase) {
+        handleOfflineAiPhrase(phrase, "voice");
+    });
     nasha::hub::init();
     nasha::touch::init();
     nasha::sd::init();
@@ -1203,43 +1411,173 @@ extern "C" void app_main(void) {
     xTaskCreatePinnedToCore(reminderTickTask, "nasha_rem", 6144, nullptr, 2, nullptr, 0);
     xTaskCreatePinnedToCore(serialConsoleTask, "nasha_cli", 4608, nullptr, 1, nullptr, 0);
     xTaskCreatePinnedToCore([](void*) {
-        // Configure Touch Pad 1 (TTP223 on GPIO 42, active HIGH) as hard Home button — exits any task/game back to Home!
-        gpio_config_t hc = {};
-        hc.pin_bit_mask = (1ULL << NASHA_HOME_BTN_PIN);
-        hc.mode = GPIO_MODE_INPUT;
-        hc.pull_up_en = GPIO_PULLUP_DISABLE;
-        hc.pull_down_en = GPIO_PULLDOWN_ENABLE;
-        gpio_config(&hc);
-        int64_t activeSinceMs = 0;
-        int64_t lastHomeMs = 0;
-        bool homeFired = false;
+        // 4-pad gesture setup: GPIO 42 (locked Home/Stop outside HOME, gentle Pet on idle HOME)
+        // plus GPIO 1, 3, 7 (active only when Settings -> Touch Pads is ON and on HOME).
+        static constexpr gpio_num_t kPadPins[4] = {NASHA_HOME_BTN_PIN, NASHA_TOUCH_HAPPY, NASHA_TOUCH_LOOK, NASHA_TOUCH_CRY};
+        for (int i = 0; i < 4; ++i) {
+            gpio_config_t hc = {};
+            hc.pin_bit_mask = (1ULL << kPadPins[i]);
+            hc.mode = GPIO_MODE_INPUT;
+            hc.pull_up_en = GPIO_PULLUP_DISABLE;
+            hc.pull_down_en = GPIO_PULLDOWN_ENABLE;
+            gpio_config(&hc);
+        }
+
+        struct PadState {
+            bool prevHi = false;
+            bool pressOnHome = false;
+            bool hardHomeFired = false;
+            bool holdFired = false;
+            int64_t downMs = 0;
+            int64_t pendingTapMs = 0;
+            int64_t cooldownUntilMs = 0;
+            uint8_t tapCount = 0;
+        } pads[4];
+        int64_t lastHardHomeMs = 0;
+
+        auto firePadReaction = [](int idx, int kind) {
+            // kind: 0 = single tap, 1 = double tap, 2 = long hold (>=1200ms)
+            using nasha::ui::FaceExpr;
+            if (idx == 0) { // GPIO 42 when idle on HOME
+                if (kind == 0) {
+                    if (nasha::ui::hasActiveReaction() && nasha::ui::getActiveReaction() == FaceExpr::SLEEPING) {
+                        nasha::ui::triggerReaction(FaceExpr::HAPPY, 3500, "Ezhundhuten da! Ready!");
+                    } else {
+                        nasha::face_studio::petRobot();
+                        nasha::ui::triggerReaction(FaceExpr::LOVE, 4500, "Thanks da! +5 XP", true);
+                    }
+                } else if (kind == 1) {
+                    nasha::ui::triggerReaction(FaceExpr::EXCITED, 4500, "Sema jolly da!", true);
+                } else {
+                    nasha::ui::triggerReaction(FaceExpr::SLEEPING, 0, "Good night, thookam varudhu");
+                }
+            } else if (idx == 1) { // GPIO 1
+                if (kind == 0) {
+                    nasha::face_studio::petRobot();
+                    nasha::ui::triggerReaction(FaceExpr::LOVE, 5000, "Innum pet pannu!", true);
+                } else if (kind == 1) {
+                    nasha::ui::triggerReaction(FaceExpr::EXCITED, 4500, "Mass! Start pannalam!");
+                } else {
+                    nasha::ui::triggerReaction(FaceExpr::WINK, 4000, "Nee dhaan best friend!");
+                }
+            } else if (idx == 2) { // GPIO 3
+                if (kind == 0) {
+                    nasha::ui::triggerReaction(FaceExpr::SURPRISED, 3000, "Enna aachu?!");
+                } else if (kind == 1) {
+                    nasha::ui::triggerReaction(FaceExpr::WINK, 4000, "Super da!");
+                } else {
+                    nasha::ui::triggerReaction(FaceExpr::BLUSH, 4500, "Aiyo, koocham varudhu!");
+                }
+            } else if (idx == 3) { // GPIO 7
+                if (kind == 0) {
+                    nasha::ui::triggerReaction(FaceExpr::CRY, 4500, "Konjam kavalaya irukku...");
+                } else if (kind == 1) {
+                    nasha::ui::triggerReaction(FaceExpr::ANGRY, 5000, "Hey! Poke pannaadha!");
+                } else {
+                    nasha::ui::triggerReaction(FaceExpr::SLEEPING, 0, "Good night, thookam varudhu");
+                }
+            }
+            ESP_LOGI("nasha_touch", "Pad GPIO %d gesture=%d", static_cast<int>(kPadPins[idx]), kind);
+            nasha::display::requestRedraw();
+        };
 
         while (true) {
             int64_t nowMs = esp_timer_get_time() / 1000LL;
-            if (gpio_get_level(NASHA_HOME_BTN_PIN) == 1) {
-                if (activeSinceMs == 0) activeSinceMs = nowMs;
-                else if (!homeFired && (nowMs - activeSinceMs) >= 50 && (nowMs - lastHomeMs) >= 400) {
-                    homeFired = true;
-                    lastHomeMs = nowMs;
-                    // Hard HOME: terminate any active reminder alarm, animation, video, game, voice/TTS, or music overlay
-                    stopReminderAlarm("home_btn");
-                    std::string ignoreMsg;
-                    nasha::anim::control("stop", ignoreMsg);
-                    nasha::display::setAnimationActive(false);
-                    nasha::display::setVideoActive(false);
-                    nasha::arcade::exitGame();
-                    nasha::wake::cancelActiveSession("home_btn");
-                    nasha::audio_out::cancelAndClear();
-                    nasha::display::pauseActiveMusic();
-                    nasha::relay::sendControlJson("{\"type\":\"media_control\",\"action\":\"stop\"}");
-                    nasha::ui::goHome();
-                    nasha::display::showMode(nasha::display::Mode::IDLE);
-                    nasha::display::requestRedraw();
-                    ESP_LOGI("nasha_touch", "GPIO 42 HOME pressed -> stopped song on ESP+mobile & returned Home");
+            const bool isIdleOnHome =
+                (nasha::ui::getScreen() == nasha::ui::Screen::HOME) &&
+                !nasha::display::hasActiveMusic() &&
+                !nasha::audio_out::isPlaying() &&
+                !nasha::display::isReminderShowing() &&
+                !s_reminderAlarmActive.load() &&
+                (nasha::wake::getState() == nasha::wake::State::LOCAL_LISTENING) &&
+                !nasha::display::isVideoActive() &&
+                !nasha::display::isAnimationActive() &&
+                !nasha::anim::getStatus().playing;
+
+            const bool auxPadsAllowed =
+                nasha::ui::areTouchPadsEnabled() &&
+                (nasha::ui::getScreen() == nasha::ui::Screen::HOME) &&
+                !nasha::display::isReminderShowing() &&
+                !s_reminderAlarmActive.load() &&
+                !nasha::display::isVideoActive() &&
+                !nasha::display::isAnimationActive();
+
+            for (int i = 0; i < 4; ++i) {
+                bool hi = (gpio_get_level(kPadPins[i]) == 1);
+                auto& p = pads[i];
+
+                // Rising edge
+                if (hi && !p.prevHi) {
+                    p.downMs = nowMs;
+                    p.holdFired = false;
+                    p.hardHomeFired = false;
+                    p.pressOnHome = (i == 0) ? isIdleOnHome : auxPadsAllowed;
                 }
-            } else {
-                activeSinceMs = 0;
-                homeFired = false;
+
+                // While held
+                if (hi) {
+                    int64_t heldMs = nowMs - p.downMs;
+                    if (i == 0 && !p.pressOnHome) {
+                        // Locked hard HOME/STOP: zero delay on any sub-screen/music/game/alarm!
+                        if (!p.hardHomeFired && heldMs >= 50 && (nowMs - lastHardHomeMs) >= 400) {
+                            p.hardHomeFired = true;
+                            p.tapCount = 0;
+                            p.pendingTapMs = 0;
+                            lastHardHomeMs = nowMs;
+                            stopReminderAlarm("home_btn");
+                            std::string ignoreMsg;
+                            nasha::anim::control("stop", ignoreMsg);
+                            nasha::display::setAnimationActive(false);
+                            nasha::display::setVideoActive(false);
+                            nasha::arcade::exitGame();
+                            nasha::wake::cancelActiveSession("home_btn");
+                            nasha::audio_out::cancelAndClear();
+                            nasha::display::pauseActiveMusic();
+                            nasha::relay::sendControlJson("{\"type\":\"media_control\",\"action\":\"stop\"}");
+                            nasha::ui::goHome();
+                            nasha::display::showMode(nasha::display::Mode::IDLE);
+                            nasha::display::requestRedraw();
+                            ESP_LOGI("nasha_touch", "GPIO 42 HOME pressed -> stopped song on ESP+mobile & returned Home");
+                        }
+                    } else if (p.pressOnHome && !p.holdFired && heldMs >= 1200 && nowMs >= p.cooldownUntilMs) {
+                        p.holdFired = true;
+                        p.tapCount = 0;
+                        p.pendingTapMs = 0;
+                        p.cooldownUntilMs = nowMs + 1500;
+                        firePadReaction(i, 2);
+                    }
+                }
+
+                // Falling edge
+                if (!hi && p.prevHi) {
+                    int64_t heldMs = nowMs - p.downMs;
+                    bool allowedNow = (i == 0) ? isIdleOnHome : auxPadsAllowed;
+                    if (p.pressOnHome && allowedNow && !p.holdFired && !p.hardHomeFired &&
+                        heldMs >= 180 && heldMs < 1200 && nowMs >= p.cooldownUntilMs) {
+                        if (p.tapCount == 1 && (nowMs - p.pendingTapMs) <= 700) {
+                            p.tapCount = 0;
+                            p.pendingTapMs = 0;
+                            p.cooldownUntilMs = nowMs + 1500;
+                            firePadReaction(i, 1);
+                        } else {
+                            p.tapCount = 1;
+                            p.pendingTapMs = nowMs;
+                        }
+                    }
+                }
+
+                // Single-tap timeout flush
+                if (!hi && p.tapCount == 1 && (nowMs - p.pendingTapMs) > 700) {
+                    p.tapCount = 0;
+                    p.pendingTapMs = 0;
+                    bool allowedNow = (i == 0) ? isIdleOnHome : auxPadsAllowed;
+                    if (allowedNow && nowMs >= p.cooldownUntilMs) {
+                        p.cooldownUntilMs = nowMs + 1500;
+                        firePadReaction(i, 0);
+                    }
+                }
+
+                p.prevHi = hi;
             }
 
             nasha::touch::Event ev;
@@ -1265,5 +1603,5 @@ extern "C" void app_main(void) {
             }
             vTaskDelay(pdMS_TO_TICKS(15));
         }
-    }, "nasha_tpol", 3072, nullptr, 2, nullptr, 0);
+    }, "nasha_tpol", 4096, nullptr, 2, nullptr, 0);
 }

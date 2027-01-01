@@ -40,10 +40,12 @@ constexpr gpio_num_t NASHA_SD_SPI_MISO  = GPIO_NUM_2;
 // Moved off GPIO 0 because GPIO 0 is the ESP32-S3 boot-mode strapping pin (LOW forces download mode).
 constexpr gpio_num_t NASHA_HOME_BTN_PIN = GPIO_NUM_42;
 
-// 4x TTP223 Capacitive Touch Pads (active HIGH, currently disabled to avoid false triggers)
+// 4x TTP223 Capacitive Touch Pads (active HIGH): GPIO 42, 1, 3, 7
+// GPIO 42 is locked Home/Stop on any sub-screen/music/game/alarm, and gentle Pet when idle on HOME.
+// GPIO 1, 3, 7 are controlled by runtime toggle in Settings -> Touch Pads (debounced 180ms + 1.5s cooldown).
 constexpr bool       NASHA_ENABLE_TOUCH_PADS = false;
 constexpr gpio_num_t NASHA_TOUCH_HAPPY  = GPIO_NUM_1;
-constexpr gpio_num_t NASHA_TOUCH_ANGRY  = GPIO_NUM_39; // Moved off GPIO 2 (now used by microSD MISO!)
+constexpr gpio_num_t NASHA_TOUCH_ANGRY  = GPIO_NUM_39; // Unused (4-pad setup uses GPIO 42, 1, 3, 7)
 constexpr gpio_num_t NASHA_TOUCH_CRY    = GPIO_NUM_7;
 constexpr gpio_num_t NASHA_TOUCH_LOOK   = GPIO_NUM_3;
 

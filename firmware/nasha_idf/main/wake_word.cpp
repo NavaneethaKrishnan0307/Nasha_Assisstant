@@ -53,6 +53,26 @@ static int64_t s_lastLoudVoiceUs = 0;
 static float s_recentPeakRms = 0.0f;
 static uint32_t s_loudRunFrames = 0;
 static uint32_t s_quietRejectedCount = 0;
+static OfflineCommandCallback s_offlineCmdCb = nullptr;
+static int64_t s_lastOfflineCmdMs = 0;
+
+static const char* offlinePhraseForId(int cmdId) {
+    switch (cmdId) {
+        case 101: return "good morning";
+        case 102: return "good night";
+        case 103: return "tell a story";
+        case 104: return "love you";
+        case 105: return "sleep mode";
+        case 106: return "open garden";
+        case 107: return "open games";
+        case 108: return "volume up";
+        case 109: return "volume down";
+        case 110: return "mute speaker";
+        case 111: return "unmute speaker";
+        case 112: return "go home";
+        default:  return nullptr;
+    }
+}
 
 static void initMultiNetNasha() {
     s_models = esp_srmodel_init("model");
@@ -94,6 +114,19 @@ static void initMultiNetNasha() {
     esp_mn_commands_add(6, "ok nasha");
     esp_mn_commands_add(7, "yo nasha");
     esp_mn_commands_add(8, "wake up nasha");
+    // Offline local commands (IDs 101..112 -> multi-syllable to prevent ambient false triggers)
+    esp_mn_commands_add(101, "good morning nasha");
+    esp_mn_commands_add(102, "good night nasha");
+    esp_mn_commands_add(103, "tell me a story");
+    esp_mn_commands_add(104, "i love you nasha");
+    esp_mn_commands_add(105, "go to sleep nasha");
+    esp_mn_commands_add(106, "open the garden");
+    esp_mn_commands_add(107, "open arcade games");
+    esp_mn_commands_add(108, "volume up please");
+    esp_mn_commands_add(109, "volume down please");
+    esp_mn_commands_add(110, "mute the speaker");
+    esp_mn_commands_add(111, "unmute the speaker");
+    esp_mn_commands_add(112, "go back home");
     err = esp_mn_commands_update();
     if (err && err->num > 0) {
         ESP_LOGW(TAG, "MultiNet rejected %d phrase(s) — check pronunciation", err->num);
@@ -101,7 +134,7 @@ static void initMultiNetNasha() {
     s_multinet->clean(s_mnData);
     s_mnAccumCount = 0;
     s_mnReady = true;
-    ESP_LOGI(TAG, "ESP-SR MultiNet READY: model=%s chunk=%d phrases='nasha + 7 variants' (100%% local)",
+    ESP_LOGI(TAG, "ESP-SR MultiNet READY: model=%s chunk=%d phrases='nasha + 7 wake + 12 offline' (100%% local)",
              mnName, s_mnChunkSize);
 }
 
@@ -460,6 +493,19 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
                         triggerWake("multinet_nasha");
                         return true;
                     }
+                    if (cmdId >= 101 && cmdId <= 112 && hadSpeechEnergy && prob >= 0.62f) {
+                        int64_t nowMsVal = tUs / 1000LL;
+                        const char* phrase = offlinePhraseForId(cmdId);
+                        if (phrase && s_offlineCmdCb && (nowMsVal - s_lastOfflineCmdMs) >= static_cast<int64_t>(s_cfg.cooldownMs)) {
+                            s_lastOfflineCmdMs = nowMsVal;
+                            s_lastLoudVoiceUs = 0;
+                            s_loudRunFrames = 0;
+                            s_recentPeakRms = 0.0f;
+                            ESP_LOGI(TAG, "MultiNet OFFLINE cmd=%d prob=%.2f phrase='%s'", cmdId, prob, phrase);
+                            s_offlineCmdCb(phrase);
+                            return false;
+                        }
+                    }
                     s_quietRejectedCount++;
                     ESP_LOGI(TAG, "MultiNet IGNORED (cmd=%d prob=%.2f, noise/transient: peakRMS=%.0f gate=%.0f, rej=%lu)",
                              cmdId, prob, s_recentPeakRms, wakeGate,
@@ -508,6 +554,8 @@ void resetDetector() {
         s_multinet->clean(s_mnData);
     }
 }
+
+void setOfflineCommandCallback(OfflineCommandCallback cb) { s_offlineCmdCb = cb; }
 
 State getState() { return s_state; }
 Diagnostics getDiagnostics() { return s_diag; }

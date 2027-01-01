@@ -656,6 +656,14 @@ void setVideoActive(bool active) {
     s_videoActive = active;
 }
 
+bool isAnimationActive() {
+    return s_animActive;
+}
+
+bool isVideoActive() {
+    return s_videoActive;
+}
+
 void clearFullScreen() {
     if (!s_ready || !s_mtx || !s_fb) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {

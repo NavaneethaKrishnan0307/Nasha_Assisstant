@@ -67,7 +67,15 @@ enum class FaceExpr : uint8_t {
     SLEEPY,
     LISTENING,
     THINKING,
-    SPEAKING
+    SPEAKING,
+    BLUSH,
+    EXCITED,
+    ANGRY,
+    CRY,
+    SLEEPING,
+    SURPRISED,
+    LOVE,
+    WINK
 };
 
 struct Config {
@@ -152,6 +160,15 @@ Season getSeasonOverride();
 const char* getSeasonName(Season s);
 void setGardenStageOverride(int stage0to3OrNeg1);
 void openGardenScreen();
+
+// Interactive reactions, petting, and safe runtime TTP223 touch-pad toggle (persisted in NVS).
+void triggerReaction(FaceExpr expr, uint32_t durationMs = 5000, const char* caption = nullptr, bool showXpBadge = false);
+void clearReaction();
+bool hasActiveReaction();
+FaceExpr getActiveReaction();
+const char* getReactionCaption();
+bool areTouchPadsEnabled();
+void setTouchPadsEnabled(bool en);
 std::string getStatusJson();
 
 // Renders the active screen (or running Arcade game) into native 320x240 BE RGB565 PSRAM framebuffer.

@@ -20,6 +20,8 @@ idf_component_register(
         "face_studio.cpp"
         "arcade_games.cpp"
         "telemetry_hub.cpp"
+        "nasha_tiny_ai.cpp"
+        "tiny_llama.cpp"
     INCLUDE_DIRS "."
     EMBED_FILES
         "wp_assets/spring.jpg"
@@ -49,6 +51,7 @@ idf_component_register(
         sdmmc
         vfs
         spiffs
+        esp_partition
         freertos
         esp_websocket_client
         espressif__esp-sr
@@ -56,3 +59,18 @@ idf_component_register(
 )
 
 spiffs_create_partition_image(garden "${CMAKE_CURRENT_SOURCE_DIR}/garden_assets" FLASH_IN_PROJECT)
+
+set(LLM_BIN "${CMAKE_BINARY_DIR}/llm.bin")
+add_custom_command(
+    OUTPUT "${LLM_BIN}"
+    COMMAND "${PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/pack_llm.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/llm_assets/stories260K.bin"
+            "${CMAKE_CURRENT_SOURCE_DIR}/llm_assets/tok512.bin"
+            "${LLM_BIN}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/pack_llm.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/llm_assets/stories260K.bin"
+            "${CMAKE_CURRENT_SOURCE_DIR}/llm_assets/tok512.bin"
+    COMMENT "Packing XIP raw llama2.c image (llm.bin)"
+    VERBATIM
+)
+add_custom_target(llm_image ALL DEPENDS "${LLM_BIN}")

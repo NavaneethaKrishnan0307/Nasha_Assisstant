@@ -6,6 +6,7 @@
 #include "face_studio.h"
 #include "gif_decoder.h"
 #include "lbra_audio_receiver.h"
+#include "nasha_tiny_ai.h"
 #include "relay_client.h"
 #include "sd_store.h"
 #include "sync_store.h"
@@ -123,6 +124,17 @@ static int s_plannerSubPage = 0;
 static int s_fsSub = -1;      // -1=Dashboard, 0=EVOLUTION, 1=GARDEN, 2=CHECK-IN, 3=BADGES, 4=FACE STYLE, 5=CELEBRATION
 static int s_skyHourOverride = -1; // -1 = live IST clock, 0..23 = preview hour
 static Season s_seasonOverride = Season::AUTO;
+
+// Interactive eye reaction state, Home reaction strip, eye-poke combo, and safe TTP223 toggle
+static bool s_touchPadsEnabled = false;
+static bool s_reactionStripOpen = false;
+static bool s_reactionActive = false;
+static FaceExpr s_reactionExpr = FaceExpr::IDLE;
+static int64_t s_reactionUntilMs = 0; // 0 = persistent (used for SLEEPING)
+static char s_reactionCaption[64] = "";
+static bool s_reactionShowXp = false;
+static int64_t s_lastEyePokeMs = 0;
+static int s_eyePokeCount = 0;
 static int s_fsPreviewExpr = 0;    // 0=IDLE, 1=HAPPY, 2=SLEEPY
 static uint32_t s_fsSparkleUntil = 0;
 static int s_fsPrevSub = -1;
@@ -344,6 +356,18 @@ struct Gfx {
         if (y + rh > h) rh = h - y;
         for (int yy = y; yy < y + rh; ++yy) for (int xx = x; xx < x + rw; ++xx) pxA(xx, yy, c, a);
     }
+    void drawLineA(int x0, int y0, int x1, int y1, uint16_t c, uint8_t a = 255) const {
+        int dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+        int dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+        int err = dx + dy;
+        while (true) {
+            if (a == 255) px(x0, y0, c); else pxA(x0, y0, c, a);
+            if (x0 == x1 && y0 == y1) break;
+            int e2 = 2 * err;
+            if (e2 >= dy) { err += dy; x0 += sx; }
+            if (e2 <= dx) { err += dx; y0 += sy; }
+        }
+    }
     void fillCircle(int cx, int cy, int r, uint16_t c, uint8_t a = 255) const {
         int r2 = r * r;
         for (int dy = -r; dy <= r; ++dy) for (int dx = -r; dx <= r; ++dx)
@@ -488,6 +512,7 @@ static void saveConfig() {
     nvs_set_u8(h, "loop", s_cfg.loopAnim ? 1 : 0);
     nvs_set_u8(h, "halo", s_cfg.visorHalo ? 1 : 0);
     nvs_set_u8(h, "szn", static_cast<uint8_t>(s_seasonOverride));
+    nvs_set_u8(h, "tpads", s_touchPadsEnabled ? 1 : 0);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -513,6 +538,7 @@ void init() {
         if (nvs_get_u8(h, "szn", &v) == ESP_OK && v <= static_cast<uint8_t>(Season::WINTER)) {
             s_seasonOverride = static_cast<Season>(v);
         }
+        if (nvs_get_u8(h, "tpads", &v) == ESP_OK) s_touchPadsEnabled = (v != 0);
         if (nvs_get_u8(h, "sleep_min", &v) == ESP_OK) s_sleepMin = v;
         nvs_close(h);
     }
@@ -905,6 +931,49 @@ void setSeasonOverride(Season s) {
 
 Season getSeasonOverride() {
     return s_seasonOverride;
+}
+
+void triggerReaction(FaceExpr expr, uint32_t durationMs, const char* caption, bool showXpBadge) {
+    if (expr == FaceExpr::IDLE) {
+        clearReaction();
+        return;
+    }
+    s_reactionActive = true;
+    s_reactionExpr = expr;
+    s_reactionShowXp = showXpBadge;
+    s_reactionUntilMs = (durationMs == 0) ? 0 : (esp_timer_get_time() / 1000LL + static_cast<int64_t>(durationMs));
+    if (caption && caption[0]) snprintf(s_reactionCaption, sizeof(s_reactionCaption), "%s", caption);
+    else s_reactionCaption[0] = '\0';
+    nasha::display::requestRedraw();
+}
+
+void clearReaction() {
+    s_reactionActive = false;
+    s_reactionExpr = FaceExpr::IDLE;
+    s_reactionUntilMs = 0;
+    s_reactionCaption[0] = '\0';
+    s_reactionShowXp = false;
+    nasha::display::requestRedraw();
+}
+
+bool hasActiveReaction() {
+    if (!s_reactionActive) return false;
+    if (s_reactionUntilMs > 0 && (esp_timer_get_time() / 1000LL) >= s_reactionUntilMs) {
+        s_reactionActive = false;
+        s_reactionExpr = FaceExpr::IDLE;
+        s_reactionCaption[0] = '\0';
+        s_reactionShowXp = false;
+        return false;
+    }
+    return true;
+}
+
+FaceExpr getActiveReaction() { return hasActiveReaction() ? s_reactionExpr : FaceExpr::IDLE; }
+const char* getReactionCaption() { return hasActiveReaction() ? s_reactionCaption : ""; }
+bool areTouchPadsEnabled() { return s_touchPadsEnabled; }
+void setTouchPadsEnabled(bool en) {
+    s_touchPadsEnabled = en;
+    saveConfig();
 }
 
 const char* getScreenName(Screen s) {
@@ -1339,13 +1408,66 @@ bool handleTap(int x, int y) {
     }
 
     switch (s_screen) {
-        case Screen::HOME:
-            // Petting LoveBot's eyes boosts mood & XP in Face Studio!
-            if (y >= 55 && y <= 175 && x >= 55 && x <= 265) {
+        case Screen::HOME: {
+            // Wake from SLEEPING on any touch
+            if (hasActiveReaction() && s_reactionExpr == FaceExpr::SLEEPING && y < 208) {
+                triggerReaction(FaceExpr::HAPPY, 3500, "Ezhundhuten da! Ready!");
+                return true;
+            }
+            // Tiny bottom-left smiley pill toggles the 1-tap Reaction Strip
+            if (y >= 208 && x <= 46) {
+                s_reactionStripOpen = !s_reactionStripOpen;
+                nasha::display::requestRedraw();
+                return true;
+            }
+            // 1-tap Reaction Strip above footer (8 quick buttons)
+            if (s_reactionStripOpen && y >= 178 && y <= 207) {
+                static const FaceExpr kStripExprs[8] = {
+                    FaceExpr::HAPPY, FaceExpr::BLUSH, FaceExpr::EXCITED, FaceExpr::ANGRY,
+                    FaceExpr::CRY, FaceExpr::SLEEPING, FaceExpr::LOVE, FaceExpr::WINK
+                };
+                static const char* kStripCaps[8] = {
+                    "Sema happy da!", "Aiyo, romba thanks!", "Mass! Start pannalam!", "Hey! Poke pannaadha!",
+                    "Konjam kavalaya irukku...", "Good night, thookam varudhu", "Innum pet pannu!", "Nee dhaan best friend!"
+                };
+                int idx = std::min(7, std::max(0, x / 40));
+                FaceExpr chosen = kStripExprs[idx];
+                if (chosen == FaceExpr::LOVE) nasha::face_studio::petRobot();
+                triggerReaction(chosen, (chosen == FaceExpr::SLEEPING) ? 0 : 5000, kStripCaps[idx], chosen == FaceExpr::LOVE);
+                s_reactionStripOpen = false;
+                return true;
+            }
+            // Interactive petting zones on Home (zero conflict with swipes or Home icon!)
+            if (y >= 48 && y <= 88 && x >= 60 && x <= 260) {
                 nasha::face_studio::petRobot();
+                triggerReaction(FaceExpr::LOVE, 5000, "Innum pet pannu!", true);
+                return true;
+            }
+            if (y >= 88 && y <= 165 && (x < 92 || x > 228)) {
+                triggerReaction(FaceExpr::BLUSH, 4500, "Aiyo, koocham varudhu!");
+                return true;
+            }
+            if (y >= 88 && y <= 148 && x >= 92 && x <= 228) {
+                int64_t nowMs = esp_timer_get_time() / 1000LL;
+                if (nowMs - s_lastEyePokeMs <= 1600) ++s_eyePokeCount;
+                else s_eyePokeCount = 1;
+                s_lastEyePokeMs = nowMs;
+                if (s_eyePokeCount >= 3) {
+                    s_eyePokeCount = 0;
+                    triggerReaction(FaceExpr::ANGRY, 5000, "Hey! Poke pannaadha!");
+                } else {
+                    nasha::face_studio::petRobot();
+                    triggerReaction(FaceExpr::SURPRISED, 2500, "Enna aachu?!");
+                }
+                return true;
+            }
+            if (y > 148 && y <= 185 && x >= 92 && x <= 228) {
+                nasha::face_studio::petRobot();
+                triggerReaction(FaceExpr::EXCITED, 4500, "Sema jolly da!", true);
                 return true;
             }
             break;
+        }
         case Screen::MAIN_MENU:
             if (y >= 46 && y <= 118) {
                 int c = x / 80;
@@ -1787,7 +1909,13 @@ bool handleTap(int x, int y) {
                 else if (idx == 6) {
                     nasha::wake::setContinuousListening(!nasha::wake::getConfig().continuousListening);
                 } else if (idx == 7) {
-                    showToast("LANGUAGE: ENGLISH");
+                    auto m = nasha::tiny_ai::getLangMode();
+                    auto next = (m == nasha::tiny_ai::LangMode::TANGLISH) ? nasha::tiny_ai::LangMode::ENGLISH
+                              : (m == nasha::tiny_ai::LangMode::ENGLISH) ? nasha::tiny_ai::LangMode::ROMAN_TA
+                              : nasha::tiny_ai::LangMode::TANGLISH;
+                    nasha::tiny_ai::setLangMode(next);
+                    char lb[32]; snprintf(lb, sizeof(lb), "LANG: %s", nasha::tiny_ai::getLangModeName(next));
+                    showToast(lb);
                 } else if (idx == 8) {
                     setScreen(Screen::WALLPAPERS);
                 } else if (idx == 9) {
@@ -1806,6 +1934,9 @@ bool handleTap(int x, int y) {
                     refreshSdStorageCache(false);
                 } else if (idx == 13) {
                     s_settingsSub = 13;
+                } else if (idx == 14) {
+                    setTouchPadsEnabled(!s_touchPadsEnabled);
+                    showToast(s_touchPadsEnabled ? "TOUCH PADS: ON" : "TOUCH PADS: OFF");
                 }
                 return true;
             }
@@ -2703,21 +2834,179 @@ static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
 
     const auto& fs = nasha::face_studio::getState();
     const int cx = 160 + st.driftX, eyeY = 104, eyeW = 54;
+    const bool reactionOn = hasActiveReaction() && (st.expr == FaceExpr::IDLE || s_reactionExpr == FaceExpr::SLEEPING);
+    const FaceExpr drawExpr = reactionOn ? s_reactionExpr : st.expr;
     int eyeH = (st.blink == 2) ? 6 : (st.blink == 1 ? 24 : 52);
-    if (st.expr == FaceExpr::SLEEPY) eyeH = 12;
-    uint16_t eyeCol = getCustomEyeColor(st.expr);
-    drawCustomEyes(g, cx, eyeY, eyeW, eyeH, eyeCol, fs.eyeStyle, fs.blushOn);
-    if (st.expr == FaceExpr::SPEAKING) {
-        for (int i = 0; i < 7; ++i) { int bh = 5 + static_cast<int>(16.0f * (0.5f + 0.5f * std::sin(st.tick * 0.7f + i * 1.1f))); g.fillRoundRect(132 + i * 9, 160 - bh / 2, 5, bh, 2, eyeCol); }
-    } else if (st.expr == FaceExpr::LISTENING) {
-        int r = 10 + static_cast<int>(4.0f * std::sin(st.tick * 0.45f)); g.fillRoundRect(160 - r, 152, r * 2, 12, 6, eyeCol);
-    } else if (st.expr == FaceExpr::THINKING) {
-        for (int i = 0; i < 3; ++i) g.fillCircle(146 + i * 14, 158, 4, kAmber, ((st.tick / 3) % 3 == static_cast<uint32_t>(i)) ? 255 : 90);
+    if (drawExpr == FaceExpr::SLEEPY) eyeH = 12;
+    const uint16_t kTearBlue = rgb565(120, 200, 255);
+    uint16_t eyeCol = getCustomEyeColor(drawExpr);
+    if (drawExpr == FaceExpr::ANGRY) eyeCol = kRed;
+    else if (drawExpr == FaceExpr::LOVE) eyeCol = kRose;
+    else if (drawExpr == FaceExpr::CRY) eyeCol = kTearBlue;
+    else if (drawExpr == FaceExpr::EXCITED) eyeCol = kAmber;
+    else if (drawExpr == FaceExpr::SURPRISED) eyeCol = kCyan;
+
+    const int lx = cx - eyeW - 18, rx = cx + 18;
+    const int lcx = lx + eyeW / 2, rcx = rx + eyeW / 2;
+
+    if (drawExpr == FaceExpr::HAPPY) {
+        for (int s = -22; s <= 22; ++s) {
+            int dy = (s * s) / 28;
+            g.fillCircle(lcx + s, eyeY + dy - 4, 4, eyeCol);
+            g.fillCircle(rcx + s, eyeY + dy - 4, 4, eyeCol);
+        }
+        g.fillRoundRect(lcx - 30, eyeY + 22, 22, 9, 4, kRose, 170);
+        g.fillRoundRect(rcx + 8, eyeY + 22, 22, 9, 4, kRose, 170);
+        for (int i = -14; i <= 14; ++i) g.fillCircle(cx + i, 158 - (i * i) / 26, 2, eyeCol, 240);
+    } else if (drawExpr == FaceExpr::BLUSH) {
+        drawCustomEyes(g, cx + 6, eyeY + 2, eyeW - 4, 44, eyeCol, fs.eyeStyle, false);
+        g.fillRoundRect(lcx - 30, eyeY + 24, 28, 11, 5, kRose, 195);
+        g.fillRoundRect(rcx + 4, eyeY + 24, 28, 11, 5, kRose, 195);
+        for (int k = 0; k < 3; ++k) {
+            g.drawLineA(lcx - 24 + k * 7, eyeY + 26, lcx - 27 + k * 7, eyeY + 33, kPearl, 190);
+            g.drawLineA(rcx + 10 + k * 7, eyeY + 26, rcx + 7 + k * 7, eyeY + 33, kPearl, 190);
+        }
+        int hy = 66 - static_cast<int>((st.tick % 20));
+        g.fillCircle(rcx + 30, hy, 4, kRose, 220);
+        g.fillCircle(rcx + 36, hy, 4, kRose, 220);
+        g.fillCircle(rcx + 33, hy + 5, 4, kRose, 220);
+        for (int i = -10; i <= 10; ++i) g.fillCircle(cx + i, 157 - (i * i) / 24, 2, eyeCol, 220);
+    } else if (drawExpr == FaceExpr::EXCITED) {
+        g.fillCircle(lcx, eyeY, 27, eyeCol, 70);
+        g.fillCircle(rcx, eyeY, 27, eyeCol, 70);
+        g.fillRoundRect(lx, eyeY - 26, eyeW, 52, 24, kCyan);
+        g.fillRoundRect(rx, eyeY - 26, eyeW, 52, 24, kCyan);
+        g.fillRoundRect(lx + 4, eyeY - 22, eyeW - 8, 44, 20, kMidnight);
+        g.fillRoundRect(rx + 4, eyeY - 22, eyeW - 8, 44, 20, kMidnight);
+        int sp = 10 + static_cast<int>(3.0f * std::sin(st.tick * 0.6f));
+        for (int ex : {lcx, rcx}) {
+            g.fillRect(ex - 2, eyeY - sp, 4, sp * 2, kAmber);
+            g.fillRect(ex - sp, eyeY - 2, sp * 2, 4, kAmber);
+            g.fillCircle(ex, eyeY, 4, kPearl);
+        }
+        g.fillCircle(72, 74 + static_cast<int>(6 * std::sin(st.tick * 0.35f)), 3, kAmber, 230);
+        g.fillCircle(248, 70 - static_cast<int>(6 * std::cos(st.tick * 0.35f)), 3, kAmber, 230);
+        g.fillRoundRect(cx - 18, 149, 36, 18, 9, kAmber, 235);
+        g.fillRoundRect(cx - 13, 151, 26, 12, 6, kMidnight, 235);
+    } else if (drawExpr == FaceExpr::ANGRY) {
+        drawCustomEyes(g, cx, eyeY + 4, eyeW, 42, kRed, 0, false);
+        for (int i = 0; i < 46; ++i) {
+            g.fillRectA(lx - 2 + i, eyeY - 22 + (i * 18) / 46, 5, 16, kMidnight, 255);
+            g.fillRectA(rx + eyeW - 3 - i, eyeY - 22 + (i * 18) / 46, 5, 16, kMidnight, 255);
+        }
+        int vx = 250, vy = 62;
+        int p = (st.tick % 6 < 3) ? 1 : 0;
+        g.fillRoundRect(vx - 8 - p, vy - 10, 4, 10, 2, kRed);
+        g.fillRoundRect(vx + 4 + p, vy - 10, 4, 10, 2, kRed);
+        g.fillRoundRect(vx - 8 - p, vy + 2, 4, 10, 2, kRed);
+        g.fillRoundRect(vx + 4 + p, vy + 2, 4, 10, 2, kRed);
+        for (int i = 0; i < 4; ++i) {
+            g.drawLineA(cx - 20 + i * 10, 158 + (i % 2) * 5, cx - 10 + i * 10, 158 + ((i + 1) % 2) * 5, kRed, 245);
+        }
+    } else if (drawExpr == FaceExpr::CRY) {
+        drawCustomEyes(g, cx, eyeY + 4, eyeW, 40, kTearBlue, 0, false);
+        for (int i = 0; i < 44; ++i) {
+            g.fillRectA(lx - 2 + i, eyeY - 12 - (i * 12) / 44, 6, 12, kMidnight, 220);
+            g.fillRectA(rx + eyeW - 4 - i, eyeY - 12 - (i * 12) / 44, 6, 12, kMidnight, 220);
+        }
+        int dropOff = static_cast<int>((st.tick * 3) % 44);
+        g.fillRoundRect(lcx - 10, eyeY + 24, 14, 34, 6, kTearBlue, 170);
+        g.fillRoundRect(rcx - 4, eyeY + 24, 14, 34, 6, kTearBlue, 170);
+        g.fillCircle(lcx - 3, eyeY + 24 + dropOff, 4, kPearl, 220);
+        g.fillCircle(rcx + 3, eyeY + 24 + ((dropOff + 18) % 44), 4, kPearl, 220);
+        for (int i = -14; i <= 14; ++i) g.fillCircle(cx + i, 154 + (i * i) / 28, 2, kTearBlue, 235);
+    } else if (drawExpr == FaceExpr::SLEEPING) {
+        int by = static_cast<int>(2.0f * std::sin(st.tick * 0.12f));
+        for (int s = -22; s <= 22; ++s) {
+            int dy = -(s * s) / 34;
+            g.fillCircle(lcx + s, eyeY + by + 8 + dy, 3, kLavender, 230);
+            g.fillCircle(rcx + s, eyeY + by + 8 + dy, 3, kLavender, 230);
+        }
+        int zy = 76 - static_cast<int>((st.tick % 24));
+        g.text(236, zy, "Z", kLavender, 2, 20);
+        g.text(254, zy - 12, "z", kCyan, 1, 14);
+        for (int i = -10; i <= 10; ++i) g.fillCircle(cx + i, 158 + by - (i * i) / 32, 2, kLavender, 190);
+    } else if (drawExpr == FaceExpr::SURPRISED) {
+        g.fillRoundRect(lx, eyeY - 30, eyeW, 60, 26, kCyan);
+        g.fillRoundRect(rx, eyeY - 30, eyeW, 60, 26, kCyan);
+        g.fillCircle(lcx, eyeY, 8, kMidnight);
+        g.fillCircle(rcx, eyeY, 8, kMidnight);
+        g.fillCircle(lcx - 3, eyeY - 3, 3, kPearl);
+        g.fillCircle(rcx - 3, eyeY - 3, 3, kPearl);
+        int py = static_cast<int>(3.0f * std::sin(st.tick * 0.7f));
+        g.fillRoundRect(256, 56 + py, 8, 24, 3, kAmber);
+        g.fillCircle(260, 88 + py, 4, kAmber);
+        g.fillRoundRect(cx - 7, 150, 14, 18, 7, kCyan);
+        g.fillRoundRect(cx - 4, 153, 8, 12, 4, kMidnight);
+    } else if (drawExpr == FaceExpr::LOVE) {
+        int pulse = (st.tick % 8 < 4) ? 2 : 0;
+        for (int ex : {lcx, rcx}) {
+            g.fillCircle(ex - 11, eyeY - 6, 14 + pulse, kRose);
+            g.fillCircle(ex + 11, eyeY - 6, 14 + pulse, kRose);
+            for (int r = 0; r < 24 + pulse; ++r) {
+                int hw = std::max(0, 22 + pulse - r);
+                g.fillRect(ex - hw, eyeY + 1 + r, hw * 2 + 1, 1, kRose);
+            }
+            g.fillCircle(ex - 11, eyeY - 9, 4, kPearl, 210);
+        }
+        g.fillRoundRect(lcx - 30, eyeY + 24, 24, 10, 5, kRose, 190);
+        g.fillRoundRect(rcx + 6, eyeY + 24, 24, 10, 5, kRose, 190);
+        int hy = 62 - static_cast<int>(st.tick % 16);
+        g.fillCircle(66, hy, 4, kRose, 210);
+        g.fillCircle(73, hy, 4, kRose, 210);
+        g.fillCircle(70, hy + 4, 4, kRose, 210);
+        if (s_reactionShowXp) {
+            g.card(244, 42, 66, 20, 8, true);
+            g.textC(277, 48, "+10 XP", kMint, 1, 58);
+        }
+        for (int i = -12; i <= 12; ++i) g.fillCircle(cx + i, 158 - (i * i) / 20, 2, kRose, 240);
+    } else if (drawExpr == FaceExpr::WINK) {
+        for (int s = -20; s <= 20; ++s) {
+            g.fillCircle(lcx + s, eyeY + (s * s) / 28 - 2, 4, eyeCol);
+        }
+        g.fillRoundRect(rx, eyeY - 26, eyeW, 52, 24, eyeCol);
+        g.fillCircle(rcx - 6, eyeY - 10, 7, kPearl, 235);
+        for (int i = -10; i <= 16; ++i) g.fillCircle(cx + i, 158 - ((i - 3) * (i - 3)) / 24, 2, eyeCol, 240);
     } else {
-        for (int i = -14; i <= 14; ++i) g.fillCircle(160 + i, 158 - (i * i) / 28, 2, eyeCol, 230);
+        drawCustomEyes(g, cx, eyeY, eyeW, eyeH, eyeCol, fs.eyeStyle, fs.blushOn);
+        if (drawExpr == FaceExpr::SPEAKING) {
+            for (int i = 0; i < 7; ++i) { int bh = 5 + static_cast<int>(16.0f * (0.5f + 0.5f * std::sin(st.tick * 0.7f + i * 1.1f))); g.fillRoundRect(132 + i * 9, 160 - bh / 2, 5, bh, 2, eyeCol); }
+        } else if (drawExpr == FaceExpr::LISTENING) {
+            int r = 10 + static_cast<int>(4.0f * std::sin(st.tick * 0.45f)); g.fillRoundRect(160 - r, 152, r * 2, 12, 6, eyeCol);
+        } else if (drawExpr == FaceExpr::THINKING) {
+            for (int i = 0; i < 3; ++i) g.fillCircle(146 + i * 14, 158, 4, kAmber, ((st.tick / 3) % 3 == static_cast<uint32_t>(i)) ? 255 : 90);
+        } else {
+            for (int i = -14; i <= 14; ++i) g.fillCircle(160 + i, 158 - (i * i) / 28, 2, eyeCol, 230);
+        }
     }
-    if (st.caption && st.caption[0] && st.expr != FaceExpr::IDLE) g.textC(160, 178, st.caption, kPearl, 1, 220);
+
+    const char* activeCap = reactionOn && s_reactionCaption[0] ? s_reactionCaption : st.caption;
+    if (activeCap && activeCap[0] && drawExpr != FaceExpr::IDLE) {
+        g.textC(161, 179, activeCap, kMidnight, 1, 280);
+        g.textC(160, 178, activeCap, kPearl, 1, 280);
+    }
+
+    if (s_reactionStripOpen) {
+        g.fillRoundRect(4, 180, 312, 24, 8, kMidnight, 215);
+        static const char* kShort[8] = {"HPY","BLU","EXC","ANG","CRY","SLP","LUV","WNK"};
+        for (int i = 0; i < 8; ++i) {
+            int bx = 6 + i * 38;
+            bool sel = (reactionOn &&
+                        ((i == 0 && drawExpr == FaceExpr::HAPPY) || (i == 1 && drawExpr == FaceExpr::BLUSH) ||
+                         (i == 2 && drawExpr == FaceExpr::EXCITED) || (i == 3 && drawExpr == FaceExpr::ANGRY) ||
+                         (i == 4 && drawExpr == FaceExpr::CRY) || (i == 5 && drawExpr == FaceExpr::SLEEPING) ||
+                         (i == 6 && drawExpr == FaceExpr::LOVE) || (i == 7 && drawExpr == FaceExpr::WINK)));
+            g.fillRoundRect(bx, 183, 35, 18, 6, sel ? kCyan : kPlumGlass, sel ? 200 : 185);
+            g.textC(bx + 17, 188, kShort[i], sel ? kMidnight : kPearl, 1, 32);
+        }
+    }
     drawFooter(g, st, "", 0, 0);
+    // Tiny unobtrusive smiley pill in bottom-left to open/close Reaction Strip
+    g.fillRoundRect(10, 212, 24, 22, 7, s_reactionStripOpen ? kCyan : kPlumGlass, 210);
+    g.strokeRoundRect(15, 216, 14, 14, 7, s_reactionStripOpen ? kMidnight : kPearl, 220);
+    g.fillCircle(19, 221, 1, s_reactionStripOpen ? kMidnight : kPearl);
+    g.fillCircle(25, 221, 1, s_reactionStripOpen ? kMidnight : kPearl);
+    g.drawLineA(19, 225, 25, 225, s_reactionStripOpen ? kMidnight : kPearl, 220);
 }
 
 static void drawMenuIcon(const Gfx& g, int cx, int cy, int idx) {
@@ -4462,10 +4751,10 @@ static void drawSettings(const Gfx& g, const RuntimeStatus& st) {
         if (freeMb >= 1024) snprintf(vSd, sizeof(vSd), "%.1f GB FREE", freeMb / 1024.0f);
         else snprintf(vSd, sizeof(vSd), "%llu MB FREE", static_cast<unsigned long long>(freeMb));
     } else snprintf(vSd, sizeof(vSd), "NO SD (TAP)");
-    const char* keys[14] = {"WIFI","BLUETOOTH","BRIGHTNESS","AUDIO VOL","AI BACKEND","WAKE WORD","CONT LISTEN","LANGUAGE","THEMES","SLEEP MODE","TOUCH CAL","RELAY","STORAGE","ABOUT"};
-    const char* vals[14] = {vWifi, vBt, vBrt, vVol, "RELAY WSS", "NASHA", vCont, "EN", getWallpaperName(s_cfg.wallpaper), vSlp, nasha::touch::isReady() ? "TAP CAL" : "NO TOUCH", st.relayConnected ? "ONLINE" : "OFFLINE", vSd, "INFO >"};
+    const char* keys[15] = {"WIFI","BLUETOOTH","BRIGHTNESS","AUDIO VOL","AI BACKEND","WAKE WORD","CONT LISTEN","LANGUAGE","THEMES","SLEEP MODE","TOUCH CAL","RELAY","STORAGE","ABOUT","TOUCH PADS"};
+    const char* vals[15] = {vWifi, vBt, vBrt, vVol, "TINY+CLOUD", "NASHA", vCont, nasha::tiny_ai::getLangModeName(nasha::tiny_ai::getLangMode()), getWallpaperName(s_cfg.wallpaper), vSlp, nasha::touch::isReady() ? "TAP CAL" : "NO TOUCH", st.relayConnected ? "ONLINE" : "OFFLINE", vSd, "INFO >", s_touchPadsEnabled ? "ON" : "OFF"};
     int start = s_page * 4;
-    for (int i = 0; i < 4 && (start + i) < 14; ++i) {
+    for (int i = 0; i < 4 && (start + i) < 15; ++i) {
         int y = 44 + i * 39;
         g.card(12, y, 296, 33, 8, false);
         g.text(24, y + 13, keys[start + i], kPearl, 1, 140);

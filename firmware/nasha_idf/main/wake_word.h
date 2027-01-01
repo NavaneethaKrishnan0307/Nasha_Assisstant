@@ -72,6 +72,10 @@ float getMinWakeRms();
 // Feed speaker playback reference RMS for single-mic echo gating / future ESP-SR AEC.
 void onSpeakerReference(const int16_t* pcm16, size_t samples, uint32_t sampleRateHz);
 
+// Optional callback for local offline MultiNet6 commands (IDs 101..112).
+using OfflineCommandCallback = void(*)(const char* phrase);
+void setOfflineCommandCallback(OfflineCommandCallback cb);
+
 State getState();
 Diagnostics getDiagnostics();
 const char* getActiveSessionId();
