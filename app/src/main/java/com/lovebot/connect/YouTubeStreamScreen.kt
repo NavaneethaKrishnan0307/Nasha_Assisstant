@@ -748,9 +748,10 @@ fun YouTubeStreamScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         StatusRow(
-                            title = if (isRelayMode) "Cloudflare Relay WSS" else "Wi-Fi Connection",
+                            title = if (isRelayMode) "Cloudflare Relay WSS" else "LAN Stream Link",
                             value = when {
                                 isRelayMode && state.relayConnected -> "Connected (TLS/WSS)"
+                                !isRelayMode && state.wifiStatus == WifiConnectionStatus.DISCONNECTED && !state.isStreamingActive -> "Ready (Wi-Fi / Hotspot)"
                                 else -> state.wifiStatus.label
                             },
                             valueColor = when {

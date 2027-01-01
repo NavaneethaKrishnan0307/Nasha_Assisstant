@@ -235,7 +235,24 @@ object UniversalAudioCaptureManager {
             .edit()
             .putString(PREF_TRANSPORT_MODE, mode.name)
             .apply()
-        _state.update { it.copy(transportMode = mode, errorMessage = null) }
+        _state.update {
+            if (it.isStreamingActive) {
+                it.copy(transportMode = mode, errorMessage = null)
+            } else {
+                it.copy(
+                    transportMode = mode,
+                    streamingStatus = StreamingStatus.IDLE,
+                    wifiStatus = WifiConnectionStatus.DISCONNECTED,
+                    quotaExceeded = false,
+                    errorMessage = null,
+                    statusMessage = if (mode == AudioTransportMode.LOCAL_WIFI_UDP) {
+                        "Ready for Same Wi-Fi (LAN). Enter receiver IP (use :8889 for Mobile 2) and tap Start Streaming."
+                    } else {
+                        "Ready for Cloudflare Audio Relay."
+                    }
+                )
+            }
+        }
         if (mode == AudioTransportMode.CLOUDFLARE_RELAY) {
             refreshPairedDevices(context, silent = true)
         }
