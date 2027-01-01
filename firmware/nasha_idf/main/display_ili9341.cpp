@@ -892,6 +892,7 @@ void showNowPlaying(
     s_hasActiveMusic = true;
     // Never steal the screen away from ANY active view on background 'pause' ticks!
     // Only an active play/resume (paused == false) auto-opens YOUTUBE MUSIC.
+    const bool alreadyOnMusic = (nasha::ui::getScreen() == nasha::ui::Screen::SPOTIFY);
     const bool stayOnCurrent = paused;
     if (!stayOnCurrent) {
         s_mode = Mode::MUSIC;
@@ -900,7 +901,9 @@ void showNowPlaying(
     s_musicDirty = true;
     s_uiDirty = true;
 
-    if (stayOnCurrent || s_animActive || s_videoActive || s_animUiTask != nullptr) return;
+    // Skip blocking synchronous full-screen flush on 1 s ticks when already viewing MUSIC
+    // so incoming audio packets never stall waiting on TFT SPI/mutex.
+    if (stayOnCurrent || alreadyOnMusic || s_animActive || s_videoActive || s_animUiTask != nullptr) return;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(250)) != pdTRUE) return;
     renderLoveBotUiLocked(Mode::MUSIC, 0, 0, 0);
     s_musicDirty = false;

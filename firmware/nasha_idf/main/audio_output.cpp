@@ -22,14 +22,14 @@ static constexpr size_t kLanPrebufferBytes     = 19200;       // 0.4 s fast star
 static constexpr size_t kRemoteTtsPrebufBytes  = 96000;       // 2.0 s cushion for remote HTTPS TTS downloads over hotspots
 static constexpr size_t kFullUtterCapBytes     = 576000;      // 12.0 s full-utterance buffer for remote WSS (zero stops!)
 static constexpr size_t kTtsRebufferBytes      = 24000;       // 0.5 s re-prebuffer after true DMA-grace underrun
-static constexpr size_t kMusicLanPrebufBytes     = 13440;       // 0.28 s multi-device anti-break start for LAN UDP
-static constexpr size_t kMusicLanWarmResumeBytes = 9600;        // 0.20 s multi-device warm resume for LAN UDP
+static constexpr size_t kMusicLanPrebufBytes     = 21600;       // 0.45 s zero-break multi-device cushion for LAN UDP
+static constexpr size_t kMusicLanWarmResumeBytes = 15360;       // 0.32 s smooth resume for LAN UDP
 static constexpr size_t kMusicWssPrebufBytes     = 480000;      // 10.0 s cushion in 2 MB PSRAM (absorbs 5-9 s cellular stalls cleanly!)
 static constexpr size_t kMusicWssWarmResumeBytes = 480000;      // 10.0 s warm resume cushion for remote WSS only
 static constexpr int64_t kUnderrunGraceMs      = 150;         // DMA still holds 213 ms; ignore brief ring-empty dips
 static constexpr int64_t kDmaTailDrainMs       = 220;         // Wait for 10x512 I2S DMA tail to drain before marking TTS done
 static constexpr uint32_t kSilentWssFlushCount = 15;          // ~3.0 s sustained silence @ 200 ms packets before flushing (keeps quiet song breaks intact!)
-static constexpr uint32_t kSilentUdpFlushCount = 12;          // ~0.24 s sustained silence @ 20 ms packets (fast stop without cutting quiet notes)
+static constexpr uint32_t kSilentUdpFlushCount = 35;          // ~0.70 s sustained silence @ 20 ms packets (keeps quiet vocal pauses intact!)
 static constexpr size_t kFadeInSamples         = 96;          // 4 ms pop-free start ramp @ 24 kHz
 static constexpr size_t kFadeOutSamples        = 96;          // 4 ms pop-free stop/tail ramp @ 24 kHz
 
