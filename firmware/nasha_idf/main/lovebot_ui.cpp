@@ -1317,15 +1317,34 @@ bool handleTap(int x, int y) {
                 }
                 return true;
             }
-            // Living Mini Garden screen (water)
+            // Interactive Real Garden (tap any of 4 raised planter beds to PLANT / HARVEST, or WATER ALL button)
             if (s_fsSub == 1) {
-                if (y >= 162 && y <= 204 && x >= 68 && x <= 252) {
+                if (y >= 92 && y <= 156 && x >= 14 && x <= 306) {
+                    int slot = std::min(3, std::max(0, (x - 14) / 73));
+                    int res = nasha::face_studio::interactGardenPlot(slot);
+                    if (res == 3) {
+                        if (nasha::face_studio::getState().hasPendingCelebration) {
+                            s_fsPrevSub = 1;
+                            s_fsSub = 5;
+                        } else {
+                            showToast("HARVESTED! +35XP +1SEED");
+                        }
+                    } else if (res == 1) {
+                        showToast("PLANTED! +10 XP");
+                    } else if (res == 2) {
+                        showToast("TAP WATER TO GROW!");
+                    } else {
+                        showToast("NO SEEDS! CHECK-IN");
+                    }
+                    return true;
+                }
+                if (y >= 166 && y <= 204 && x >= 56 && x <= 264) {
                     bool ok = nasha::face_studio::waterGarden();
                     if (ok && nasha::face_studio::getState().hasPendingCelebration) {
                         s_fsPrevSub = 1;
                         s_fsSub = 5;
                     } else {
-                        showToast(ok ? "WATERED! +20 XP" : "WATERED TODAY");
+                        showToast(ok ? "WATERED! PLANTS GREW" : "PLANT A SEED FIRST");
                     }
                 }
                 return true;
@@ -3050,49 +3069,55 @@ static void drawTransfer(const Gfx& g, const RuntimeStatus& st) {
 static void drawMiniFaceCard(const Gfx& g, int x, int y, int w, int h, uint32_t tick, int previewExpr, bool showSparkle) {
     const auto& fs = nasha::face_studio::getState();
     const uint16_t eyeCol = getCustomEyeColor(FaceExpr::IDLE);
-    g.card(x, y, w, h, 14, true);
     const bool compact = (h <= 64);
-    int cx = x + w / 2;
-    int cy = compact ? (y + h / 2 + 5) : (y + h / 2 - 8);
     if (compact) {
-        // Compact avatar inside Evolution banner — crown/sprout/antenna cleanly INSIDE the card (zero header overlap!)
-        if (s_cfg.visorHalo) {
-            g.fillRoundRect(cx - 28, cy - 16, 56, 32, 10, kMidnight, 185);
-            g.strokeRoundRect(cx - 28, cy - 16, 56, 32, 10, eyeCol, 150);
-        }
+        // Clean compact Evolution avatar — NO double box, crown sits cleanly ABOVE visor with generous padding!
+        int cx = x + w / 2;
+        int visorY = y + 14;
+        int visorH = 32;
+        int cy = visorY + visorH / 2;
         if (fs.level >= 7) {
-            g.fillRect(cx - 8, y + 6, 16, 4, kAmber);
-            g.fillCircle(cx - 7, y + 5, 2, kAmber);
-            g.fillCircle(cx, y + 4, 2, kAmber);
-            g.fillCircle(cx + 7, y + 5, 2, kAmber);
+            g.fillRect(cx - 9, y + 6, 18, 4, kAmber);
+            g.fillCircle(cx - 8, y + 5, 2, kAmber);
+            g.fillCircle(cx, y + 3, 2, kAmber);
+            g.fillCircle(cx + 8, y + 5, 2, kAmber);
         } else if (fs.level >= 3) {
             g.fillRect(cx - 1, y + 6, 2, 6, kMint);
-            g.fillCircle(cx - 4, y + 5, 3, kMint);
-            g.fillCircle(cx + 4, y + 5, 3, kMint);
+            g.fillCircle(cx - 4, y + 4, 3, kMint);
+            g.fillCircle(cx + 4, y + 4, 3, kMint);
         } else {
             g.fillRect(cx - 1, y + 6, 2, 6, kLavender);
-            g.fillCircle(cx, y + 5, 2, eyeCol);
+            g.fillCircle(cx, y + 4, 2, eyeCol);
         }
+        g.fillRoundRect(cx - 28, visorY, 56, visorH, 10, kMidnight, 200);
+        g.strokeRoundRect(cx - 28, visorY, 56, visorH, 10, eyeCol, 190);
         if (fs.eyeStyle == 2) {
             for (int r = 0; r < 3; ++r) {
                 for (int c = 0; c < 3; ++c) {
-                    g.fillRect(cx - 18 + c * 4, cy - 7 + r * 4, 3, 3, eyeCol);
-                    g.fillRect(cx + 7 + c * 4, cy - 7 + r * 4, 3, 3, eyeCol);
+                    g.fillRect(cx - 18 + c * 4, cy - 8 + r * 4, 3, 3, eyeCol);
+                    g.fillRect(cx + 7 + c * 4, cy - 8 + r * 4, 3, 3, eyeCol);
                 }
             }
         } else if (fs.eyeStyle == 3) {
-            g.fillRoundRect(cx - 20, cy - 5, 16, 8, 4, eyeCol);
-            g.fillRoundRect(cx + 4, cy - 5, 16, 8, 4, eyeCol);
+            g.fillRoundRect(cx - 20, cy - 6, 16, 7, 3, eyeCol);
+            g.fillRoundRect(cx + 4, cy - 6, 16, 7, 3, eyeCol);
         } else {
-            int rad = (fs.eyeStyle == 1) ? 7 : 5;
-            g.fillRoundRect(cx - 20, cy - 9, 14, 14, rad, eyeCol);
-            g.fillRoundRect(cx + 6, cy - 9, 14, 14, rad, eyeCol);
-            g.fillCircle(cx - 15, cy - 4, 2, kPearl, 230);
-            g.fillCircle(cx + 11, cy - 4, 2, kPearl, 230);
+            int rad = (fs.eyeStyle == 1) ? 6 : 4;
+            g.fillRoundRect(cx - 18, cy - 9, 12, 12, rad, eyeCol);
+            g.fillRoundRect(cx + 6, cy - 9, 12, 12, rad, eyeCol);
+            g.fillCircle(cx - 14, cy - 5, 2, kPearl, 230);
+            g.fillCircle(cx + 10, cy - 5, 2, kPearl, 230);
         }
-        for (int i = -5; i <= 5; ++i) g.fillCircle(cx + i, cy + 9 - (i * i) / 10, 1, eyeCol, 220);
+        if (fs.blushOn) {
+            g.fillRoundRect(cx - 22, cy + 4, 7, 3, 1, kRose, 175);
+            g.fillRoundRect(cx + 15, cy + 4, 7, 3, 1, kRose, 175);
+        }
+        for (int i = -6; i <= 6; ++i) g.fillCircle(cx + i, cy + 9 - (i * i) / 12, 1, eyeCol, 225);
         return;
     }
+    g.card(x, y, w, h, 14, true);
+    int cx = x + w / 2;
+    int cy = y + h / 2 - 8;
     if (s_cfg.visorHalo) {
         g.fillRoundRect(cx - 44, cy - 26, 88, 52, 16, kMidnight, 185);
         g.strokeRoundRect(cx - 44, cy - 26, 88, 52, 16, eyeCol, 150);
@@ -3149,101 +3174,181 @@ static void drawMiniFaceCard(const Gfx& g, int x, int y, int w, int h, uint32_t 
     }
 }
 
+static void drawFaceStudioTileIcon(const Gfx& g, int cx, int cy, int idx) {
+    // Crisp glowing vector icons matching user's exact reference (img-3): Eye, 5-Point Star, Leaf, Trophy
+    switch (idx) {
+        case 0: { // Cyan almond Eye with dark iris ring & solid cyan pupil
+            g.fillCircle(cx, cy, 15, kCyan, 28);
+            for (int dx = -14; dx <= 14; ++dx) {
+                float u = static_cast<float>(dx) / 14.0f;
+                int half = static_cast<int>(8.5f * (1.0f - u * u));
+                if (half > 0) g.fillRect(cx + dx, cy - half, 1, half * 2, kCyan);
+            }
+            g.fillCircle(cx, cy, 5, kPlumGlass);
+            g.fillCircle(cx, cy, 3, kCyan);
+            break;
+        }
+        case 1: { // Mint 5-point rounded Star
+            const uint16_t sc = rgb565(98, 226, 158);
+            g.fillCircle(cx, cy, 14, sc, 28);
+            for (int y = -12; y <= 12; ++y) {
+                for (int x = -13; x <= 13; ++x) {
+                    float a = std::atan2(static_cast<float>(y), static_cast<float>(x)) + 1.570796f;
+                    float r = std::sqrt(static_cast<float>(x * x + y * y));
+                    float sector = std::cos(5.0f * a);
+                    float maxR = 8.4f + 4.4f * sector;
+                    if (r <= maxR) g.px(cx + x, cy + y, sc);
+                }
+            }
+            break;
+        }
+        case 2: { // Green tilted Leaf with dark central vein & stem
+            const uint16_t lc = rgb565(94, 206, 108);
+            g.fillCircle(cx, cy, 14, lc, 28);
+            for (int i = -9; i <= 9; ++i) {
+                float u = static_cast<float>(i) / 9.0f;
+                int half = static_cast<int>(7.0f * std::sqrt(std::max(0.0f, 1.0f - u * u)));
+                for (int d = -half; d <= half; ++d) {
+                    int px = cx + i - d / 2;
+                    int py = cy - i - d / 2;
+                    g.px(px, py, lc);
+                }
+            }
+            // Curved dark center vein & stem
+            for (int i = -10; i <= 5; ++i) {
+                int vx = cx + i;
+                int vy = cy - i + (i < 0 ? 1 : 0);
+                g.fillRect(vx, vy, 2, 2, (i < -7) ? lc : kPlumGlass);
+            }
+            g.fillRect(cx - 10, cy + 9, 2, 3, lc);
+            break;
+        }
+        default: { // Amber/Gold Trophy Cup with curved handles, stem & flat base
+            const uint16_t tc = rgb565(242, 178, 72);
+            g.fillCircle(cx, cy, 14, tc, 28);
+            // Side handles
+            g.strokeRoundRect(cx - 13, cy - 9, 7, 9, 3, tc, 245);
+            g.strokeRoundRect(cx + 6, cy - 9, 7, 9, 3, tc, 245);
+            // Cup bowl
+            g.fillRoundRect(cx - 8, cy - 11, 16, 11, 3, tc);
+            g.fillRoundRect(cx - 6, cy - 3, 12, 6, 4, tc);
+            // Stem & wide base
+            g.fillRect(cx - 2, cy + 2, 4, 6, tc);
+            g.fillRoundRect(cx - 7, cy + 7, 14, 3, 1, tc);
+            break;
+        }
+    }
+}
+
 static void drawLivingGardenScene(const Gfx& g, int gx, int gy, int gw, int gh, uint8_t stage, uint32_t tick) {
+    const auto& fs = nasha::face_studio::getState();
     const float hr = getDayHourFloat();
     bool isNight = (hr >= 19.0f || hr < 5.5f);
-    uint16_t skyTop = isNight ? rgb565(12, 16, 46)
-        : (hr < 7.5f || hr >= 16.5f) ? rgb565(112, 72, 128) : rgb565(56, 152, 224);
-    uint16_t skyBot = isNight ? rgb565(34, 42, 92)
-        : (hr < 7.5f || hr >= 16.5f) ? rgb565(250, 174, 114) : rgb565(184, 232, 244);
+    uint16_t skyTop = isNight ? rgb565(14, 18, 48)
+        : (hr < 7.5f || hr >= 16.5f) ? rgb565(104, 68, 126) : rgb565(62, 162, 232);
+    uint16_t skyBot = isNight ? rgb565(36, 48, 98)
+        : (hr < 7.5f || hr >= 16.5f) ? rgb565(248, 168, 108) : rgb565(198, 238, 248);
     for (int y = 0; y < gh; ++y) {
         g.fillRect(gx, gy + y, gw, 1, blend565(skyTop, skyBot, static_cast<uint8_t>((y * 255) / gh)));
     }
-    if (isNight || stage >= 3) {
+    if (isNight) {
         for (int i = 0; i < 16; ++i) {
             uint8_t a = static_cast<uint8_t>(120 + 120 * std::sin(tick * 0.3f + i));
-            g.fillCircle(gx + 10 + (i * 47) % (gw - 20), gy + 8 + (i * 23) % 44, 1, kPearl, a);
+            g.fillCircle(gx + 10 + (i * 47) % (gw - 20), gy + 6 + (i * 19) % 34, 1, kPearl, a);
         }
-        g.fillCircle(gx + gw - 36, gy + 24, 9, rgb565(255, 246, 204));
-        g.fillCircle(gx + gw - 40, gy + 22, 8, skyTop);
+        g.fillCircle(gx + gw - 30, gy + 20, 8, rgb565(255, 246, 204));
+        g.fillCircle(gx + gw - 34, gy + 18, 7, skyTop);
     } else {
         int sx = gx + 36 + static_cast<int>(((hr - 5.5f) / 13.5f) * (gw - 72));
-        if (sx < gx + 20) sx = gx + 20;
-        if (sx > gx + gw - 20) sx = gx + gw - 20;
-        g.fillCircle(sx, gy + 26, 15, rgb565(255, 220, 116), 95);
-        g.fillCircle(sx, gy + 26, 9, rgb565(255, 248, 198));
+        g.fillCircle(std::clamp(sx, gx + 20, gx + gw - 20), gy + 20, 14, rgb565(255, 224, 124), 95);
+        g.fillCircle(std::clamp(sx, gx + 20, gx + gw - 20), gy + 20, 8, rgb565(255, 248, 200));
     }
 
-    uint16_t hillBack = (stage == 0) ? rgb565(98, 156, 88) : (stage >= 3 ? rgb565(46, 112, 92) : rgb565(82, 168, 92));
-    uint16_t groundFg = (stage == 0) ? rgb565(122, 82, 54) : (stage >= 3 ? rgb565(34, 88, 78) : rgb565(76, 148, 74));
+    // Distant lush rolling hills & picket fence for real garden depth
+    uint16_t hillBack = isNight ? rgb565(28, 56, 62) : rgb565(84, 168, 92);
+    uint16_t lawnCol  = isNight ? rgb565(22, 62, 48) : rgb565(68, 152, 72);
     for (int x = 0; x < gw; x += 2) {
-        int hy = gy + gh - 46 + static_cast<int>(6.0f * std::sin(x * 0.03f));
+        int hy = gy + 42 + static_cast<int>(5.0f * std::sin(x * 0.025f));
         g.fillRect(gx + x, hy, 2, gy + gh - hy, hillBack);
     }
-    g.fillRect(gx, gy + gh - 28, gw, 28, groundFg);
-
-    if (stage == 0) {
-        g.fillRect(gx + 34, gy + gh - 50, 4, 26, rgb565(132, 88, 52));
-        g.fillRoundRect(gx + 22, gy + gh - 56, 28, 12, 2, rgb565(178, 126, 78));
-        for (int i = 0; i < 2; ++i) {
-            int px = gx + 108 + i * 76;
-            g.fillRect(px, gy + gh - 34, 2, 10, kMint);
-            g.fillCircle(px - 4, gy + gh - 36, 4, rgb565(98, 224, 128));
-            g.fillCircle(px + 5, gy + gh - 36, 4, rgb565(122, 240, 142));
-        }
-        return;
+    // Cozy wooden picket fence along horizon
+    for (int x = gx + 6; x < gx + gw - 6; x += 18) {
+        g.fillRoundRect(x, gy + 36, 5, 22, 1, isNight ? rgb565(120, 114, 118) : rgb565(232, 218, 196));
     }
-
-    for (int i = 0; i < 6; ++i) {
-        g.fillRoundRect(gx + 26 + i * 44, gy + gh - 52, 5, 18, 1, rgb565(228, 214, 192), 200);
-    }
-    g.fillRectA(gx + 22, gy + gh - 46, 232, 3, rgb565(214, 198, 174), 190);
-    for (int i = 0; i < 4; ++i) {
-        g.fillRoundRect(gx + 132 + i * 16, gy + gh - 22 + (i % 2) * 5, 12, 6, 3, rgb565(198, 198, 206));
-    }
-    static const uint16_t kFlw[4] = {rgb565(255, 134, 188), rgb565(255, 226, 98), rgb565(194, 148, 255), kPearl};
-    for (int i = 0; i < 10; ++i) {
-        int fx = gx + 18 + (i * 29) % (gw - 36);
-        int fy = gy + gh - 26 + (i % 3) * 8;
-        g.fillRect(fx, fy, 2, 6, rgb565(64, 168, 84));
-        g.fillCircle(fx + 1, fy - 1, 3, kFlw[i % 4]);
-    }
-    if (stage == 1) {
-        int bx = gx + 80 + static_cast<int>((tick * 2) % 140);
-        int by = gy + 48 + static_cast<int>(8.0f * std::sin(tick * 0.35f));
-        g.fillCircle(bx - 3, by, 3, kAmber);
-        g.fillCircle(bx + 3, by, 3, kRose);
-    }
+    g.fillRect(gx + 4, gy + 43, gw - 8, 3, isNight ? rgb565(104, 98, 102) : rgb565(214, 196, 172));
+    // Foreground rich lawn
+    g.fillRect(gx, gy + 54, gw, gh - 54, lawnCol);
+    // Subtle garden lantern on right edge when Pond/Grove unlocked
     if (stage >= 2) {
-        g.fillRoundRect(gx + 86, gy + gh - 30, 124, 24, 12, rgb565(36, 152, 224));
-        g.fillRoundRect(gx + 94, gy + gh - 26, 108, 16, 8, rgb565(64, 188, 244), 190);
-        int fx = gx + 114 + static_cast<int>((tick * 2) % 68);
-        g.fillRoundRect(fx, gy + gh - 19, 10, 4, 2, rgb565(255, 128, 62));
-        g.fillRoundRect(gx + 132, gy + gh - 38, 36, 10, 4, rgb565(168, 112, 68));
-        g.fillRect(gx + 132, gy + gh - 44, 3, 12, rgb565(142, 92, 54));
-        g.fillRect(gx + 165, gy + gh - 44, 3, 12, rgb565(142, 92, 54));
-        for (int i = 0; i < 2; ++i) {
-            int lx = gx + 54 + i * 188;
-            g.fillRect(lx, gy + gh - 42, 4, 18, rgb565(104, 96, 118));
-            g.fillCircle(lx + 2, gy + gh - 44, 10, kAmber, 75);
-            g.fillRoundRect(lx - 2, gy + gh - 48, 8, 8, 2, kAmber);
+        int lx = gx + gw - 16;
+        g.fillRect(lx, gy + 38, 3, 20, rgb565(92, 86, 106));
+        g.fillCircle(lx + 1, gy + 36, 9, kAmber, 85);
+        g.fillRoundRect(lx - 2, gy + 33, 7, 7, 2, kAmber);
+    }
+
+    // 4 Interactive Raised Wooden Planter Beds (real planting setup!)
+    const uint16_t woodDark = rgb565(112, 68, 40);
+    const uint16_t woodLit  = rgb565(166, 108, 66);
+    const uint16_t soilCol  = rgb565(74, 46, 28);
+    const uint16_t soilFur  = rgb565(54, 32, 18);
+    static const uint16_t kCropMain[4] = {rgb565(255, 86, 134), rgb565(255, 214, 62), rgb565(188, 116, 255), kCyan};
+    static const uint16_t kCropMid[4]  = {rgb565(255, 192, 212), rgb565(126, 72, 34), rgb565(255, 232, 128), kPearl};
+
+    for (int i = 0; i < 4; ++i) {
+        int bx = gx + 6 + i * 71;
+        int by = gy + 74;
+        int bw = 64;
+        int bh = 30;
+        // Raised wooden bed frame + rich tilled soil
+        g.fillRoundRect(bx, by, bw, bh, 5, woodDark);
+        g.fillRoundRect(bx, by - 4, bw, 12, 4, woodLit);
+        g.fillRoundRect(bx + 4, by - 1, bw - 8, 16, 4, soilCol);
+        g.fillRect(bx + 8, by + 4, bw - 16, 2, soilFur);
+        g.fillRect(bx + 8, by + 9, bw - 16, 2, soilFur);
+
+        uint8_t pst = fs.plotState[i];
+        uint8_t crop = fs.plotCrop[i] & 3U;
+        int pcx = bx + bw / 2;
+        int pcy = by + 4;
+        int sway = static_cast<int>(1.5f * std::sin(tick * 0.2f + i * 1.4f));
+
+        if (pst == 0) {
+            // Empty soil — subtle '+' seed hint
+            g.fillRect(pcx - 4, pcy, 9, 2, kLavender);
+            g.fillRect(pcx, pcy - 4, 2, 9, kLavender);
+        } else if (pst == 1) {
+            // Fresh twin-leaf sprout
+            g.fillRect(pcx - 1, pcy - 10, 2, 12, rgb565(74, 206, 98));
+            g.fillCircle(pcx - 5 + sway, pcy - 11, 4, rgb565(104, 232, 122));
+            g.fillCircle(pcx + 5 + sway, pcy - 11, 4, rgb565(104, 232, 122));
+        } else if (pst == 2) {
+            // Growing leafy stem + closed flower bud
+            g.fillRect(pcx - 1, pcy - 20, 3, 22, rgb565(56, 178, 84));
+            g.fillRoundRect(pcx - 12, pcy - 11, 11, 5, 2, rgb565(82, 208, 102));
+            g.fillRoundRect(pcx + 2, pcy - 14, 11, 5, 2, rgb565(82, 208, 102));
+            g.fillCircle(pcx + sway, pcy - 23, 6, kCropMain[crop]);
+        } else {
+            // Full blooming flower ready to HARVEST (+35 XP & +1 SEED)!
+            g.fillRect(pcx - 2, pcy - 26, 4, 28, rgb565(48, 168, 76));
+            g.fillRoundRect(pcx - 14, pcy - 14, 13, 6, 3, rgb565(78, 208, 102));
+            g.fillRoundRect(pcx + 2, pcy - 16, 13, 6, 3, rgb565(78, 208, 102));
+            int fx = pcx + sway;
+            int fy = pcy - 29;
+            // Golden ready-to-harvest aura glow
+            uint8_t ga = static_cast<uint8_t>(60 + 45 * std::sin(tick * 0.35f + i));
+            g.fillCircle(fx, fy, 15, (crop == 3) ? kCyan : kAmber, ga);
+            g.fillCircle(fx - 7, fy, 6, kCropMain[crop]);
+            g.fillCircle(fx + 7, fy, 6, kCropMain[crop]);
+            g.fillCircle(fx, fy - 7, 6, kCropMain[crop]);
+            g.fillCircle(fx, fy + 6, 6, kCropMain[crop]);
+            g.fillCircle(fx, fy, 5, kCropMid[crop]);
         }
     }
-    if (stage >= 3) {
-        int tx = gx + 48, ty = gy + gh - 36;
-        g.fillRect(tx - 4, ty - 28, 8, 30, rgb565(112, 86, 128));
-        g.fillCircle(tx, ty - 38, 24, kCyan, 70);
-        g.fillCircle(tx - 10, ty - 34, 12, kMint, 210);
-        g.fillCircle(tx + 12, ty - 34, 12, kViolet, 210);
-        g.fillCircle(tx, ty - 46, 13, kCyan, 225);
-        g.fillCircle(tx, ty - 38, 7, kPearl, 220);
-        for (int i = 0; i < 12; ++i) {
-            int fx = gx + 14 + (static_cast<int>(i * 41 + tick * 2 + 8.0f * std::sin(tick * 0.2f + i)) % (gw - 28));
-            if (fx < gx + 14) fx += (gw - 28);
-            int fy = gy + 24 + (i * 19) % (gh - 42);
-            uint8_t a = static_cast<uint8_t>(110 + 135 * std::sin(tick * 0.35f + i * 1.3f));
-            g.fillCircle(fx, fy, 2, (i % 2 == 0) ? kMint : kAmber, a);
-        }
+    // Small sparkling pond peek behind bed 3–4 if stage >= 2
+    if (stage >= 2) {
+        g.fillRoundRect(gx + 104, gy + 57, 84, 12, 6, rgb565(42, 168, 232), 200);
+        int koiX = gx + 120 + static_cast<int>((tick * 2) % 48);
+        g.fillRoundRect(koiX, gy + 61, 8, 3, 1, rgb565(255, 132, 68));
     }
 }
 
@@ -3308,16 +3413,16 @@ static void drawFaceStudio(const Gfx& g, const RuntimeStatus& st) {
         drawHeader(g, ghdr, true, st);
         g.card(10, 38, 300, 118, 12, true);
         drawLivingGardenScene(g, 14, 42, 292, 110, fs.gardenStage, st.tick);
-        for (int i = 0; i < 4; ++i) {
-            int dx = 136 + i * 16;
-            g.fillCircle(dx, 145, (i == fs.gardenStage) ? 4 : 3, (i <= fs.gardenStage) ? kMint : kMutedText);
-        }
-        char wd[40]; snprintf(wd, sizeof(wd), "%uD  SEEDS:%u  MOOD:%u%%", fs.gardenWaterDays, fs.seeds, fs.moodPct);
-        g.textC(160, 160, wd, kCyan, 1, 290);
-        bool canW = nasha::face_studio::canWaterToday();
-        g.card(70, 172, 180, 28, 10, canW);
-        g.textC(160, 182, canW ? "WATER (+20 XP)" : "WATERED TODAY", canW ? kCyan : kMutedText, 1, 168);
-        drawFooter(g, st, fs.gardenStage >= 3 ? "MAX" : "NEXT", 0, 0);
+        char wd[48];
+        snprintf(wd, sizeof(wd), "SEEDS:%u  HARVEST:%lu  MOOD:%u%%", fs.seeds, static_cast<unsigned long>(fs.harvestCount), fs.moodPct);
+        g.textC(160, 159, wd, kCyan, 1, 296);
+        bool canW = nasha::face_studio::canWaterToday() || nasha::face_studio::hasAnyGrowingPlot();
+        g.card(58, 171, 204, 29, 10, canW);
+        const char* wLbl = nasha::face_studio::hasPlotReadyToHarvest()
+            ? "TAP FLOWER TO HARVEST!"
+            : (nasha::face_studio::hasAnyGrowingPlot() ? "WATER ALL (+GROW)" : "TAP EMPTY BED TO PLANT");
+        g.textC(160, 181, wLbl, canW ? kMint : kAmber, 1, 192);
+        drawFooter(g, st, fs.gardenStage >= 3 ? "MAX" : "", 0, 0);
         return;
     }
 
@@ -3421,16 +3526,12 @@ static void drawFaceStudio(const Gfx& g, const RuntimeStatus& st) {
     g.fillRoundRect(24, 182, std::max(5, static_cast<int>(((fs.xp % 100U) * 94U) / 100U)), 6, 3, kMint);
 
     const char* kT[4] = {"FACES", "EVOLVE", "GARDEN", "BADGES"};
-    char bdgSub[16]; snprintf(bdgSub, sizeof(bdgSub), "%d/8", nasha::face_studio::getUnlockedBadgeCount());
-    const char* kS[4] = {nasha::face_studio::getEyeStyleName(fs.eyeStyle), "TASKS", nasha::face_studio::getGardenName(fs.gardenStage), bdgSub};
-    const uint16_t kC[4] = {kCyan, kMint, rgb565(98, 224, 128), kAmber};
     for (int i = 0; i < 4; ++i) {
         int x = 140 + (i % 2) * 88;
         int y = 42 + (i / 2) * 62;
         g.card(x, y, 82, 56, 10, i == 0);
-        g.fillCircle(x + 41, y + 18, 9, kC[i], 100);
-        g.textC(x + 41, y + 32, kT[i], kPearl, 1, 76);
-        g.textC(x + 41, y + 43, kS[i], kC[i], 1, 76);
+        drawFaceStudioTileIcon(g, x + 41, y + 20, i);
+        g.textC(x + 41, y + 40, kT[i], kPearl, 1, 76);
         if (i == 1 && nasha::face_studio::hasPendingActionDot()) {
             g.fillCircle(x + 74, y + 8, 4, kRed);
         }

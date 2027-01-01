@@ -60,6 +60,16 @@ static void save() {
     nvs_set_u8(h, "dc", s_st.dailyChats);
     nvs_set_u8(h, "dg", s_st.dailyGames);
     nvs_set_u8(h, "dtm", s_st.dailyTaskClaimedMask);
+    nvs_set_u32(h, "hrv", s_st.harvestCount);
+    uint32_t packedPlots = (static_cast<uint32_t>(s_st.plotState[0]) & 0x3U)
+                         | ((static_cast<uint32_t>(s_st.plotState[1]) & 0x3U) << 2)
+                         | ((static_cast<uint32_t>(s_st.plotState[2]) & 0x3U) << 4)
+                         | ((static_cast<uint32_t>(s_st.plotState[3]) & 0x3U) << 6)
+                         | ((static_cast<uint32_t>(s_st.plotCrop[0]) & 0x3U) << 8)
+                         | ((static_cast<uint32_t>(s_st.plotCrop[1]) & 0x3U) << 10)
+                         | ((static_cast<uint32_t>(s_st.plotCrop[2]) & 0x3U) << 12)
+                         | ((static_cast<uint32_t>(s_st.plotCrop[3]) & 0x3U) << 14);
+    nvs_set_u32(h, "plt", packedPlots);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -170,6 +180,14 @@ void init() {
         nvs_get_u8(h, "dc", &s_st.dailyChats);
         nvs_get_u8(h, "dg", &s_st.dailyGames);
         nvs_get_u8(h, "dtm", &s_st.dailyTaskClaimedMask);
+        nvs_get_u32(h, "hrv", &s_st.harvestCount);
+        uint32_t packedPlots = 0;
+        if (nvs_get_u32(h, "plt", &packedPlots) == ESP_OK) {
+            for (int i = 0; i < 4; ++i) {
+                s_st.plotState[i] = static_cast<uint8_t>((packedPlots >> (i * 2)) & 0x3U);
+                s_st.plotCrop[i]  = static_cast<uint8_t>((packedPlots >> (8 + i * 2)) & 0x3U);
+            }
+        }
         nvs_close(h);
     }
     if (s_st.level == 0) s_st.level = 1;
@@ -418,16 +436,66 @@ bool dailyCheckIn() {
     return true;
 }
 
+bool hasPlotReadyToHarvest() {
+    for (int i = 0; i < 4; ++i) if (s_st.plotState[i] >= 3) return true;
+    return false;
+}
+
+bool hasAnyGrowingPlot() {
+    for (int i = 0; i < 4; ++i) if (s_st.plotState[i] == 1 || s_st.plotState[i] == 2) return true;
+    return false;
+}
+
+int interactGardenPlot(int slot0to3) {
+    if (slot0to3 < 0 || slot0to3 > 3) return 0;
+    uint8_t st = s_st.plotState[slot0to3];
+    if (st == 0) {
+        bool allEmpty = (s_st.plotState[0] == 0 && s_st.plotState[1] == 0 &&
+                         s_st.plotState[2] == 0 && s_st.plotState[3] == 0);
+        if (s_st.seeds == 0 && !allEmpty) return 0; // Need seed
+        if (s_st.seeds > 0) s_st.seeds--;
+        s_st.plotState[slot0to3] = 1;
+        s_st.plotCrop[slot0to3] = static_cast<uint8_t>((slot0to3 + s_st.harvestCount) % 4U);
+        s_st.moodPct = static_cast<uint8_t>(std::min(100, static_cast<int>(s_st.moodPct) + 2));
+        addXp(10);
+        return 1; // Planted!
+    }
+    if (st >= 3) {
+        s_st.plotState[slot0to3] = 0;
+        s_st.harvestCount++;
+        s_st.seeds++;
+        s_st.moodPct = static_cast<uint8_t>(std::min(100, static_cast<int>(s_st.moodPct) + 5));
+        uint32_t gain = 35;
+        if ((s_st.harvestCount % 3U) == 0U) gain += 50; // Bonus harvest streak reward!
+        addXp(gain);
+        return 3; // Harvested!
+    }
+    return 2; // Growing — tap WATER to grow
+}
+
 bool waterGarden() {
     refreshDailyTasksIfNewDay();
+    bool grewAny = false;
+    for (int i = 0; i < 4; ++i) {
+        if (s_st.plotState[i] == 1 || s_st.plotState[i] == 2) {
+            s_st.plotState[i]++;
+            grewAny = true;
+        }
+    }
     int32_t tk = todayKey();
-    if (tk > 0 && s_st.lastWaterDayKey == tk) return false;
-    s_st.lastWaterDayKey = tk;
-    s_st.gardenWaterDays++;
-    s_st.dailyWater = 1;
-    s_st.dailyTaskClaimedMask |= (1U << 0);
-    s_st.moodPct = static_cast<uint8_t>(std::min(100, static_cast<int>(s_st.moodPct) + 6));
-    addXp(20);
+    bool firstToday = (tk == 0) || (s_st.lastWaterDayKey != tk);
+    if (!firstToday && !grewAny) return false;
+    if (firstToday) {
+        s_st.lastWaterDayKey = tk;
+        s_st.gardenWaterDays++;
+        s_st.dailyWater = 1;
+        s_st.dailyTaskClaimedMask |= (1U << 0);
+        s_st.moodPct = static_cast<uint8_t>(std::min(100, static_cast<int>(s_st.moodPct) + 6));
+        addXp(20);
+    } else {
+        s_st.moodPct = static_cast<uint8_t>(std::min(100, static_cast<int>(s_st.moodPct) + 2));
+        addXp(5);
+    }
     return true;
 }
 

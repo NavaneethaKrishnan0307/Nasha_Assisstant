@@ -50,6 +50,11 @@ struct State {
     uint8_t dailyGames = 0;
     uint8_t dailyTaskClaimedMask = 0;
 
+    // Interactive 4-plot Garden Beds (0=empty, 1=sprout, 2=bud, 3=bloom ready to harvest)
+    uint8_t plotState[4] = {1, 0, 0, 0};
+    uint8_t plotCrop[4] = {0, 1, 2, 3}; // 0=Rose, 1=Sunflower, 2=Tulip, 3=Lotus
+    uint32_t harvestCount = 0;
+
     // One-shot celebration popup state (not persisted)
     bool hasPendingCelebration = false;
     char pendingUnlockText[48] = "";
@@ -93,6 +98,9 @@ void recordReminderDone();
 void petRobot();
 bool dailyCheckIn();
 bool waterGarden();
+int interactGardenPlot(int slot0to3); // 0=no seeds, 1=planted, 2=growing, 3=harvested!
+bool hasPlotReadyToHarvest();
+bool hasAnyGrowingPlot();
 
 std::string getStatusJson();
 
