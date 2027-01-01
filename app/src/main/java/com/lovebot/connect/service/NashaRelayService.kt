@@ -625,6 +625,12 @@ class NashaRelayService : Service() {
         } else null
 
         var deferredPlayAction: com.lovebot.connect.assistant.model.DeviceActionCommand? = null
+        var deferredPlayTitle = ""
+        var deferredPlayArtist = "YouTube"
+        var deferredArtB64: String? = null
+        var deferredThumbUrl = ""
+        var deferredLiveIp = ""
+        var deferredUseCloudWake = false
         val finalReply = if (localReminderReply != null) {
             localReminderReply
         } else if (predefinedReply != null) {
@@ -638,16 +644,6 @@ class NashaRelayService : Service() {
                     applicationContext,
                     _uiState.value.telemetry.ip
                 )
-                if (pickedMode == com.lovebot.connect.audio.AudioTransportMode.CLOUDFLARE_RELAY) {
-                    sendMediaControlFull(
-                        action = "wake_lbra",
-                        track = "",
-                        artist = "",
-                        album = "",
-                        positionSec = 0L,
-                        durationSec = 0L
-                    )
-                }
                 val info = com.lovebot.connect.audio.YouTubeVideoResolver.resolveVideoInfo(localMusicQuery)
                 val realTitle = info?.title ?: localMusicQuery
                 val realArtist = info?.artist ?: "YouTube"
@@ -655,21 +651,14 @@ class NashaRelayService : Service() {
                 val artB64 = if (info != null) {
                     LoveBotDashboardSync.downloadThumbnailJpegBase64(info.thumbnailUrl)
                 } else null
-                markMediaPlaySent(realTitle)
-                sendMediaControlFull(
-                    action = "play",
-                    track = realTitle,
-                    artist = realArtist,
-                    album = "YouTube",
-                    positionSec = 0L,
-                    durationSec = 0L
-                )
-                if (!artB64.isNullOrBlank()) {
-                    sendAlbumArtB64(realTitle, artB64)
-                }
-                if (info != null && liveIp.isNotBlank() && liveIp != "0.0.0.0") {
-                    scope.launch { LoveBotDashboardSync.uploadAlbumArt(liveIp, info.thumbnailUrl) }
-                }
+                // Defer opening YOUTUBE MUSIC (action="play") until AFTER Kokoro finishes speaking
+                // the song announcement so ESP32 stays on HOME while speaking.
+                deferredPlayTitle = realTitle
+                deferredPlayArtist = realArtist
+                deferredArtB64 = artB64
+                deferredThumbUrl = info?.thumbnailUrl.orEmpty()
+                deferredLiveIp = liveIp
+                deferredUseCloudWake = (pickedMode == com.lovebot.connect.audio.AudioTransportMode.CLOUDFLARE_RELAY)
                 deferredPlayAction = com.lovebot.connect.assistant.model.DeviceActionCommand(
                     type = "play_youtube",
                     query = realTitle,
@@ -707,16 +696,6 @@ class NashaRelayService : Service() {
                         applicationContext,
                         _uiState.value.telemetry.ip
                     )
-                    if (pickedMode == com.lovebot.connect.audio.AudioTransportMode.CLOUDFLARE_RELAY) {
-                        sendMediaControlFull(
-                            action = "wake_lbra",
-                            track = "",
-                            artist = "",
-                            album = "",
-                            positionSec = 0L,
-                            durationSec = 0L
-                        )
-                    }
                     val q = deviceAction.query?.trim().takeUnless { it.isNullOrEmpty() }
                         ?: listOfNotNull(deviceAction.title, deviceAction.artist).joinToString(" ").trim()
                     val info = if (q.isNotEmpty()) {
@@ -727,22 +706,13 @@ class NashaRelayService : Service() {
                         LoveBotDashboardSync.downloadThumbnailJpegBase64(info.thumbnailUrl)
                     } else null
                     if (info != null) {
-                        markMediaPlaySent(info.title)
-                        sendMediaControlFull(
-                            action = "play",
-                            track = info.title,
-                            artist = info.artist,
-                            album = "YouTube",
-                            positionSec = 0L,
-                            durationSec = 0L
-                        )
-                        if (!artB64.isNullOrBlank()) {
-                            sendAlbumArtB64(info.title, artB64)
-                        }
-                        if (liveIp.isNotBlank() && liveIp != "0.0.0.0") {
-                            scope.launch { LoveBotDashboardSync.uploadAlbumArt(liveIp, info.thumbnailUrl) }
-                        }
+                        deferredPlayTitle = info.title
+                        deferredPlayArtist = info.artist
+                        deferredArtB64 = artB64
+                        deferredThumbUrl = info.thumbnailUrl
+                        deferredLiveIp = liveIp
                     }
+                    deferredUseCloudWake = (pickedMode == com.lovebot.connect.audio.AudioTransportMode.CLOUDFLARE_RELAY)
                     deviceAction.copy(
                         type = "play_youtube",
                         title = info?.title ?: deviceAction.title,
@@ -828,17 +798,52 @@ class NashaRelayService : Service() {
             dspSettings
         )
 
+        fun dispatchDeferredYouTubePlay() {
+            val act = deferredPlayAction ?: return
+            if (deferredUseCloudWake) {
+                sendMediaControlFull(
+                    action = "wake_lbra",
+                    track = "",
+                    artist = "",
+                    album = "",
+                    positionSec = 0L,
+                    durationSec = 0L
+                )
+            }
+            if (deferredPlayTitle.isNotBlank()) {
+                markMediaPlaySent(deferredPlayTitle)
+                sendMediaControlFull(
+                    action = "play",
+                    track = deferredPlayTitle,
+                    artist = deferredPlayArtist,
+                    album = "YouTube",
+                    positionSec = 0L,
+                    durationSec = 0L
+                )
+                if (!deferredArtB64.isNullOrBlank()) {
+                    sendAlbumArtB64(deferredPlayTitle, deferredArtB64!!)
+                }
+                if (deferredThumbUrl.isNotBlank() && deferredLiveIp.isNotBlank() && deferredLiveIp != "0.0.0.0") {
+                    val ip = deferredLiveIp
+                    val url = deferredThumbUrl
+                    scope.launch { LoveBotDashboardSync.uploadAlbumArt(ip, url) }
+                }
+            }
+            deviceActionExecutor.execute(act)
+        }
+
         if (processedPcm24k.isNotEmpty()) {
             sendTtsToEsp32(sessionId, processedPcm24k)
             if (deferredPlayAction != null) {
-                // Wait until the short "<song> song playing." announcement finishes before launching the song!
+                // Step 1 finished: wait until "<song> song playing." finishes speaking on HOME
                 val speakWaitMs = ((processedPcm24k.size.toLong() * 1000L) / 48_000L).coerceIn(1_200L, 4_500L) + 1_200L
                 delay(speakWaitMs)
-                deviceActionExecutor.execute(deferredPlayAction!!)
+                // Step 2 & 3: now open YOUTUBE MUSIC on ESP32 + send notification & stream prompt
+                dispatchDeferredYouTubePlay()
             }
             scheduleMusicResume(processedPcm24k.size)
         } else {
-            deferredPlayAction?.let { deviceActionExecutor.execute(it) }
+            dispatchDeferredYouTubePlay()
             resumeMusicIfDucked()
         }
         _uiState.value = _uiState.value.copy(phase = NashaRelayUiState.Phase.CONNECTED)
