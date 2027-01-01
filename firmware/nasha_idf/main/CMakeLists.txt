@@ -48,8 +48,11 @@ idf_component_register(
         fatfs
         sdmmc
         vfs
+        spiffs
         freertos
         esp_websocket_client
         espressif__esp-sr
         espressif__esp_new_jpeg
 )
+
+spiffs_create_partition_image(garden "${CMAKE_CURRENT_SOURCE_DIR}/garden_assets" FLASH_IN_PROJECT)

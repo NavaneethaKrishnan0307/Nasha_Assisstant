@@ -4,6 +4,7 @@
 #include "arcade_games.h"
 #include "audio_output.h"
 #include "face_studio.h"
+#include "gif_decoder.h"
 #include "lbra_audio_receiver.h"
 #include "relay_client.h"
 #include "sd_store.h"
@@ -20,6 +21,7 @@
 #include "esp_jpeg_dec.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_spiffs.h"
 #include "esp_timer.h"
 #include "mbedtls/base64.h"
 #include "nvs.h"
@@ -30,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <new>
 
 namespace nasha::ui {
 
@@ -601,6 +604,295 @@ static float getDayHourFloat() {
 
 void setSkyTimeOverride(int hour0to23OrNeg1) {
     s_skyHourOverride = (hour0to23OrNeg1 >= 0 && hour0to23OrNeg1 <= 23) ? hour0to23OrNeg1 : -1;
+}
+
+static int s_gardenStageOverride = -1; // -1 = use actual saved face_studio stage
+
+void setGardenStageOverride(int stage0to3OrNeg1) {
+    if (stage0to3OrNeg1 >= 0 && stage0to3OrNeg1 <= 3) s_gardenStageOverride = stage0to3OrNeg1;
+    else s_gardenStageOverride = -1;
+}
+
+void openGardenScreen() {
+    s_screen = Screen::FACE_STUDIO;
+    s_fsSub = 1;
+}
+
+static inline uint8_t getEffectiveGardenStage() {
+    if (s_gardenStageOverride >= 0 && s_gardenStageOverride <= 3) {
+        return static_cast<uint8_t>(s_gardenStageOverride);
+    }
+    uint8_t gs = nasha::face_studio::getState().gardenStage;
+    return (gs > 3) ? 3 : gs;
+}
+
+// ============================================================
+// Dedicated 4 MB /garden SPIFFS GIF89a Player + Interactive FX
+// ============================================================
+struct GardenParticle {
+    float x = 0, y = 0, vx = 0, vy = 0;
+    uint8_t life = 0, maxLife = 1, kind = 0; // 0=spark, 1=petal, 2=rain, 3=ember, 4=firefly
+    uint16_t color = 0xFFFF;
+};
+
+struct GardenRipple {
+    int16_t x = 0, y = 0;
+    uint8_t age = 0, maxAge = 0;
+};
+
+struct GardenButterfly {
+    float x = 0, y = 0, vx = 0, vy = 0, phase = 0;
+    uint16_t color = 0xFFFF;
+    uint8_t active = 0;
+};
+
+struct GardenFxState {
+    GardenParticle particles[28] = {};
+    GardenRipple ripples[4] = {};
+    GardenButterfly butterflies[3] = {};
+    bool meteorActive = false;
+    float meteorX = 0, meteorY = 0, meteorVx = 0, meteorVy = 0;
+    uint8_t meteorLife = 0;
+    uint8_t sunBoost = 0;
+    uint8_t lanternBoost = 0;
+    uint8_t treeBoost = 0;
+    uint8_t rainTimer = 0;
+    uint32_t rng = 0x9E3779B9U;
+};
+
+static GardenFxState s_gfxFx;
+static bool s_gardenSpiffsMounted = false;
+static uint8_t* s_gardenGifData = nullptr;
+static size_t s_gardenGifLen = 0;
+static uint16_t* s_gardenCanvas = nullptr; // 320x128 RGB565 in PSRAM
+static nasha::gif::GifPlayer* s_gardenPlayer = nullptr;
+static int s_gardenLoadedStage = -1;
+static int64_t s_gardenNextFrameMs = 0;
+
+static inline uint32_t gfxRand() {
+    uint32_t x = s_gfxFx.rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    s_gfxFx.rng = x;
+    return x;
+}
+
+static bool mountGardenSpiffs() {
+    if (s_gardenSpiffsMounted) return true;
+    esp_vfs_spiffs_conf_t conf = {};
+    conf.base_path = "/garden";
+    conf.partition_label = "garden";
+    conf.max_files = 4;
+    conf.format_if_mount_failed = false;
+    esp_err_t err = esp_vfs_spiffs_register(&conf);
+    if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+        s_gardenSpiffsMounted = true;
+        size_t total = 0, used = 0;
+        if (esp_spiffs_info("garden", &total, &used) == ESP_OK) {
+            ESP_LOGI(TAG, "Mounted /garden SPIFFS: %u/%u bytes used", static_cast<unsigned>(used), static_cast<unsigned>(total));
+        }
+        return true;
+    }
+    ESP_LOGW(TAG, "Failed to mount /garden SPIFFS: %s", esp_err_to_name(err));
+    return false;
+}
+
+static bool ensureGardenGifLoaded(uint8_t stage) {
+    if (stage > 3) stage = 3;
+    if (s_gardenLoadedStage == static_cast<int>(stage) && s_gardenPlayer && s_gardenPlayer->isValid()) {
+        return true;
+    }
+    if (!mountGardenSpiffs()) return false;
+
+    char path[32];
+    snprintf(path, sizeof(path), "/garden/garden_s%u.gif", static_cast<unsigned>(stage + 1));
+    FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        ESP_LOGW(TAG, "Garden GIF not found: %s", path);
+        return false;
+    }
+    std::fseek(f, 0, SEEK_END);
+    long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (sz <= 32 || sz > 1024 * 1024) {
+        std::fclose(f);
+        return false;
+    }
+
+    if (s_gardenGifData) { heap_caps_free(s_gardenGifData); s_gardenGifData = nullptr; }
+    s_gardenGifData = static_cast<uint8_t*>(heap_caps_malloc(static_cast<size_t>(sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!s_gardenGifData) { std::fclose(f); return false; }
+
+    size_t got = std::fread(s_gardenGifData, 1, static_cast<size_t>(sz), f);
+    std::fclose(f);
+    if (got != static_cast<size_t>(sz)) {
+        heap_caps_free(s_gardenGifData);
+        s_gardenGifData = nullptr;
+        return false;
+    }
+    s_gardenGifLen = got;
+
+    if (!s_gardenCanvas) {
+        s_gardenCanvas = static_cast<uint16_t*>(heap_caps_malloc(320U * 128U * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+    if (!s_gardenPlayer) {
+        void* mem = heap_caps_malloc(sizeof(nasha::gif::GifPlayer), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (mem) s_gardenPlayer = new (mem) nasha::gif::GifPlayer();
+    }
+    if (!s_gardenCanvas || !s_gardenPlayer) return false;
+
+    if (!s_gardenPlayer->init(s_gardenGifData, s_gardenGifLen, s_gardenCanvas, 320, 128)) {
+        ESP_LOGW(TAG, "Invalid GIF header: %s", path);
+        s_gardenLoadedStage = -1;
+        return false;
+    }
+    s_gardenPlayer->decodeNextFrame();
+    s_gardenLoadedStage = static_cast<int>(stage);
+    s_gardenNextFrameMs = (esp_timer_get_time() / 1000LL) + static_cast<int64_t>(s_gardenPlayer->lastDelayMs());
+    ESP_LOGI(TAG, "Loaded %s (%u bytes, %dx%d)", path, static_cast<unsigned>(s_gardenGifLen),
+             s_gardenPlayer->width(), s_gardenPlayer->height());
+    return true;
+}
+
+static void spawnGardenParticle(float x, float y, float vx, float vy, uint8_t life, uint8_t kind, uint16_t col) {
+    for (int i = 0; i < 28; ++i) {
+        if (s_gfxFx.particles[i].life == 0) {
+            s_gfxFx.particles[i] = {x, y, vx, vy, life, life, kind, col};
+            return;
+        }
+    }
+}
+
+static void spawnGardenRipple(int x, int y, uint8_t maxAge = 20) {
+    for (int i = 0; i < 4; ++i) {
+        if (s_gfxFx.ripples[i].age >= s_gfxFx.ripples[i].maxAge) {
+            s_gfxFx.ripples[i] = {static_cast<int16_t>(x), static_cast<int16_t>(y), 0, maxAge};
+            return;
+        }
+    }
+    s_gfxFx.ripples[0] = {static_cast<int16_t>(x), static_cast<int16_t>(y), 0, maxAge};
+}
+
+static void triggerGardenRain() {
+    s_gfxFx.rainTimer = 38;
+    for (int i = 0; i < 16; ++i) {
+        float rx = static_cast<float>(10 + (gfxRand() % 300));
+        float ry = static_cast<float>(28 + (gfxRand() % 40));
+        spawnGardenParticle(rx, ry, -0.5f, 3.6f + (gfxRand() % 18) * 0.1f, 26, 2, rgb565(132, 224, 255));
+    }
+}
+
+static void handleGardenSceneTap(int x, int y, uint8_t stage) {
+    bool gaveBonus = nasha::face_studio::recordGardenSceneryTap();
+    auto addJoy = [&](const char* msg) {
+        if (gaveBonus) {
+            char buf[40];
+            snprintf(buf, sizeof(buf), "%s +2 XP!", msg);
+            showToast(buf, 1100);
+        } else {
+            showToast(msg, 900);
+        }
+    };
+
+    if (stage == 0) {
+        if (x >= 22 && x <= 96 && y >= 58 && y <= 130) {
+            // Wooden Sign
+            for (int i = 0; i < 8; ++i) {
+                float vx = ((static_cast<int>(gfxRand() % 21)) - 10) * 0.22f;
+                float vy = -0.8f - (gfxRand() % 12) * 0.12f;
+                spawnGardenParticle(static_cast<float>(x), static_cast<float>(y), vx, vy, 20, 0, kAmber);
+            }
+            addJoy("TAP BED + TO PLANT");
+        } else if (x >= 116 && x <= 204 && y >= 48 && y <= 128) {
+            // Sunrise
+            s_gfxFx.sunBoost = 32;
+            for (int i = 0; i < 10; ++i) {
+                float a = (i * 0.628f);
+                spawnGardenParticle(160.0f, 96.0f, std::cos(a) * 2.1f, std::sin(a) * 1.4f, 22, 0, rgb565(255, 240, 145));
+            }
+            addJoy("WARM SUNRAYS!");
+        } else {
+            for (int i = 0; i < 9; ++i) {
+                float vx = ((static_cast<int>(gfxRand() % 25)) - 12) * 0.18f;
+                float vy = -1.0f - (gfxRand() % 10) * 0.15f;
+                spawnGardenParticle(static_cast<float>(x), static_cast<float>(y), vx, vy, 22, 0, rgb565(130, 255, 165));
+            }
+            if (gaveBonus) showToast("MORNING DEW! +2 XP", 900);
+        }
+    } else if (stage == 1) {
+        if (y <= 92) {
+            // Sky / Butterfly flutter
+            int slot = gfxRand() % 3;
+            s_gfxFx.butterflies[slot].x = static_cast<float>(x);
+            s_gfxFx.butterflies[slot].y = static_cast<float>(y);
+            s_gfxFx.butterflies[slot].vx = ((x < 160) ? 1.8f : -1.8f) + ((gfxRand() % 7) - 3) * 0.15f;
+            s_gfxFx.butterflies[slot].vy = -0.6f - (gfxRand() % 6) * 0.12f;
+            s_gfxFx.butterflies[slot].phase = 0.0f;
+            s_gfxFx.butterflies[slot].color = (slot == 0) ? kRose : (slot == 1 ? kAmber : kCyan);
+            s_gfxFx.butterflies[slot].active = 65;
+            addJoy("BUTTERFLY FLUTTER!");
+        } else {
+            // Meadow petal gust
+            for (int i = 0; i < 12; ++i) {
+                float vx = 1.1f + (gfxRand() % 16) * 0.12f;
+                float vy = -0.9f - (gfxRand() % 10) * 0.1f;
+                uint16_t pc = (i % 3 == 0) ? kRose : (i % 3 == 1 ? kAmber : kPearl);
+                spawnGardenParticle(static_cast<float>(x - 10 + (gfxRand() % 20)), static_cast<float>(y), vx, vy, 28, 1, pc);
+            }
+            addJoy("PETAL BREEZE!");
+        }
+    } else if (stage == 2) {
+        if (x >= 32 && x <= 178 && y >= 98 && y <= 148) {
+            // Koi pond ripples
+            spawnGardenRipple(x, y, 22);
+            for (int i = 0; i < 7; ++i) {
+                float vx = ((static_cast<int>(gfxRand() % 21)) - 10) * 0.16f;
+                float vy = -1.2f - (gfxRand() % 10) * 0.12f;
+                spawnGardenParticle(static_cast<float>(x), static_cast<float>(y), vx, vy, 18, 0, rgb565(155, 240, 255));
+            }
+            addJoy("KOI SPLASH!");
+        } else if ((x >= 96 && x <= 142) || (x >= 236 && x <= 292)) {
+            // Stone lanterns
+            s_gfxFx.lanternBoost = 32;
+            for (int i = 0; i < 10; ++i) {
+                float vx = ((static_cast<int>(gfxRand() % 17)) - 8) * 0.14f;
+                float vy = -0.8f - (gfxRand() % 12) * 0.12f;
+                spawnGardenParticle(static_cast<float>(x), static_cast<float>(y), vx, vy, 26, 3, kAmber);
+            }
+            addJoy("LANTERN GLOW!");
+        } else {
+            spawnGardenRipple(96, 124, 18);
+            if (gaveBonus) showToast("SUNSET PEACE! +2 XP", 900);
+        }
+    } else {
+        if (x >= 20 && x <= 118 && y >= 32 && y <= 122) {
+            // Crystal tree chime burst
+            s_gfxFx.treeBoost = 34;
+            for (int i = 0; i < 14; ++i) {
+                float a = (i * 0.448f);
+                uint16_t cc = (i % 2 == 0) ? kCyan : kPearl;
+                spawnGardenParticle(70.0f, 68.0f, std::cos(a) * 2.1f, std::sin(a) * 1.8f, 24, 0, cc);
+            }
+            addJoy("CRYSTAL CHIME!");
+        } else if (y <= 88) {
+            // Aurora sky -> instant shooting star!
+            s_gfxFx.meteorActive = true;
+            s_gfxFx.meteorX = static_cast<float>(x);
+            s_gfxFx.meteorY = static_cast<float>(y);
+            s_gfxFx.meteorVx = (x < 200) ? 5.2f : -5.2f;
+            s_gfxFx.meteorVy = 1.6f;
+            s_gfxFx.meteorLife = 22;
+            addJoy("SHOOTING STAR!");
+        } else {
+            // Pond ripple + firefly scatter
+            spawnGardenRipple(x, std::max(106, y), 20);
+            for (int i = 0; i < 10; ++i) {
+                float vx = ((static_cast<int>(gfxRand() % 23)) - 11) * 0.18f;
+                float vy = -0.6f - (gfxRand() % 12) * 0.1f;
+                spawnGardenParticle(static_cast<float>(x), static_cast<float>(y), vx, vy, 30, 4, rgb565(255, 240, 120));
+            }
+            addJoy("FIREFLIES!");
+        }
+    }
 }
 
 void setSeasonOverride(Season s) {
@@ -1317,12 +1609,22 @@ bool handleTap(int x, int y) {
                 }
                 return true;
             }
-            // Interactive Real Garden (tap any of 4 raised planter beds to PLANT / HARVEST, or WATER ALL button)
+            // Interactive Animated GIF Garden (background hotspots y=26..138, 4 wooden beds y=139..183, WATER ALL y=184..207)
             if (s_fsSub == 1) {
-                if (y >= 92 && y <= 156 && x >= 14 && x <= 306) {
-                    int slot = std::min(3, std::max(0, (x - 14) / 73));
+                uint8_t effStage = getEffectiveGardenStage();
+                if (y >= 26 && y <= 138) {
+                    handleGardenSceneTap(x, y, effStage);
+                    return true;
+                }
+                if (y >= 139 && y <= 183 && x >= 4 && x <= 316) {
+                    int slot = std::min(3, std::max(0, (x - 4) / 78));
                     int res = nasha::face_studio::interactGardenPlot(slot);
                     if (res == 3) {
+                        for (int i = 0; i < 10; ++i) {
+                            float vx = ((static_cast<int>(gfxRand() % 21)) - 10) * 0.18f;
+                            float vy = -1.2f - (gfxRand() % 10) * 0.12f;
+                            spawnGardenParticle(static_cast<float>(43 + slot * 78), 148.0f, vx, vy, 22, 0, kAmber);
+                        }
                         if (nasha::face_studio::getState().hasPendingCelebration) {
                             s_fsPrevSub = 1;
                             s_fsSub = 5;
@@ -1338,8 +1640,9 @@ bool handleTap(int x, int y) {
                     }
                     return true;
                 }
-                if (y >= 166 && y <= 204 && x >= 56 && x <= 264) {
+                if (y >= 184 && y <= 207 && x >= 56 && x <= 264) {
                     bool ok = nasha::face_studio::waterGarden();
+                    if (ok) triggerGardenRain();
                     if (ok && nasha::face_studio::getState().hasPendingCelebration) {
                         s_fsPrevSub = 1;
                         s_fsSub = 5;
@@ -3240,115 +3543,215 @@ static void drawFaceStudioTileIcon(const Gfx& g, int cx, int cy, int idx) {
     }
 }
 
-static void drawLivingGardenScene(const Gfx& g, int gx, int gy, int gw, int gh, uint8_t stage, uint32_t tick) {
-    const auto& fs = nasha::face_studio::getState();
-    const float hr = getDayHourFloat();
-    bool isNight = (hr >= 19.0f || hr < 5.5f);
-    uint16_t skyTop = isNight ? rgb565(14, 18, 48)
-        : (hr < 7.5f || hr >= 16.5f) ? rgb565(104, 68, 126) : rgb565(62, 162, 232);
-    uint16_t skyBot = isNight ? rgb565(36, 48, 98)
-        : (hr < 7.5f || hr >= 16.5f) ? rgb565(248, 168, 108) : rgb565(198, 238, 248);
-    for (int y = 0; y < gh; ++y) {
-        g.fillRect(gx, gy + y, gw, 1, blend565(skyTop, skyBot, static_cast<uint8_t>((y * 255) / gh)));
-    }
-    if (isNight) {
-        for (int i = 0; i < 16; ++i) {
-            uint8_t a = static_cast<uint8_t>(120 + 120 * std::sin(tick * 0.3f + i));
-            g.fillCircle(gx + 10 + (i * 47) % (gw - 20), gy + 6 + (i * 19) % 34, 1, kPearl, a);
+static void drawEllipseRingA(const Gfx& g, int cx, int cy, int rx, int ry, uint16_t col, uint8_t a) {
+    if (rx <= 0 || ry <= 0 || a == 0) return;
+    int steps = std::max(16, (rx + ry) * 2);
+    for (int i = 0; i < steps; ++i) {
+        float ang = (6.283185f * i) / steps;
+        int px = cx + static_cast<int>(rx * std::cos(ang));
+        int py = cy + static_cast<int>(ry * std::sin(ang));
+        if (px >= 0 && px < g.w && py >= 26 && py < 154) {
+            g.fb[py * g.w + px] = blend565(g.fb[py * g.w + px], col, a);
         }
-        g.fillCircle(gx + gw - 30, gy + 20, 8, rgb565(255, 246, 204));
-        g.fillCircle(gx + gw - 34, gy + 18, 7, skyTop);
+    }
+}
+
+static void drawLineA(const Gfx& g, int x0, int y0, int x1, int y1, uint16_t col, uint8_t a) {
+    int dx = std::abs(x1 - x0), sx = (x0 < x1) ? 1 : -1;
+    int dy = -std::abs(y1 - y0), sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+    for (int step = 0; step < 360; ++step) {
+        if (x0 >= 0 && x0 < g.w && y0 >= 26 && y0 < 154) {
+            g.fb[y0 * g.w + x0] = blend565(g.fb[y0 * g.w + x0], col, a);
+        }
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = err * 2;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static void drawLivingGardenScene(const Gfx& g, uint8_t stage, uint32_t tick) {
+    const auto& fs = nasha::face_studio::getState();
+    const int64_t nowMs = esp_timer_get_time() / 1000LL;
+
+    // Layer 1: Real animated GIF89a background edge-to-edge (0..320, y=26..154)
+    if (ensureGardenGifLoaded(stage) && s_gardenCanvas) {
+        if (nowMs >= s_gardenNextFrameMs) {
+            s_gardenPlayer->decodeNextFrame();
+            uint32_t dms = s_gardenPlayer->lastDelayMs();
+            s_gardenNextFrameMs = nowMs + static_cast<int64_t>(std::max<uint32_t>(50U, dms));
+        }
+        const int gw = std::min(320, s_gardenPlayer->width());
+        const int gh = std::min(128, s_gardenPlayer->height());
+        for (int y = 0; y < gh; ++y) {
+            std::memcpy(g.fb + (26 + y) * g.w, s_gardenCanvas + y * s_gardenPlayer->width(),
+                        static_cast<size_t>(gw) * sizeof(uint16_t));
+        }
     } else {
-        int sx = gx + 36 + static_cast<int>(((hr - 5.5f) / 13.5f) * (gw - 72));
-        g.fillCircle(std::clamp(sx, gx + 20, gx + gw - 20), gy + 20, 14, rgb565(255, 224, 124), 95);
-        g.fillCircle(std::clamp(sx, gx + 20, gx + gw - 20), gy + 20, 8, rgb565(255, 248, 200));
+        // Fallback sky gradient only if /garden partition isn't flashed yet
+        for (int y = 0; y < 128; ++y) {
+            g.fillRect(0, 26 + y, g.w, 1, blend565(rgb565(42, 74, 138), rgb565(120, 188, 212), static_cast<uint8_t>((y * 255) / 128)));
+        }
     }
 
-    // Distant lush rolling hills & picket fence for real garden depth
-    uint16_t hillBack = isNight ? rgb565(28, 56, 62) : rgb565(84, 168, 92);
-    uint16_t lawnCol  = isNight ? rgb565(22, 62, 48) : rgb565(68, 152, 72);
-    for (int x = 0; x < gw; x += 2) {
-        int hy = gy + 42 + static_cast<int>(5.0f * std::sin(x * 0.025f));
-        g.fillRect(gx + x, hy, 2, gy + gh - hy, hillBack);
+    // Layer 2: Interactive FX overlays (boost glows, ripples, butterflies, meteor, rain, particles)
+    if (s_gfxFx.sunBoost > 0) {
+        uint8_t a = static_cast<uint8_t>(std::min(180, s_gfxFx.sunBoost * 5));
+        g.fillCircle(160, 96, 26 + (32 - s_gfxFx.sunBoost), rgb565(255, 240, 150), a / 2);
+        for (int k = 0; k < 6; ++k) {
+            float ra = -2.8f + k * 0.45f;
+            drawLineA(g, 160 + static_cast<int>(20 * std::cos(ra)), 96 + static_cast<int>(20 * std::sin(ra)),
+                      160 + static_cast<int>((52 + (32 - s_gfxFx.sunBoost)) * std::cos(ra)),
+                      96 + static_cast<int>((46 + (32 - s_gfxFx.sunBoost)) * std::sin(ra)), rgb565(255, 245, 175), a);
+        }
+        s_gfxFx.sunBoost--;
     }
-    // Cozy wooden picket fence along horizon
-    for (int x = gx + 6; x < gx + gw - 6; x += 18) {
-        g.fillRoundRect(x, gy + 36, 5, 22, 1, isNight ? rgb565(120, 114, 118) : rgb565(232, 218, 196));
+    if (s_gfxFx.lanternBoost > 0) {
+        uint8_t a = static_cast<uint8_t>(std::min(170, s_gfxFx.lanternBoost * 5));
+        g.fillCircle(119, 98, 18 + (32 - s_gfxFx.lanternBoost) / 2, kAmber, a / 2);
+        g.fillCircle(263, 96, 20 + (32 - s_gfxFx.lanternBoost) / 2, kAmber, a / 2);
+        s_gfxFx.lanternBoost--;
     }
-    g.fillRect(gx + 4, gy + 43, gw - 8, 3, isNight ? rgb565(104, 98, 102) : rgb565(214, 196, 172));
-    // Foreground rich lawn
-    g.fillRect(gx, gy + 54, gw, gh - 54, lawnCol);
-    // Subtle garden lantern on right edge when Pond/Grove unlocked
-    if (stage >= 2) {
-        int lx = gx + gw - 16;
-        g.fillRect(lx, gy + 38, 3, 20, rgb565(92, 86, 106));
-        g.fillCircle(lx + 1, gy + 36, 9, kAmber, 85);
-        g.fillRoundRect(lx - 2, gy + 33, 7, 7, 2, kAmber);
+    if (s_gfxFx.treeBoost > 0) {
+        uint8_t a = static_cast<uint8_t>(std::min(170, s_gfxFx.treeBoost * 5));
+        g.fillCircle(70, 68, 28 + (34 - s_gfxFx.treeBoost) / 2, kCyan, a / 2);
+        s_gfxFx.treeBoost--;
     }
 
-    // 4 Interactive Raised Wooden Planter Beds (real planting setup!)
-    const uint16_t woodDark = rgb565(112, 68, 40);
-    const uint16_t woodLit  = rgb565(166, 108, 66);
-    const uint16_t soilCol  = rgb565(74, 46, 28);
-    const uint16_t soilFur  = rgb565(54, 32, 18);
-    static const uint16_t kCropMain[4] = {rgb565(255, 86, 134), rgb565(255, 214, 62), rgb565(188, 116, 255), kCyan};
-    static const uint16_t kCropMid[4]  = {rgb565(255, 192, 212), rgb565(126, 72, 34), rgb565(255, 232, 128), kPearl};
+    // Expanding pond ripples
+    for (int i = 0; i < 4; ++i) {
+        auto& rp = s_gfxFx.ripples[i];
+        if (rp.age < rp.maxAge) {
+            uint8_t a = static_cast<uint8_t>((220U * (rp.maxAge - rp.age)) / rp.maxAge);
+            int rx = 4 + rp.age * 2;
+            int ry = 2 + (rp.age * 2) / 3;
+            drawEllipseRingA(g, rp.x, rp.y, rx, ry, rgb565(190, 248, 255), a);
+            rp.age++;
+        }
+    }
+
+    // Extra spawned fluttering butterflies (Stage 2)
+    for (int i = 0; i < 3; ++i) {
+        auto& bf = s_gfxFx.butterflies[i];
+        if (bf.active > 0) {
+            bf.x += bf.vx;
+            bf.y += bf.vy + 0.55f * std::sin(bf.phase);
+            bf.phase += 0.55f;
+            if (bf.x < 6) { bf.x = 6; bf.vx = std::fabs(bf.vx); }
+            if (bf.x > 314) { bf.x = 314; bf.vx = -std::fabs(bf.vx); }
+            if (bf.y < 32) { bf.y = 32; bf.vy = 0.4f; }
+            if (bf.y > 136) { bf.y = 136; bf.vy = -0.5f; }
+            int wing = 2 + static_cast<int>(2.0f * std::fabs(std::sin(bf.phase * 1.4f)));
+            int ix = static_cast<int>(bf.x), iy = static_cast<int>(bf.y);
+            g.fillCircle(ix - wing, iy, 3, bf.color, 235);
+            g.fillCircle(ix + wing, iy, 3, bf.color, 235);
+            bf.active--;
+        }
+    }
+
+    // Shooting star meteor (Stage 4 tap sky)
+    if (s_gfxFx.meteorActive) {
+        int mx = static_cast<int>(s_gfxFx.meteorX);
+        int my = static_cast<int>(s_gfxFx.meteorY);
+        int tx = mx - static_cast<int>(s_gfxFx.meteorVx * 5.0f);
+        int ty = my - static_cast<int>(s_gfxFx.meteorVy * 5.0f);
+        drawLineA(g, mx, my, tx, ty, rgb565(200, 248, 255), 220);
+        g.fillCircle(mx, my, 2, kPearl, 255);
+        s_gfxFx.meteorX += s_gfxFx.meteorVx;
+        s_gfxFx.meteorY += s_gfxFx.meteorVy;
+        if (s_gfxFx.meteorLife == 0 || s_gfxFx.meteorX < -20 || s_gfxFx.meteorX > 340 || s_gfxFx.meteorY > 150) {
+            s_gfxFx.meteorActive = false;
+        } else {
+            s_gfxFx.meteorLife--;
+        }
+    }
+
+    // Continuous watering rain-shower while rainTimer > 0
+    if (s_gfxFx.rainTimer > 0) {
+        if ((s_gfxFx.rainTimer % 2) == 0) {
+            spawnGardenParticle(static_cast<float>(12 + (gfxRand() % 296)), 28.0f, -0.5f, 4.4f, 24, 2, rgb565(132, 224, 255));
+            spawnGardenParticle(static_cast<float>(12 + (gfxRand() % 296)), 32.0f, -0.5f, 4.1f, 24, 2, rgb565(175, 238, 255));
+        }
+        s_gfxFx.rainTimer--;
+    }
+
+    // Fixed-pool particles (sparkles, petals, rain, embers, fireflies)
+    for (int i = 0; i < 28; ++i) {
+        auto& p = s_gfxFx.particles[i];
+        if (p.life == 0) continue;
+        uint8_t a = static_cast<uint8_t>((245U * p.life) / std::max<uint8_t>(1, p.maxLife));
+        int px = static_cast<int>(p.x), py = static_cast<int>(p.y);
+        if (p.kind == 2) {
+            drawLineA(g, px, py, px - 1, py + 5, p.color, a);
+        } else if (p.kind == 1) {
+            g.fillRoundRect(px, py, 4, 3, 1, p.color, a);
+        } else if (p.kind == 4) {
+            g.fillCircle(px, py, 3, p.color, a / 2);
+            g.fillCircle(px, py, 1, kPearl, a);
+        } else {
+            g.fillCircle(px, py, (p.life > p.maxLife / 2) ? 2 : 1, p.color, a);
+        }
+        p.x += p.vx;
+        p.y += p.vy;
+        if (p.kind == 0 || p.kind == 1) p.vy += 0.04f;
+        p.life--;
+    }
+
+    // Layer 3: Dedicated unobstructed dark-soil raised wooden planter deck (y = 154..208)
+    g.fillRect(0, 152, g.w, 4, rgb565(58, 92, 46));
+    g.fillRect(0, 154, g.w, 54, rgb565(44, 29, 20));
+    g.fillRect(0, 152, g.w, 1, rgb565(82, 126, 62));
+
+    const uint16_t woodDark = rgb565(72, 42, 24);
+    const uint16_t woodMid  = rgb565(118, 72, 42);
+    const uint16_t woodEdge = rgb565(156, 98, 58);
+    const uint16_t soilCol  = rgb565(60, 38, 24);
+    const uint16_t soilFur  = rgb565(42, 26, 16);
+    static const uint16_t kCropMain[4] = {rgb565(255, 78, 124), rgb565(255, 208, 48), rgb565(198, 108, 255), kCyan};
+    static const uint16_t kCropMid[4]  = {rgb565(255, 215, 100), rgb565(92, 52, 26), rgb565(245, 220, 255), kPearl};
 
     for (int i = 0; i < 4; ++i) {
-        int bx = gx + 6 + i * 71;
-        int by = gy + 74;
-        int bw = 64;
-        int bh = 30;
-        // Raised wooden bed frame + rich tilled soil
-        g.fillRoundRect(bx, by, bw, bh, 5, woodDark);
-        g.fillRoundRect(bx, by - 4, bw, 12, 4, woodLit);
-        g.fillRoundRect(bx + 4, by - 1, bw - 8, 16, 4, soilCol);
-        g.fillRect(bx + 8, by + 4, bw - 16, 2, soilFur);
-        g.fillRect(bx + 8, by + 9, bw - 16, 2, soilFur);
+        int bx = 10 + i * 78;
+        int by = 160;
+        int bw = 66;
+        int bh = 19;
+        g.fillRect(bx, by + 2, bw, bh + 1, woodDark);
+        g.fillRect(bx, by, bw, bh, woodMid);
+        g.strokeRoundRect(bx, by, bw, bh, 2, woodEdge, 220);
+        g.fillRect(bx + 3, by + 3, bw - 6, bh - 6, soilCol);
+        g.fillRect(bx + 5, by + 6, bw - 10, 2, soilFur);
+        g.fillRect(bx + 5, by + 11, bw - 10, 2, soilFur);
 
         uint8_t pst = fs.plotState[i];
         uint8_t crop = fs.plotCrop[i] & 3U;
         int pcx = bx + bw / 2;
-        int pcy = by + 4;
-        int sway = static_cast<int>(1.5f * std::sin(tick * 0.2f + i * 1.4f));
+        int baseY = by + 8;
+        int sway = static_cast<int>(1.2f * std::sin(tick * 0.22f + i * 1.4f));
 
         if (pst == 0) {
-            // Empty soil — subtle '+' seed hint
-            g.fillRect(pcx - 4, pcy, 9, 2, kLavender);
-            g.fillRect(pcx, pcy - 4, 2, 9, kLavender);
+            g.fillRect(pcx - 3, baseY + 1, 7, 2, kLavender);
+            g.fillRect(pcx - 1, baseY - 2, 2, 7, kLavender);
         } else if (pst == 1) {
-            // Fresh twin-leaf sprout
-            g.fillRect(pcx - 1, pcy - 10, 2, 12, rgb565(74, 206, 98));
-            g.fillCircle(pcx - 5 + sway, pcy - 11, 4, rgb565(104, 232, 122));
-            g.fillCircle(pcx + 5 + sway, pcy - 11, 4, rgb565(104, 232, 122));
+            g.fillRect(pcx - 1, baseY - 7, 2, 10, rgb565(68, 210, 96));
+            g.fillRoundRect(pcx - 7 + sway, baseY - 10, 6, 4, 2, rgb565(92, 232, 118));
+            g.fillRoundRect(pcx + 1 + sway, baseY - 10, 6, 4, 2, rgb565(92, 232, 118));
         } else if (pst == 2) {
-            // Growing leafy stem + closed flower bud
-            g.fillRect(pcx - 1, pcy - 20, 3, 22, rgb565(56, 178, 84));
-            g.fillRoundRect(pcx - 12, pcy - 11, 11, 5, 2, rgb565(82, 208, 102));
-            g.fillRoundRect(pcx + 2, pcy - 14, 11, 5, 2, rgb565(82, 208, 102));
-            g.fillCircle(pcx + sway, pcy - 23, 6, kCropMain[crop]);
+            g.fillRect(pcx - 1, baseY - 11, 2, 14, rgb565(60, 194, 88));
+            g.fillRoundRect(pcx - 8, baseY - 6, 7, 4, 2, rgb565(88, 224, 112));
+            g.fillRoundRect(pcx + 1, baseY - 6, 7, 4, 2, rgb565(88, 224, 112));
+            g.fillCircle(pcx + sway, baseY - 13, 4, kCropMain[crop]);
         } else {
-            // Full blooming flower ready to HARVEST (+35 XP & +1 SEED)!
-            g.fillRect(pcx - 2, pcy - 26, 4, 28, rgb565(48, 168, 76));
-            g.fillRoundRect(pcx - 14, pcy - 14, 13, 6, 3, rgb565(78, 208, 102));
-            g.fillRoundRect(pcx + 2, pcy - 16, 13, 6, 3, rgb565(78, 208, 102));
+            g.fillRect(pcx - 1, baseY - 14, 3, 17, rgb565(56, 186, 84));
+            g.fillRoundRect(pcx - 8, baseY - 7, 7, 4, 2, rgb565(88, 224, 112));
+            g.fillRoundRect(pcx + 2, baseY - 7, 7, 4, 2, rgb565(88, 224, 112));
             int fx = pcx + sway;
-            int fy = pcy - 29;
-            // Golden ready-to-harvest aura glow
-            uint8_t ga = static_cast<uint8_t>(60 + 45 * std::sin(tick * 0.35f + i));
-            g.fillCircle(fx, fy, 15, (crop == 3) ? kCyan : kAmber, ga);
-            g.fillCircle(fx - 7, fy, 6, kCropMain[crop]);
-            g.fillCircle(fx + 7, fy, 6, kCropMain[crop]);
-            g.fillCircle(fx, fy - 7, 6, kCropMain[crop]);
-            g.fillCircle(fx, fy + 6, 6, kCropMain[crop]);
-            g.fillCircle(fx, fy, 5, kCropMid[crop]);
+            int fy = baseY - 17;
+            uint8_t ga = static_cast<uint8_t>(60 + 40 * std::sin(tick * 0.35f + i));
+            g.fillCircle(fx, fy, 11, (crop == 3) ? kCyan : kCropMain[crop], ga);
+            g.fillCircle(fx, fy, 7, kCropMain[crop]);
+            g.fillCircle(fx, fy, 3, kCropMid[crop]);
         }
-    }
-    // Small sparkling pond peek behind bed 3–4 if stage >= 2
-    if (stage >= 2) {
-        g.fillRoundRect(gx + 104, gy + 57, 84, 12, 6, rgb565(42, 168, 232), 200);
-        int koiX = gx + 120 + static_cast<int>((tick * 2) % 48);
-        g.fillRoundRect(koiX, gy + 61, 8, 3, 1, rgb565(255, 132, 68));
     }
 }
 
@@ -3408,21 +3811,40 @@ static void drawFaceStudio(const Gfx& g, const RuntimeStatus& st) {
     }
 
     if (s_fsSub == 1) {
-        char ghdr[36];
-        snprintf(ghdr, sizeof(ghdr), "GARDEN: %s (LV.%u)", nasha::face_studio::getGardenName(fs.gardenStage), fs.gardenStage + 1);
-        drawHeader(g, ghdr, true, st);
-        g.card(10, 38, 300, 118, 12, true);
-        drawLivingGardenScene(g, 14, 42, 292, 110, fs.gardenStage, st.tick);
-        char wd[48];
-        snprintf(wd, sizeof(wd), "SEEDS:%u  HARVEST:%lu  MOOD:%u%%", fs.seeds, static_cast<unsigned long>(fs.harvestCount), fs.moodPct);
-        g.textC(160, 159, wd, kCyan, 1, 296);
+        uint8_t effStage = getEffectiveGardenStage();
+        static const char* kStageTitles[4] = {"FIRST SPROUTS", "FLOWER MEADOW", "POND & LANTERNS", "CRYSTAL GROVE"};
+        // Compact 26px top bar so the 320x128 GIF fills y=26..154 edge-to-edge
+        g.fillRect(0, 0, g.w, 26, rgb565(18, 22, 42));
+        g.text(8, 6, "<", kCyan, 2, 18);
+        g.text(24, 9, kStageTitles[effStage], kPearl, 1, 180);
+        char tb[20], db[24]; formatTimeDate(tb, sizeof(tb), db, sizeof(db));
+        int tw = static_cast<int>(std::strlen(tb)) * 6;
+        g.wifi(g.w - tw - 32, 7, st.wifiConnected, nasha::wifi::getRssi(), st.relayConnected);
+        g.text(g.w - tw - 8, 9, tb, kCyan, 1, tw + 4);
+
+        drawLivingGardenScene(g, effStage, st.tick);
+
+        // Compact WATER ALL (+GROW) button centered inside soil deck (y=185..204)
         bool canW = nasha::face_studio::canWaterToday() || nasha::face_studio::hasAnyGrowingPlot();
-        g.card(58, 171, 204, 29, 10, canW);
+        g.fillRoundRect(80, 185, 160, 19, 5, canW ? rgb565(24, 118, 148) : rgb565(34, 46, 68), 245);
+        g.strokeRoundRect(80, 185, 160, 19, 5, canW ? kCyan : kMutedText, 230);
         const char* wLbl = nasha::face_studio::hasPlotReadyToHarvest()
-            ? "TAP FLOWER TO HARVEST!"
-            : (nasha::face_studio::hasAnyGrowingPlot() ? "WATER ALL (+GROW)" : "TAP EMPTY BED TO PLANT");
-        g.textC(160, 181, wLbl, canW ? kMint : kAmber, 1, 192);
-        drawFooter(g, st, fs.gardenStage >= 3 ? "MAX" : "", 0, 0);
+            ? "TAP BLOOM: HARVEST!"
+            : (nasha::face_studio::hasAnyGrowingPlot() ? "WATER ALL (+GROW)" : "TAP EMPTY BED +");
+        g.textC(160, 191, wLbl, kPearl, 1, 152);
+
+        // Clean Footer (no NEXT, MAX on Stage 4 only + compact stats left of Home icon)
+        g.fillRect(0, 208, g.w, 32, rgb565(18, 22, 42));
+        char wd[32];
+        snprintf(wd, sizeof(wd), "S:%u H:%lu %u%%", fs.seeds, static_cast<unsigned long>(fs.harvestCount), fs.moodPct);
+        g.text(8, 220, wd, kLavender, 1, 126);
+        // Centered Home icon circle
+        g.fillCircle(160, 224, 11, rgb565(40, 82, 118));
+        g.fillRoundRect(156, 223, 8, 6, 1, kPearl);
+        g.fillCircle(160, 220, 4, kPearl);
+        if (effStage >= 3) {
+            g.text(286, 220, "MAX", kMint, 1, 28);
+        }
         return;
     }
 

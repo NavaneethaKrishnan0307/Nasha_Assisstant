@@ -150,6 +150,8 @@ void setSkyTimeOverride(int hour0to23OrNeg1);
 void setSeasonOverride(Season s);
 Season getSeasonOverride();
 const char* getSeasonName(Season s);
+void setGardenStageOverride(int stage0to3OrNeg1);
+void openGardenScreen();
 std::string getStatusJson();
 
 // Renders the active screen (or running Arcade game) into native 320x240 BE RGB565 PSRAM framebuffer.

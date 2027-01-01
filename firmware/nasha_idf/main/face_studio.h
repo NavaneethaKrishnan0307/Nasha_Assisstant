@@ -99,8 +99,10 @@ void petRobot();
 bool dailyCheckIn();
 bool waterGarden();
 int interactGardenPlot(int slot0to3); // 0=no seeds, 1=planted, 2=growing, 3=harvested!
+bool recordGardenSceneryTap();        // +2 XP up to 5 times per IST day
 bool hasPlotReadyToHarvest();
 bool hasAnyGrowingPlot();
+void setGardenStageForDemo(uint8_t stage0to3);
 
 std::string getStatusJson();
 

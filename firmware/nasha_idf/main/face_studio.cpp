@@ -491,12 +491,37 @@ bool waterGarden() {
         s_st.dailyWater = 1;
         s_st.dailyTaskClaimedMask |= (1U << 0);
         s_st.moodPct = static_cast<uint8_t>(std::min(100, static_cast<int>(s_st.moodPct) + 6));
-        addXp(20);
+        addXp(s_st.gardenStage >= 3 ? 25U : 20U);
+        if (s_st.gardenStage >= 3 && (s_st.gardenWaterDays % 2U) == 0U) {
+            s_st.seeds++;
+            save();
+        }
     } else {
         s_st.moodPct = static_cast<uint8_t>(std::min(100, static_cast<int>(s_st.moodPct) + 2));
         addXp(5);
     }
     return true;
+}
+
+static int32_t s_sceneryTapDayKey = 0;
+static uint8_t s_sceneryTapCount = 0;
+
+bool recordGardenSceneryTap() {
+    int32_t tk = todayKey();
+    if (tk > 0 && tk != s_sceneryTapDayKey) {
+        s_sceneryTapDayKey = tk;
+        s_sceneryTapCount = 0;
+    }
+    if (s_sceneryTapCount >= 5) return false;
+    s_sceneryTapCount++;
+    addXp(2);
+    return true;
+}
+
+void setGardenStageForDemo(uint8_t stage0to3) {
+    if (stage0to3 > 3) stage0to3 = 3;
+    s_st.gardenStage = stage0to3;
+    save();
 }
 
 std::string getStatusJson() {

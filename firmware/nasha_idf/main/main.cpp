@@ -445,6 +445,25 @@ static void handleSerialLine(const std::string& rawLine) {
         return;
     }
 
+    if (lower == "garden" || lower.rfind("garden ", 0) == 0) {
+        std::string arg = (lower.size() > 7) ? lower.substr(7) : "";
+        if (arg == "auto" || arg == "real") {
+            nasha::ui::setGardenStageOverride(-1);
+            nasha::ui::openGardenScreen();
+            ESP_LOGI(TAG, "Garden set to actual saved stage (%u)", nasha::face_studio::getState().gardenStage + 1);
+        } else if (!arg.empty() && arg[0] >= '1' && arg[0] <= '4') {
+            int stg = arg[0] - '1';
+            nasha::ui::setGardenStageOverride(stg);
+            nasha::ui::openGardenScreen();
+            ESP_LOGI(TAG, "Garden preview set to stage %d (%s)", stg + 1, nasha::face_studio::getGardenName(stg));
+        } else {
+            nasha::ui::openGardenScreen();
+            ESP_LOGI(TAG, "CLI: garden <1|2|3|4|auto>");
+        }
+        nasha::display::requestRedraw();
+        return;
+    }
+
     if (lower == "ui" || lower.rfind("ui ", 0) == 0) {
         std::string arg = (lower.size() > 3) ? lower.substr(3) : "";
         if (arg.empty()) {
