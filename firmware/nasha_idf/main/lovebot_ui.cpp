@@ -23,8 +23,11 @@
 #include "esp_mac.h"
 #include "esp_spiffs.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "mbedtls/base64.h"
 #include "nvs.h"
+#include "sdkconfig.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -1309,6 +1312,9 @@ std::string getStatusJson() {
 // ============================================================
 // Interactive Touch Hit-Testing (All 15 Screens!)
 // ============================================================
+static void triggerRelayPairFromUi();
+static void triggerAudioPairFromUi();
+
 bool handleTap(int x, int y) {
     s_lastInputMs = esp_timer_get_time() / 1000LL;
     if (nasha::arcade::isActive()) {
@@ -1750,6 +1756,13 @@ bool handleTap(int x, int y) {
                         showToast("AP: NASHA_SETUP_AP");
                     }
                     return true;
+                }
+                return true;
+            }
+            if (s_settingsSub == 11) {
+                if (y >= 162 && y <= 202) {
+                    if (x < 160) triggerRelayPairFromUi();
+                    else triggerAudioPairFromUi();
                 }
                 return true;
             }
@@ -3517,6 +3530,76 @@ static void drawLineA(const Gfx& g, int x0, int y0, int x1, int y1, uint16_t col
     }
 }
 
+static char s_relayPairCode[16] = "";
+static bool s_relayPairBusy = false;
+static bool s_audioPairBusy = false;
+
+static void relayPairTaskFn(void*) {
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    char devId[40];
+    snprintf(devId, sizeof(devId), "nasha-esp32-%02x%02x%02x%02x", mac[2], mac[3], mac[4], mac[5]);
+#ifdef CONFIG_NASHA_RELAY_HOST
+    const char* host = CONFIG_NASHA_RELAY_HOST;
+#else
+    const char* host = "nasha-ai.navaneethakrishnan0307.workers.dev";
+#endif
+#ifdef CONFIG_NASHA_DEVICE_NAME
+    const char* name = CONFIG_NASHA_DEVICE_NAME;
+#else
+    const char* name = "Nasha";
+#endif
+    auto res = nasha::relay::startPairing(host, devId, name);
+    if (res.ok && !res.pairingCode.empty()) {
+        std::strncpy(s_relayPairCode, res.pairingCode.c_str(), sizeof(s_relayPairCode) - 1);
+        s_relayPairCode[sizeof(s_relayPairCode) - 1] = '\0';
+        ESP_LOGI(TAG, ">>> NEW PAIRING CODE (SETTINGS UI): %s <<<", s_relayPairCode);
+        showToast("PAIR CODE READY!", 1600);
+    } else {
+        ESP_LOGW(TAG, "Settings UI pairing request failed");
+        showToast("PAIR FAILED (CHECK WIFI)", 1800);
+    }
+    s_relayPairBusy = false;
+    nasha::display::requestRedraw();
+    vTaskDelete(nullptr);
+}
+
+static void audioPairTaskFn(void*) {
+    bool ok = nasha::lbra_audio::requestPairingCode(true);
+    if (ok) {
+        auto ls = nasha::lbra_audio::getStats();
+        ESP_LOGI(TAG, ">>> NEW AUDIO PAIR CODE (SETTINGS UI): %s <<<", ls.pairingCode);
+        showToast("AUDIO CODE READY!", 1600);
+    } else {
+        showToast("AUDIO PAIR FAILED", 1800);
+    }
+    s_audioPairBusy = false;
+    nasha::display::requestRedraw();
+    vTaskDelete(nullptr);
+}
+
+static void triggerRelayPairFromUi() {
+    if (!nasha::wifi::isConnected()) { showToast("CONNECT WIFI FIRST", 1600); return; }
+    if (s_relayPairBusy) { showToast("GENERATING...", 1000); return; }
+    s_relayPairBusy = true;
+    showToast("GENERATING PAIR CODE...", 2500);
+    if (xTaskCreate(relayPairTaskFn, "ui_pair", 6144, nullptr, 3, nullptr) != pdPASS) {
+        s_relayPairBusy = false;
+        showToast("PAIR TASK ERROR", 1500);
+    }
+}
+
+static void triggerAudioPairFromUi() {
+    if (!nasha::wifi::isConnected()) { showToast("CONNECT WIFI FIRST", 1600); return; }
+    if (s_audioPairBusy) { showToast("GENERATING...", 1000); return; }
+    s_audioPairBusy = true;
+    showToast("GENERATING AUDIO CODE...", 2500);
+    if (xTaskCreate(audioPairTaskFn, "ui_apair", 6144, nullptr, 3, nullptr) != pdPASS) {
+        s_audioPairBusy = false;
+        showToast("AUDIO TASK ERROR", 1500);
+    }
+}
+
 static void drawLivingGardenScene(const Gfx& g, uint8_t stage, uint32_t tick) {
     const auto& fs = nasha::face_studio::getState();
     const int64_t nowMs = esp_timer_get_time() / 1000LL;
@@ -4274,11 +4357,35 @@ static void drawSettingsSub(const Gfx& g, const RuntimeStatus& st) {
         return;
     }
     if (s_settingsSub == 11) {
-        drawHeader(g, "RELAY STATUS", true, st);
-        g.card(14, 56, 292, 118, 12, st.relayConnected);
-        g.textC(160, 80, st.relayConnected ? "NASHA RELAY: ONLINE" : "NASHA RELAY: OFFLINE", st.relayConnected ? kMint : kAmber, 1, 260);
-        g.textC(160, 108, st.appOnline ? "PHONE APP: ONLINE" : "PHONE APP: STANDBY", st.appOnline ? kCyan : kMutedText, 1, 260);
-        g.textC(160, 136, "AUTO LAN <-> RELAY ENABLED", kLavender, 1, 260);
+        drawHeader(g, "RELAY & PAIRING", true, st);
+        g.card(12, 38, 296, 62, 10, st.relayConnected);
+        g.textC(160, 48, st.relayConnected ? "NASHA RELAY: ONLINE" : "NASHA RELAY: OFFLINE", st.relayConnected ? kMint : kAmber, 1, 276);
+        g.textC(160, 65, st.appOnline ? "PHONE APP: ONLINE" : "PHONE APP: STANDBY", st.appOnline ? kCyan : kMutedText, 1, 276);
+        g.textC(160, 82, "AUTO LAN <-> RELAY ENABLED", kLavender, 1, 276);
+
+        // Live 6-character pairing codes card (for connecting new phones without GPIO pins!)
+        auto ls = nasha::lbra_audio::getStats();
+        g.card(12, 106, 296, 52, 10, s_relayPairCode[0] != '\0');
+        char pcLine[40];
+        if (s_relayPairBusy) snprintf(pcLine, sizeof(pcLine), "PAIR: GENERATING...");
+        else if (s_relayPairCode[0]) snprintf(pcLine, sizeof(pcLine), "PAIR: %s", s_relayPairCode);
+        else snprintf(pcLine, sizeof(pcLine), "PAIR: TAP BUTTON BELOW");
+        g.textC(160, (!s_relayPairBusy && s_relayPairCode[0]) ? 114 : 118, pcLine,
+                (!s_relayPairBusy && s_relayPairCode[0]) ? kAmber : kPearl,
+                (!s_relayPairBusy && s_relayPairCode[0]) ? 2 : 1, 280);
+
+        char acLine[40];
+        if (s_audioPairBusy) snprintf(acLine, sizeof(acLine), "AUDIO: GENERATING...");
+        else if (ls.pairingCode[0]) snprintf(acLine, sizeof(acLine), "AUDIO: %s (%s)", ls.pairingCode, ls.paired ? "PAIRED" : "NEW");
+        else snprintf(acLine, sizeof(acLine), "AUDIO: TAP RIGHT FOR STREAM");
+        g.textC(160, 138, acLine, ls.pairingCode[0] ? kCyan : kMutedText, 1, 280);
+
+        // Two matching glass pill buttons (no GPIO pins needed!)
+        g.card(12, 166, 144, 34, 10, !s_relayPairBusy);
+        g.textC(84, 179, s_relayPairBusy ? "WAIT..." : "NEW PAIR CODE", kMint, 1, 132);
+        g.card(164, 166, 144, 34, 10, !s_audioPairBusy);
+        g.textC(236, 179, s_audioPairBusy ? "WAIT..." : "AUDIO CODE", kCyan, 1, 132);
+
         drawFooter(g, st, "BACK", 0, 0);
         return;
     }
