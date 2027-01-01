@@ -494,14 +494,9 @@ class LocalWifiAudioReceiverClient(
                                 playing.set(false)
                                 consecutiveSilentChunks++
                                 val flushLimit = cfgSilentFlushChunks
-                                if (consecutiveSilentChunks == flushLimit) {
-                                    // Sustained silence = source stopped/paused:
-                                    // flush buffered audio so the stop is prompt.
-                                    sink.flushSilence()
-                                    jitterQueue.clear()
-                                    prebuffering.set(true)
-                                }
                                 if (consecutiveSilentChunks >= flushLimit && latestStatus != ReceiverStatus.CONNECTED_BUFFERING) {
+                                    // Keep AudioTrack & jitter queue intact (no pause/flush/rebuffer gap!)
+                                    // so quiet parts or brief pauses resume instantaneously with zero break.
                                     latestStatus = ReceiverStatus.CONNECTED_BUFFERING
                                     latestMessage = "Receiving silent PCM from Mobile 1 — the source app (e.g. Spotify) may block audio capture. Try a local/downloaded song in a capturable player."
                                     emitState()
