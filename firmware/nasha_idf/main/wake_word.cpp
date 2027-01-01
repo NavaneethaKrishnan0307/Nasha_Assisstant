@@ -47,7 +47,7 @@ static int s_mnChunkSize = 0;
 static int16_t s_mnAccumBuf[1024];
 static int s_mnAccumCount = 0;
 static bool s_mnReady = false;
-static float s_mnDetThreshold = 0.42f;
+static float s_mnDetThreshold = 0.30f;
 static int64_t s_lastLoudVoiceUs = 0;
 static float s_recentPeakRms = 0.0f;
 static uint32_t s_loudRunFrames = 0;
@@ -79,7 +79,7 @@ static void initMultiNetNasha() {
         ESP_LOGW(TAG, "Unexpected MultiNet chunksize: %d", s_mnChunkSize);
         return;
     }
-    // Strict threshold (0.42) + sustained speech-energy gate blocks noise/clicks/TV while catching "Nasha"
+    // Balanced threshold (0.30) + 100 ms sustained speech-energy gate blocks noise/clicks while catching "Nasha"
     s_multinet->set_det_threshold(s_mnData, s_mnDetThreshold);
     esp_mn_commands_alloc(s_multinet, s_mnData);
     esp_mn_commands_clear();

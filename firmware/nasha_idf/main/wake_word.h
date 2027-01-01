@@ -16,7 +16,7 @@ enum class State {
 
 struct Config {
     float snrRatioTrigger    = 3.5f;    // Speech RMS must exceed noiseFloor * ratio
-    float minTriggerRms      = 450.0f;  // Min sustained speech RMS (post-NS) required to accept "nasha" wake
+    float minTriggerRms      = 280.0f;  // Min sustained speech RMS (post-NS) required to accept "nasha" wake
     float maxTriggerRms      = 28000.0f;
     uint32_t minSpeechMs     = 100;     // Require sustained speech (>=100 ms) so clicks/taps can't open the gate
     uint32_t endSilenceMs    = 1300;    // Natural pause tolerance before audio_end
