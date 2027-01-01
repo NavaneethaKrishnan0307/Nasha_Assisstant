@@ -38,7 +38,7 @@ class EspNotificationListenerService : NotificationListenerService() {
         private const val TAG = "EspNotifListener"
         private const val PKG_WHATSAPP = "com.whatsapp"
         private const val PKG_WHATSAPP_BUSINESS = "com.whatsapp.w4b"
-        private const val PROGRESS_TICK_MS = 5_000L
+        private const val PROGRESS_TICK_MS = 1_000L
         @Volatile
         private var instance: EspNotificationListenerService? = null
         @Volatile

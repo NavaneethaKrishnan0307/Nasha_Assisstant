@@ -22,13 +22,14 @@ static constexpr size_t kLanPrebufferBytes     = 19200;       // 0.4 s fast star
 static constexpr size_t kRemoteTtsPrebufBytes  = 96000;       // 2.0 s cushion for remote HTTPS TTS downloads over hotspots
 static constexpr size_t kFullUtterCapBytes     = 576000;      // 12.0 s full-utterance buffer for remote WSS (zero stops!)
 static constexpr size_t kTtsRebufferBytes      = 24000;       // 0.5 s re-prebuffer after true DMA-grace underrun
-static constexpr size_t kMusicLanPrebufBytes   = 28800;       // 0.6 s cushion (>2x the 12 KB I2S DMA -> zero false underruns)
-static constexpr size_t kMusicWssPrebufBytes   = 480000;      // 10.0 s cushion in 2 MB PSRAM (absorbs 5-9 s cellular stalls cleanly!)
-static constexpr size_t kMusicWarmResumeBytes  = 480000;      // 10.0 s warm resume cushion (Option A keeps TFT clock synced)
+static constexpr size_t kMusicLanPrebufBytes     = 14400;       // 0.3 s fast start for LAN UDP (>I2S DMA -> zero pops)
+static constexpr size_t kMusicLanWarmResumeBytes = 9600;        // 0.2 s instant resume for LAN UDP (was 10 s!)
+static constexpr size_t kMusicWssPrebufBytes     = 480000;      // 10.0 s cushion in 2 MB PSRAM (absorbs 5-9 s cellular stalls cleanly!)
+static constexpr size_t kMusicWssWarmResumeBytes = 480000;      // 10.0 s warm resume cushion for remote WSS only
 static constexpr int64_t kUnderrunGraceMs      = 180;         // DMA still holds 256 ms; ignore brief ring-empty dips
 static constexpr int64_t kDmaTailDrainMs       = 260;         // Wait for 12x512 I2S DMA tail to drain before marking TTS done
 static constexpr uint32_t kSilentWssFlushCount = 15;          // ~3.0 s sustained silence @ 200 ms packets before flushing (keeps quiet song breaks intact!)
-static constexpr uint32_t kSilentUdpFlushCount = 30;          // ~0.6 s sustained silence @ 20 ms packets
+static constexpr uint32_t kSilentUdpFlushCount = 15;          // ~0.3 s sustained silence @ 20 ms packets (fast stop/pause)
 static constexpr size_t kFadeInSamples         = 96;          // 4 ms pop-free start ramp @ 24 kHz
 static constexpr size_t kFadeOutSamples        = 96;          // 4 ms pop-free stop/tail ramp @ 24 kHz
 
@@ -617,9 +618,9 @@ void pushMusicPcm24k(const uint8_t* pcm24k, size_t len, bool isNonSilent, bool i
         s_currentStreamIsMusic = true;
         s_musicIsLanUdp = isLanUdp;
         s_musicPaused = false;
-        s_prebufferTarget = warmResume
-            ? kMusicWarmResumeBytes
-            : (isLanUdp ? kMusicLanPrebufBytes : kMusicWssPrebufBytes);
+        s_prebufferTarget = isLanUdp
+            ? (warmResume ? kMusicLanWarmResumeBytes : kMusicLanPrebufBytes)
+            : (warmResume ? kMusicWssWarmResumeBytes : kMusicWssPrebufBytes);
         s_prebuffering = true;
         s_streaming = true;
         if (warmResume) {
@@ -648,7 +649,7 @@ void pauseMusicStream() {
         s_tail = 0;
         s_count = 0;
         s_prebuffering = true;
-        s_prebufferTarget = kMusicWarmResumeBytes;
+        s_prebufferTarget = s_musicIsLanUdp ? kMusicLanWarmResumeBytes : kMusicWssWarmResumeBytes;
         s_emptySinceMs = 0;
         xSemaphoreGive(s_ringMtx);
     }
