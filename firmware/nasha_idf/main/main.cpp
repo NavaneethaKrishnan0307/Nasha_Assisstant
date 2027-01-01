@@ -50,7 +50,38 @@ static std::string deriveDefaultDeviceId() {
 
 static void audioPipelineTask(void*) {
     int16_t frame[320];
+    bool wasMicAllowed = true;
     while (true) {
+        const auto curScreen = nasha::ui::getScreen();
+        const bool onHome = (curScreen == nasha::ui::Screen::HOME);
+        const auto ws = nasha::wake::getState();
+        const bool musicPlaying = nasha::audio_out::isPlaying() &&
+                                  !nasha::audio_out::isTtsBusy() &&
+                                  (ws == nasha::wake::State::LOCAL_LISTENING);
+        const bool micAllowed = onHome && !musicPlaying;
+
+        if (!micAllowed) {
+            if (wasMicAllowed) {
+                if (!onHome && (ws == nasha::wake::State::CAPTURING_COMMAND || ws == nasha::wake::State::WAITING_RESPONSE)) {
+                    nasha::wake::cancelActiveSession("ui_away");
+                }
+                nasha::wake::resetDetector();
+                wasMicAllowed = false;
+                ESP_LOGI(TAG, "Mic/wake PAUSED (%s)", onHome ? "music_playing" : nasha::ui::getScreenName(curScreen));
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (!wasMicAllowed) {
+            // Drain any stale buffered audio frame before resetting MultiNet so sounds heard inside menus never trigger
+            size_t flushGot = 0;
+            nasha::audio_in::FrameStats flushStats;
+            (void)nasha::audio_in::readFrame(frame, 320, flushGot, flushStats);
+            nasha::wake::resetDetector();
+            wasMicAllowed = true;
+            ESP_LOGI(TAG, "Mic/wake RESUMED (HOME)");
+        }
+
         size_t got = 0;
         nasha::audio_in::FrameStats stats;
         if (nasha::audio_in::readFrame(frame, 320, got, stats) == ESP_OK && got > 0) {

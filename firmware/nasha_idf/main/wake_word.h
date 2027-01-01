@@ -51,6 +51,9 @@ void triggerWake(const char* reason);
 // Force immediate cancel/stop (TOUCH_ANGRY GPIO 2 or cloud "cancel" message).
 void cancelActiveSession(const char* reason);
 
+// Clear accumulated wake-word / MultiNet buffers (e.g. when pausing/resuming mic outside HOME).
+void resetDetector();
+
 // Mark current turn to return to standby IDLE after Nasha finishes speaking (e.g. user said "bye").
 void requestExitAfterPlayback();
 

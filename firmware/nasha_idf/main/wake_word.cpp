@@ -497,6 +497,18 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
     return false;
 }
 
+void resetDetector() {
+    s_mnAccumCount = 0;
+    s_loudRunFrames = 0;
+    s_lastLoudVoiceUs = 0;
+    s_recentPeakRms = 0.0f;
+    s_inSpeechBurst = false;
+    s_speechBurstStartUs = 0;
+    if (s_mnReady && s_multinet && s_mnData) {
+        s_multinet->clean(s_mnData);
+    }
+}
+
 State getState() { return s_state; }
 Diagnostics getDiagnostics() { return s_diag; }
 const char* getActiveSessionId() { return s_sessionId; }
