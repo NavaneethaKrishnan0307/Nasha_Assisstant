@@ -890,8 +890,9 @@ void showNowPlaying(
     s_musicStartMs = nowMs;
     s_musicLastTickMs = nowMs;
     s_hasActiveMusic = true;
-    // Never steal the screen away from Home or an active Arcade game on background 'pause' ticks!
-    const bool stayOnCurrent = paused && (nasha::arcade::isActive() || nasha::ui::getScreen() == nasha::ui::Screen::HOME);
+    // Never steal the screen away from ANY active view on background 'pause' ticks!
+    // Only an active play/resume (paused == false) auto-opens YOUTUBE MUSIC.
+    const bool stayOnCurrent = paused;
     if (!stayOnCurrent) {
         s_mode = Mode::MUSIC;
         nasha::ui::setScreen(nasha::ui::Screen::SPOTIFY);
