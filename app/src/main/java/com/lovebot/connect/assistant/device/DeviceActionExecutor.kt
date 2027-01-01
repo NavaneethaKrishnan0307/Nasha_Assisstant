@@ -350,10 +350,9 @@ class AndroidDeviceActionExecutor(
             )
         }
 
-        // Audio streaming is stopped — post ONLY a tappable notification pointing to
-        // AudioStreamPromptActivity (no auto-opening app or share dialog). When the user taps
-        // the notification, Android opens the share prompt with "Share one app" enabled,
-        // starts speaker streaming, and auto-plays the song on YouTube.
+        // Audio streaming is stopped — auto-launch AudioStreamPromptActivity (single-app share
+        // default via createConfigForUserChoice()) AND post a high-priority fallback notification
+        // in case the phone screen is locked or Android blocks background activity launch.
         val promptIntent = com.lovebot.connect.audio.AudioStreamPromptActivity.createIntent(
             context = context,
             youtubeUrl = playUrl,
@@ -384,8 +383,15 @@ class AndroidDeviceActionExecutor(
                 .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
+                .setFullScreenIntent(pi, true)
                 .build()
             nm.notify(9102, notif)
+        }
+        val launched = launchActivitySafely(promptIntent, "Unable to open stream prompt.")
+        if (launched is DeviceActionExecutionResult.Executed) {
+            return DeviceActionExecutionResult.Executed(
+                "Opening YouTube stream prompt for $rawQuery via $modeLabel."
+            )
         }
         return DeviceActionExecutionResult.Executed(
             "Sent a notification on your phone. Tap it to stream $rawQuery on YouTube via $modeLabel."

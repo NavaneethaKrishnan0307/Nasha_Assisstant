@@ -634,10 +634,20 @@ class NashaRelayService : Service() {
                 awaitingSongQueryUntilMs = nowMs + 45_000L
                 "Sure! Which song, artist, or genre would you like me to play?"
             } else {
-                com.lovebot.connect.audio.UniversalAudioCaptureManager.detectAndApplyBestTransport(
+                val pickedMode = com.lovebot.connect.audio.UniversalAudioCaptureManager.detectAndApplyBestTransport(
                     applicationContext,
                     _uiState.value.telemetry.ip
                 )
+                if (pickedMode == com.lovebot.connect.audio.AudioTransportMode.CLOUDFLARE_RELAY) {
+                    sendMediaControlFull(
+                        action = "wake_lbra",
+                        track = "",
+                        artist = "",
+                        album = "",
+                        positionSec = 0L,
+                        durationSec = 0L
+                    )
+                }
                 val info = com.lovebot.connect.audio.YouTubeVideoResolver.resolveVideoInfo(localMusicQuery)
                 val realTitle = info?.title ?: localMusicQuery
                 val realArtist = info?.artist ?: "YouTube"
@@ -693,10 +703,20 @@ class NashaRelayService : Service() {
             if (deviceAction != null) {
                 val actType = deviceAction.type.lowercase()
                 val actionToRun = if (actType == "play_music" || actType == "play_song" || actType == "play_youtube") {
-                    com.lovebot.connect.audio.UniversalAudioCaptureManager.detectAndApplyBestTransport(
+                    val pickedMode = com.lovebot.connect.audio.UniversalAudioCaptureManager.detectAndApplyBestTransport(
                         applicationContext,
                         _uiState.value.telemetry.ip
                     )
+                    if (pickedMode == com.lovebot.connect.audio.AudioTransportMode.CLOUDFLARE_RELAY) {
+                        sendMediaControlFull(
+                            action = "wake_lbra",
+                            track = "",
+                            artist = "",
+                            album = "",
+                            positionSec = 0L,
+                            durationSec = 0L
+                        )
+                    }
                     val q = deviceAction.query?.trim().takeUnless { it.isNullOrEmpty() }
                         ?: listOfNotNull(deviceAction.title, deviceAction.artist).joinToString(" ").trim()
                     val info = if (q.isNotEmpty()) {
