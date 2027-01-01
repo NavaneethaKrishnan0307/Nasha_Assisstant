@@ -130,7 +130,7 @@ static void udpReceiverTask(void* param) {
 
     int reuse = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    int rcvBuf = 49152;
+    int rcvBuf = 65536;
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
     struct timeval tv = {};

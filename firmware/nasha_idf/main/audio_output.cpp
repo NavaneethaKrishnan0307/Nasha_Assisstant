@@ -22,14 +22,14 @@ static constexpr size_t kLanPrebufferBytes     = 19200;       // 0.4 s fast star
 static constexpr size_t kRemoteTtsPrebufBytes  = 96000;       // 2.0 s cushion for remote HTTPS TTS downloads over hotspots
 static constexpr size_t kFullUtterCapBytes     = 576000;      // 12.0 s full-utterance buffer for remote WSS (zero stops!)
 static constexpr size_t kTtsRebufferBytes      = 24000;       // 0.5 s re-prebuffer after true DMA-grace underrun
-static constexpr size_t kMusicLanPrebufBytes     = 4800;        // 0.10 s fast start for LAN UDP
-static constexpr size_t kMusicLanWarmResumeBytes = 3840;        // 0.08 s instant resume for LAN UDP
+static constexpr size_t kMusicLanPrebufBytes     = 9600;        // 0.20 s smooth & fast start for LAN UDP
+static constexpr size_t kMusicLanWarmResumeBytes = 7200;        // 0.15 s instant resume for LAN UDP
 static constexpr size_t kMusicWssPrebufBytes     = 480000;      // 10.0 s cushion in 2 MB PSRAM (absorbs 5-9 s cellular stalls cleanly!)
 static constexpr size_t kMusicWssWarmResumeBytes = 480000;      // 10.0 s warm resume cushion for remote WSS only
-static constexpr int64_t kUnderrunGraceMs      = 120;         // DMA still holds 171 ms; ignore brief ring-empty dips
-static constexpr int64_t kDmaTailDrainMs       = 180;         // Wait for 8x512 I2S DMA tail to drain before marking TTS done
+static constexpr int64_t kUnderrunGraceMs      = 150;         // DMA still holds 213 ms; ignore brief ring-empty dips
+static constexpr int64_t kDmaTailDrainMs       = 220;         // Wait for 10x512 I2S DMA tail to drain before marking TTS done
 static constexpr uint32_t kSilentWssFlushCount = 15;          // ~3.0 s sustained silence @ 200 ms packets before flushing (keeps quiet song breaks intact!)
-static constexpr uint32_t kSilentUdpFlushCount = 8;           // ~0.16 s sustained silence @ 20 ms packets (fast stop/pause)
+static constexpr uint32_t kSilentUdpFlushCount = 12;          // ~0.24 s sustained silence @ 20 ms packets (fast stop without cutting quiet notes)
 static constexpr size_t kFadeInSamples         = 96;          // 4 ms pop-free start ramp @ 24 kHz
 static constexpr size_t kFadeOutSamples        = 96;          // 4 ms pop-free stop/tail ramp @ 24 kHz
 
@@ -321,8 +321,8 @@ esp_err_t init() {
     }
 
     i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-    chanCfg.dma_desc_num = 8;
-    chanCfg.dma_frame_num = 512; // 171 ms hardware DMA cushion @ 24 kHz (low-latency LAN)
+    chanCfg.dma_desc_num = 10;
+    chanCfg.dma_frame_num = 512; // 213 ms hardware DMA cushion @ 24 kHz (anti-break sweet spot)
     chanCfg.auto_clear = true;   // Emit clean silence instead of repeating stale samples on pause
     ESP_ERROR_CHECK(i2s_new_channel(&chanCfg, &s_txChan, nullptr));
 
