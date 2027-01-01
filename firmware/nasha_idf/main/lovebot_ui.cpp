@@ -1058,62 +1058,6 @@ void onSwipeRight() {
     }
 }
 
-static void computeAlbumArtBounds() {
-    s_artTop = 0;
-    s_artBot = 117;
-    if (!s_albumArt) return;
-
-    auto readRgb = [&](int x, int y, int& r, int& g, int& b) {
-        uint16_t be = s_albumArt[y * 118 + x];
-        uint16_t p = static_cast<uint16_t>((be >> 8) | (be << 8));
-        r = ((p >> 11) & 0x1F) * 255 / 31;
-        g = ((p >> 5) & 0x3F) * 255 / 63;
-        b = (p & 0x1F) * 255 / 31;
-    };
-
-    auto rowIsFlatBar = [&](int y, int refR, int refG, int refB) -> bool {
-        int sumDiff = 0;
-        int maxDiff = 0;
-        for (int x = 0; x < 118; ++x) {
-            int r, g, b;
-            readRgb(x, y, r, g, b);
-            int dr = r - refR; if (dr < 0) dr = -dr;
-            int dg = g - refG; if (dg < 0) dg = -dg;
-            int db = b - refB; if (db < 0) db = -db;
-            int d = dr + dg + db;
-            sumDiff += d;
-            if (d > maxDiff) maxDiff = d;
-        }
-        // Tolerates subtle JPEG ringing on flat letterbox bars while preserving real artwork rows
-        return (sumDiff / 118) <= 18 && maxDiff <= 60;
-    };
-
-    int r0, g0, b0, r1, g1, b1;
-    readRgb(59, 0, r0, g0, b0);
-    readRgb(59, 117, r1, g1, b1);
-    if (!rowIsFlatBar(0, r0, g0, b0) || !rowIsFlatBar(117, r1, g1, b1)) {
-        return; // Full square cover with real edge pixels
-    }
-
-    int top = 0;
-    while (top < 36 && rowIsFlatBar(top, r0, g0, b0)) ++top;
-    int bot = 117;
-    while (bot > 81 && rowIsFlatBar(bot, r1, g1, b1)) --bot;
-
-    int topPad = top;
-    int botPad = 117 - bot;
-    int diff = topPad - botPad;
-    if (diff < 0) diff = -diff;
-    if (topPad >= 6 && botPad >= 6 && diff <= 8) {
-        int pad = (topPad < botPad ? topPad : botPad) + 1; // +1 px trims JPEG transition fringe
-        int h = 118 - pad * 2;
-        if (h >= 54) {
-            s_artTop = pad;
-            s_artBot = 117 - pad;
-        }
-    }
-}
-
 void setAlbumArtRgb565(const uint16_t* pixels118Be) {
     if (!pixels118Be) { s_hasAlbumArt = false; s_artTop = 0; s_artBot = 117; return; }
     if (!s_albumArt) {
@@ -1121,7 +1065,8 @@ void setAlbumArtRgb565(const uint16_t* pixels118Be) {
     }
     if (!s_albumArt) return;
     std::memcpy(s_albumArt, pixels118Be, 118U * 118U * 2U);
-    computeAlbumArtBounds();
+    s_artTop = 0;
+    s_artBot = 117; // Full-bleed 118x118 center-cropped cover from Android (LAN)
     s_hasAlbumArt = true;
 }
 
@@ -1236,7 +1181,8 @@ bool setAlbumArtJpegBase64(const char* b64) {
                     }
                 }
             }
-            computeAlbumArtBounds();
+            s_artTop = 0;
+            s_artBot = 117; // Full-bleed 118x118 center-cropped cover from Android (Cloud Relay)
             s_hasAlbumArt = true;
             ESP_LOGI(TAG, "Decoded relay album art JPEG (%dx%d, %u B, rows %d..%d)",
                      sw, sh, static_cast<unsigned>(jpgLen), s_artTop, s_artBot);

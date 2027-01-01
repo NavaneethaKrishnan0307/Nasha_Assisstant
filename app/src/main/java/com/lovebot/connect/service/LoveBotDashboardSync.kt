@@ -318,66 +318,52 @@ object LoveBotDashboardSync {
 
             var top = 0
             val maxTrimY = h / 4
-            while (top < maxTrimY && rowAvgLuma(top) < 14) top++
+            while (top < maxTrimY && rowAvgLuma(top) < 18) top++
             var bot = h - 1
-            while (bot > h - 1 - maxTrimY && rowAvgLuma(bot) < 14) bot--
+            while (bot > h - 1 - maxTrimY && rowAvgLuma(bot) < 18) bot--
             var left = 0
             val maxTrimX = w / 4
-            while (left < maxTrimX && colAvgLuma(left) < 14) left++
+            while (left < maxTrimX && colAvgLuma(left) < 18) left++
             var right = w - 1
-            while (right > w - 1 - maxTrimX && colAvgLuma(right) < 14) right--
+            while (right > w - 1 - maxTrimX && colAvgLuma(right) < 18) right--
 
             val cw = (right - left + 1).coerceAtLeast(minOf(w, 16))
             val ch = (bot - top + 1).coerceAtLeast(minOf(h, 16))
             val trimmed = Bitmap.createBitmap(soft, left, top, cw, ch)
 
-            // Fit the FULL image inside 118x118 (contain mode, NEVER cut off wide 16:9 YouTube text/art!)
+            // Center-crop (cover mode) to fill the FULL 118x118 square edge-to-edge:
+            // zero empty letterbox bars and maximum vertical clarity on both LAN & Cloud Relay.
+            val side = minOf(cw, ch)
+            val cropX = (cw - side) / 2
+            val cropY = (ch - side) / 2
+            val square = Bitmap.createBitmap(trimmed, cropX, cropY, side, side)
             val out = Bitmap.createBitmap(118, 118, Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(out)
-            // Soft edge-matched background color derived from trimmed corner/edge averages
-            var rSum = 0L; var gSum = 0L; var bSum = 0L; var cCnt = 0
-            val sampleStep = maxOf(1, cw / 16)
-            var sx = 0
-            while (sx < cw) {
-                val cTop = trimmed.getPixel(sx, 0)
-                val cBot = trimmed.getPixel(sx, ch - 1)
-                rSum += ((cTop shr 16) and 0xFF) + ((cBot shr 16) and 0xFF)
-                gSum += ((cTop shr 8) and 0xFF) + ((cBot shr 8) and 0xFF)
-                bSum += (cTop and 0xFF) + (cBot and 0xFF)
-                cCnt += 2
-                sx += sampleStep
-            }
-            val bgR = if (cCnt > 0) ((rSum / cCnt) * 6 / 10).toInt().coerceIn(8, 90) else 16
-            val bgG = if (cCnt > 0) ((gSum / cCnt) * 6 / 10).toInt().coerceIn(8, 90) else 16
-            val bgB = if (cCnt > 0) ((bSum / cCnt) * 6 / 10).toInt().coerceIn(10, 100) else 24
-            canvas.drawColor(android.graphics.Color.rgb(bgR, bgG, bgB))
-
-            val scale = minOf(118f / cw.toFloat(), 118f / ch.toFloat())
-            val drawW = (cw * scale).toInt().coerceIn(1, 118)
-            val drawH = (ch * scale).toInt().coerceIn(1, 118)
-            val dstLeft = (118 - drawW) / 2
-            val dstTop = (118 - drawH) / 2
-            val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
+            val paint = android.graphics.Paint(
+                android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.DITHER_FLAG
+            )
             canvas.drawBitmap(
-                trimmed,
-                android.graphics.Rect(0, 0, cw, ch),
-                android.graphics.Rect(dstLeft, dstTop, dstLeft + drawW, dstTop + drawH),
+                square,
+                android.graphics.Rect(0, 0, side, side),
+                android.graphics.Rect(0, 0, 118, 118),
                 paint
             )
+            if (square !== trimmed) square.recycle()
+            if (trimmed !== soft) trimmed.recycle()
             out
         }.getOrNull()
     }
 
-    fun encodeAlbumArtJpegBase64(raw: Bitmap?, size: Int = 118, quality: Int = 60): String? {
+    fun encodeAlbumArtJpegBase64(raw: Bitmap?, size: Int = 118, quality: Int = 85): String? {
         val sq = cropPerfectSquare118(raw) ?: return null
         val target = if (size == 118) sq else Bitmap.createScaledBitmap(sq, size, size, true)
         return runCatching {
-            val qualities = intArrayOf(quality, 48, 38, 30)
+            val qualities = intArrayOf(quality, 76, 66, 56)
             for (q in qualities) {
-                val baos = ByteArrayOutputStream(6144)
+                val baos = ByteArrayOutputStream(8192)
                 target.compress(Bitmap.CompressFormat.JPEG, q, baos)
                 val bytes = baos.toByteArray()
-                if (bytes.isNotEmpty() && bytes.size <= 8500) {
+                if (bytes.isNotEmpty() && bytes.size <= 11200) {
                     return@runCatching android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
                 }
             }
@@ -396,7 +382,7 @@ object LoveBotDashboardSync {
             val bytes = connIn.inputStream.use { it.readBytes() }
             connIn.disconnect()
             val raw = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            encodeAlbumArtJpegBase64(raw, size = 118, quality = 60)
+            encodeAlbumArtJpegBase64(raw, size = 118, quality = 85)
         }.getOrNull()
     }
 
