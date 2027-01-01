@@ -99,6 +99,7 @@ object UniversalAudioCaptureManager {
     private const val PREF_PAIRED_DEVICES_JSON = "cloudflare_relay_paired_devices"
     private const val PREF_PACKET_DURATION_MS = "cloudflare_relay_packet_ms"
     private const val PREF_RELAY_SAMPLE_RATE = "cloudflare_relay_sample_rate"
+    private const val PREF_RECEIVER_TARGETS = "stream_receiver_targets"
     private const val PREF_TRANSPORT_MODE = "audio_stream_transport_mode"
 
     private val _state = MutableStateFlow(AudioStreamingState())
@@ -153,7 +154,9 @@ object UniversalAudioCaptureManager {
 
     fun syncPreferencesAndPermissions(context: Context) {
         val prefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
-        val savedHost = prefs.getString("esp_ip_address", null)
+        val savedHost = prefs.getString(PREF_RECEIVER_TARGETS, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: prefs.getString("esp_ip_address", null)
             ?: context.getSharedPreferences(
                 SharedPrefsVoiceSettingsProvider.PREFS_NAME,
                 Context.MODE_PRIVATE
@@ -281,7 +284,9 @@ object UniversalAudioCaptureManager {
         liveIp: String? = null
     ): AudioTransportMode = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val prefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
-        val rawTargets = liveIp?.trim()?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
+        val rawTargets = prefs.getString(PREF_RECEIVER_TARGETS, null)?.trim()
+            ?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
+            ?: liveIp?.trim()?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
             ?: prefs.getString("esp_ip_address", null)?.trim()
                 ?.takeIf { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
         val targetList = rawTargets
@@ -289,7 +294,6 @@ object UniversalAudioCaptureManager {
             ?.map { it.trim() }
             ?.filter { it.isNotBlank() && it != "0.0.0.0" && it != "192.168.4.1" }
             .orEmpty()
-        val isMultiTarget = targetList.size > 1
 
         fun splitHostPort(target: String): Pair<String, Int> {
             val clean = target.removePrefix("http://").removePrefix("https://").substringBefore('/').trim()
@@ -340,11 +344,8 @@ object UniversalAudioCaptureManager {
         }
 
         val prevMode = _state.value.transportMode
-        // If user explicitly configured multiple LAN targets (e.g. ESP32 + Mobile 2 :8889), stay on LAN when any is reachable
+        // Never overwrite the user's editable Transmitter Receiver IP(s) field from background probes.
         val mode = if (lanReachable) {
-            if (!isMultiTarget && targetList.size == 1 && !targetList.first().contains(':')) {
-                updateEspHost(context, targetList.first())
-            }
             AudioTransportMode.LOCAL_WIFI_UDP
         } else {
             AudioTransportMode.CLOUDFLARE_RELAY
@@ -408,13 +409,11 @@ object UniversalAudioCaptureManager {
     }
 
     fun updateEspHost(context: Context, host: String) {
+        // Store the Transmitter's editable Receiver IP(s) list separately from Nasha's auto-detected
+        // esp_ip_address so telemetry ticks never erase a typed Mobile 2 (vivo) IP.
         context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
             .edit()
-            .putString("esp_ip_address", host)
-            .apply()
-        context.getSharedPreferences(SharedPrefsVoiceSettingsProvider.PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString("esp32_host", host)
+            .putString(PREF_RECEIVER_TARGETS, host)
             .apply()
         _state.update { it.copy(espHost = host) }
     }

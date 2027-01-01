@@ -721,10 +721,10 @@ fun YouTubeStreamScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("PCM Rate:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = subtitleColor)
-                        listOf(24000 to "24 kHz", 44100 to "44.1 kHz", 48000 to "48 kHz").forEach { (rate, label) ->
+                        Text("Rate:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = subtitleColor)
+                        listOf(24000 to "24k", 44100 to "44.1k", 48000 to "48k").forEach { (rate, label) ->
                             FilterChip(
                                 selected = state.sampleRateHz == rate,
                                 enabled = !state.isStreamingActive,
@@ -732,6 +732,23 @@ fun YouTubeStreamScreen(
                                 label = { Text(label, fontSize = 11.sp) }
                             )
                         }
+                        Spacer(modifier = Modifier.weight(1f))
+                        FilterChip(
+                            selected = false,
+                            enabled = !state.isStreamingActive,
+                            onClick = {
+                                val espIp = context.getSharedPreferences("lovebot_prefs", android.content.Context.MODE_PRIVATE)
+                                    .getString("esp_ip_address", "")?.trim().orEmpty()
+                                if (espIp.isNotBlank() && espIp != "0.0.0.0") {
+                                    val existing = state.espHost.split(',').map { it.trim() }.filter { it.isNotBlank() }
+                                    if (espIp !in existing) {
+                                        val next = (existing + espIp).joinToString(",")
+                                        UniversalAudioCaptureManager.updateEspHost(context, next)
+                                    }
+                                }
+                            },
+                            label = { Text("+ ESP32", fontSize = 11.sp) }
+                        )
                     }
                 }
 
