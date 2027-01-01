@@ -78,17 +78,13 @@ static void initMultiNetNasha() {
         ESP_LOGW(TAG, "Unexpected MultiNet chunksize: %d", s_mnChunkSize);
         return;
     }
-    // Balanced threshold (0.30) + speech-energy gate catches "Nasha" phrases cleanly while blocking quiet noise
+    // Balanced threshold (0.30) + speech-energy gate catches "Nasha" cleanly while blocking quiet noise
     s_multinet->set_det_threshold(s_mnData, s_mnDetThreshold);
     esp_mn_commands_alloc(s_multinet, s_mnData);
     esp_mn_commands_clear();
-    // Register wake phrases for Nasha (IDs 1..5 all wake the assistant)
+    // Register ONLY the wake word "nasha" (ID 1)
     esp_mn_error_t* err = nullptr;
     esp_mn_commands_add(1, "nasha");
-    esp_mn_commands_add(2, "hey nasha");
-    esp_mn_commands_add(3, "hi nasha");
-    esp_mn_commands_add(4, "hello nasha");
-    esp_mn_commands_add(5, "okay nasha");
     err = esp_mn_commands_update();
     if (err && err->num > 0) {
         ESP_LOGW(TAG, "MultiNet rejected %d phrase(s) — check pronunciation", err->num);
@@ -96,7 +92,7 @@ static void initMultiNetNasha() {
     s_multinet->clean(s_mnData);
     s_mnAccumCount = 0;
     s_mnReady = true;
-    ESP_LOGI(TAG, "ESP-SR MultiNet READY: model=%s chunk=%d phrases='nasha|hey/hi/hello/okay nasha' (100%% local)",
+    ESP_LOGI(TAG, "ESP-SR MultiNet READY: model=%s chunk=%d phrase='nasha' (100%% local)",
              mnName, s_mnChunkSize);
 }
 
@@ -421,7 +417,7 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
                     float prob = (res && res->num > 0) ? res->prob[0] : 0.0f;
                     const bool hadSpeechEnergy = ((tUs - s_lastLoudVoiceUs) <= 1200000LL);
                     s_multinet->clean(s_mnData);
-                    if (cmdId >= 1 && cmdId <= 5 && hadSpeechEnergy) {
+                    if (cmdId == 1 && hadSpeechEnergy) {
                         ESP_LOGI(TAG, "MultiNet ACCEPTED cmd=%d prob=%.2f peakRMS=%.0f gate=%.0f text='%s'",
                                  cmdId, prob, s_recentPeakRms, wakeGate, (res ? res->string : ""));
                         s_lastLoudVoiceUs = 0;
