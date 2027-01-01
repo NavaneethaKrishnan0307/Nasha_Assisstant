@@ -20,7 +20,7 @@ struct Config {
     float maxTriggerRms      = 28000.0f;
     uint32_t minSpeechMs     = 100;     // Require sustained speech (>=100 ms) so clicks/taps can't open the gate
     uint32_t endSilenceMs    = 1300;    // Natural pause tolerance before audio_end
-    uint32_t followUpTimeoutMs = 5500;  // Wait window for follow-up question after TTS reply
+    uint32_t followUpTimeoutMs = 7000;  // Wait window for follow-up question after TTS reply
     uint32_t maxCommandMs    = 8000;    // Match Android 8.0 s command buffer cap
     uint32_t cooldownMs      = 1500;    // Prevent double triggers
     float echoRefSuppressRms = 400.0f;  // Suppress wake while speaker outputs sound

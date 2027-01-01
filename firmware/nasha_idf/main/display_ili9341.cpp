@@ -3,6 +3,7 @@
 #include "lovebot_ui.h"
 #include "audio_output.h"
 #include "relay_client.h"
+#include "wake_word.h"
 #include "nasha_config.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -650,20 +651,38 @@ static void displayAnimTask(void*) {
             } else if (!s_musicPaused && nasha::audio_out::isMusicPaused()) {
                 nasha::ui::setMusicPausedLocal(true);
             }
-            // Auto-clear SPEAKING once TTS/audio playback actually finishes (never get stuck on Home!)
+            // Auto-clear SPEAKING once TTS/audio playback actually finishes,
+            // but NEVER drop to IDLE while wake engine is actively LISTENING or WAITING_RESPONSE!
             if (m == Mode::SPEAKING) {
                 int64_t nowMs = esp_timer_get_time() / 1000LL;
                 if (nasha::audio_out::isTtsBusy() || nasha::audio_out::isPlaying()) {
                     lastSpeakingMs = nowMs;
-                } else if (lastSpeakingMs > 0 && (nowMs - lastSpeakingMs) > 600LL) {
-                    s_mode = Mode::IDLE;
-                    m = Mode::IDLE;
-                    std::strcpy(s_caption, "STANDBY");
+                } else if (lastSpeakingMs > 0 && (nowMs - lastSpeakingMs) > 2000LL) {
+                    auto ws = nasha::wake::getState();
+                    if (ws == nasha::wake::State::CAPTURING_COMMAND) {
+                        s_mode = Mode::LISTENING;
+                        m = Mode::LISTENING;
+                        std::strcpy(s_caption, "LISTENING...");
+                    } else if (ws == nasha::wake::State::WAITING_RESPONSE) {
+                        s_mode = Mode::THINKING;
+                        m = Mode::THINKING;
+                        std::strcpy(s_caption, "UNDERSTANDING...");
+                    } else {
+                        s_mode = Mode::IDLE;
+                        m = Mode::IDLE;
+                        std::strcpy(s_caption, "STANDBY");
+                    }
                     s_captionDirty = true;
                     lastSpeakingMs = 0;
                 } else if (lastSpeakingMs == 0) {
                     lastSpeakingMs = nowMs;
                 }
+            } else if (m == Mode::THINKING && nasha::audio_out::isTtsBusy() && nasha::audio_out::isPlaying()) {
+                s_mode = Mode::SPEAKING;
+                m = Mode::SPEAKING;
+                std::strcpy(s_caption, "SPEAKING");
+                s_captionDirty = true;
+                lastSpeakingMs = esp_timer_get_time() / 1000LL;
             } else {
                 lastSpeakingMs = 0;
             }
@@ -873,6 +892,19 @@ void setStatusInfo(bool wifiConnected, bool relayConnected, bool appOnline, cons
 
 void showMode(Mode mode, const char* line1, const char*) {
     if (!s_ready || !s_mtx || !s_fb) return;
+    // Never let a stray/background IDLE request wipe active LISTENING / UNDERSTANDING / SPEAKING!
+    if (mode == Mode::IDLE) {
+        auto ws = nasha::wake::getState();
+        if (ws == nasha::wake::State::CAPTURING_COMMAND) {
+            mode = Mode::LISTENING;
+            line1 = "LISTENING...";
+        } else if (ws == nasha::wake::State::WAITING_RESPONSE) {
+            mode = Mode::THINKING;
+            line1 = "UNDERSTANDING...";
+        } else if (ws == nasha::wake::State::PLAYING_RESPONSE) {
+            return;
+        }
+    }
     s_mode = mode;
     if (line1 && line1[0]) {
         std::strncpy(s_caption, line1, sizeof(s_caption) - 1);

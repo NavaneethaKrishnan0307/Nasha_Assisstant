@@ -346,7 +346,7 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
         }
         int64_t silenceMs = (tUs - s_lastVoiceUs) / 1000LL;
         int64_t totalMs   = (tUs - s_cmdStartUs) / 1000LL;
-        int64_t waitBeforeSpeechMs = s_isFollowUp ? static_cast<int64_t>(s_cfg.followUpTimeoutMs) : 4500LL;
+        int64_t waitBeforeSpeechMs = s_isFollowUp ? static_cast<int64_t>(s_cfg.followUpTimeoutMs) : 6000LL;
         bool timedOutBeforeSpeech = !s_heardSpeechInCmd && (totalMs >= waitBeforeSpeechMs);
         bool finishedAfterSpeech  = s_heardSpeechInCmd && (silenceMs >= static_cast<int64_t>(s_cfg.endSilenceMs));
         if (timedOutBeforeSpeech || finishedAfterSpeech || totalMs >= static_cast<int64_t>(s_cfg.maxCommandMs)) {
@@ -387,15 +387,16 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
         } else if (nasha::audio_in::isUploadInProgress()) {
             // Keep timeout anchored until the async upload finishes sending audio_end
             s_waitStartUs = tUs;
-        } else if ((tUs - s_waitStartUs) / 1000LL > 28000LL) {
-            // Timeout fallback so device never stays stuck waiting
+        } else if ((tUs - s_waitStartUs) / 1000LL > 60000LL) {
+            // Generous 60 s timeout for Whisper STT + LLM + cold Kokoro TTS replies
             s_state = State::LOCAL_LISTENING;
             s_isFollowUp = false;
             s_exitAfterPlayback = false;
+            s_followUpTurnStreak = 0;
             s_sessionId[0] = '\0';
             s_mnAccumCount = 0;
             nasha::display::showMode(nasha::display::Mode::IDLE);
-            ESP_LOGW(TAG, "Response timeout -> LOCAL_LISTENING");
+            ESP_LOGW(TAG, "Response timeout (60s) -> LOCAL_LISTENING");
         }
         return false;
     }

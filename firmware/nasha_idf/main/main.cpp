@@ -933,13 +933,16 @@ extern "C" void app_main(void) {
                 nasha::display::showMode(nasha::display::Mode::THINKING);
             } else if (std::strcmp(t, "tts_start") == 0) {
                 nasha::audio_out::startUtterance();
-                nasha::display::showMode(nasha::display::Mode::SPEAKING);
+                // Keep UNDERSTANDING... until audio actually starts playing (wake_word transitions to SPEAKING)
+                if (nasha::audio_out::isPlaying()) {
+                    nasha::display::showMode(nasha::display::Mode::SPEAKING);
+                }
             } else if (std::strcmp(t, "tts_ready") == 0) {
                 const cJSON* jUrl = cJSON_GetObjectItem(doc, "url");
                 const cJSON* jSid = cJSON_GetObjectItem(doc, "sessionId");
                 const cJSON* jCodec = cJSON_GetObjectItem(doc, "codec");
                 if (cJSON_IsString(jUrl) && jUrl->valuestring[0] != '\0') {
-                    nasha::display::showMode(nasha::display::Mode::SPEAKING);
+                    // Stay on UNDERSTANDING... while downloading the TTS clip; flip to SPEAKING once playback starts
                     nasha::relay::downloadTtsClip(
                         jUrl->valuestring,
                         cJSON_IsString(jSid) ? jSid->valuestring : "",
