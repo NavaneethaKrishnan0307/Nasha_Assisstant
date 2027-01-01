@@ -555,69 +555,6 @@ class NashaRelayService : Service() {
     private fun parseLocalMusicCommand(transcript: String): String? =
         Companion.parseLocalMusicCommand(transcript)
 
-    private fun executeLocalQuickAction(action: LocalQuickAction): String {
-        val listener = com.lovebot.connect.assistant.control.EspNotificationListenerService
-        return when (action) {
-            LocalQuickAction.Pause -> {
-                if (listener.hasActiveSession()) {
-                    listener.stopActivePlayback()
-                    "Paused."
-                } else {
-                    "No song is playing right now."
-                }
-            }
-            LocalQuickAction.Resume -> {
-                if (listener.hasActiveSession()) {
-                    listener.resumeActivePlayback()
-                    "Resumed."
-                } else {
-                    "No song is playing right now."
-                }
-            }
-            LocalQuickAction.Next -> {
-                if (listener.hasActiveSession()) {
-                    LoveBotDashboardSync.dispatchMediaKey(applicationContext, "next")
-                    "Skipped to the next song."
-                } else {
-                    "No song is playing right now."
-                }
-            }
-            LocalQuickAction.Previous -> {
-                if (listener.hasActiveSession()) {
-                    LoveBotDashboardSync.dispatchMediaKey(applicationContext, "prev")
-                    "Playing the previous song."
-                } else {
-                    "No song is playing right now."
-                }
-            }
-            LocalQuickAction.Mute -> {
-                sendDeviceCommand("set_mute", mapOf("muted" to true))
-                "Muted."
-            }
-            LocalQuickAction.Unmute -> {
-                sendDeviceCommand("set_mute", mapOf("muted" to false))
-                "Unmuted."
-            }
-            is LocalQuickAction.VolumeDelta -> {
-                val cur = _uiState.value.telemetry.volume.coerceIn(0, 100)
-                val target = (cur + action.delta).coerceIn(0, 100)
-                if (target > 0 && _uiState.value.telemetry.muted) {
-                    sendDeviceCommand("set_mute", mapOf("muted" to false))
-                }
-                sendDeviceCommand("set_volume", mapOf("volume" to target))
-                if (action.delta > 0) "Volume up to $target percent." else "Volume down to $target percent."
-            }
-            is LocalQuickAction.VolumeSet -> {
-                val target = action.percent.coerceIn(0, 100)
-                if (target > 0 && _uiState.value.telemetry.muted) {
-                    sendDeviceCommand("set_mute", mapOf("muted" to false))
-                }
-                sendDeviceCommand("set_volume", mapOf("volume" to target))
-                "Volume set to $target percent."
-            }
-        }
-    }
-
     private fun handleLocalPredefinedReply(transcript: String): String? {
         val nick = lovebotPrefs.getString("user_nickname", "Darling")?.trim().orEmpty().ifBlank { "Darling" }
         val cleaned = transcript.trim()
@@ -679,27 +616,17 @@ class NashaRelayService : Service() {
             null -> null
         }
 
-        val localQuickAction = if (localReminderReply == null && awaitedSongQuery == null) {
-            parseLocalQuickAction(transcript)
-        } else null
-
-        val localQuickActionReply = if (localQuickAction != null) {
-            executeLocalQuickAction(localQuickAction)
-        } else null
-
-        val localMusicQuery = if (localReminderReply == null && localQuickActionReply == null) {
+        val localMusicQuery = if (localReminderReply == null) {
             awaitedSongQuery ?: parseLocalMusicCommand(transcript)
         } else null
 
-        val predefinedReply = if (localReminderReply == null && localQuickActionReply == null && localMusicQuery == null) {
+        val predefinedReply = if (localReminderReply == null && localMusicQuery == null) {
             handleLocalPredefinedReply(transcript)
         } else null
 
         var deferredPlayAction: com.lovebot.connect.assistant.model.DeviceActionCommand? = null
         val finalReply = if (localReminderReply != null) {
             localReminderReply
-        } else if (localQuickActionReply != null) {
-            localQuickActionReply
         } else if (predefinedReply != null) {
             predefinedReply
         } else if (localMusicQuery != null) {
@@ -1514,70 +1441,6 @@ class NashaRelayService : Service() {
                     "artist" to artist.take(60)
                 )
             ) ?: false
-        }
-
-        internal sealed class LocalQuickAction {
-            data object Pause : LocalQuickAction()
-            data object Resume : LocalQuickAction()
-            data object Next : LocalQuickAction()
-            data object Previous : LocalQuickAction()
-            data object Mute : LocalQuickAction()
-            data object Unmute : LocalQuickAction()
-            data class VolumeDelta(val delta: Int) : LocalQuickAction()
-            data class VolumeSet(val percent: Int) : LocalQuickAction()
-        }
-
-        internal fun parseLocalQuickAction(transcript: String): LocalQuickAction? {
-            val cleaned = transcript.trim()
-                .replace(
-                    Regex("^(?:(?:hey|hi|hello|ok|okay|yo|wake\\s+up)\\s+)?(?:nasha|lovebot)[,\\s]+", RegexOption.IGNORE_CASE),
-                    ""
-                )
-                .replace(Regex("^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+)+", RegexOption.IGNORE_CASE), "")
-                .trim()
-                .trimEnd('.', '!', '?')
-                .replace(Regex("\\s+please$", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-                .lowercase()
-
-            if (cleaned.isEmpty()) return null
-
-            if (Regex("^(?:pause(?:\\s+(?:the\\s+)?(?:song|music|track|video|youtube|audio|playback))?|play\\s+pause|stop\\s+(?:the\\s+)?(?:song|music|track|video|youtube|playback))$").matches(cleaned)) {
-                return LocalQuickAction.Pause
-            }
-            if (Regex("^(?:resume(?:\\s+(?:the\\s+)?(?:song|music|track|video|youtube|audio|playback))?|unpause|continue(?:\\s+playing)?|keep\\s+playing|play\\s+resume)$").matches(cleaned)) {
-                return LocalQuickAction.Resume
-            }
-            if (Regex("^(?:(?:play\\s+)?next(?:\\s+(?:song|track|music|video))?|skip(?:\\s+(?:this\\s+|the\\s+)?(?:song|track|music|video))?)$").matches(cleaned)) {
-                return LocalQuickAction.Next
-            }
-            if (Regex("^(?:(?:play\\s+)?(?:previous|prev)(?:\\s+(?:song|track|music|video))?|last\\s+song|go\\s+back(?:\\s+(?:a\\s+)?(?:song|track))?)$").matches(cleaned)) {
-                return LocalQuickAction.Previous
-            }
-            if (Regex("^(?:mute(?:\\s+(?:the\\s+)?(?:speaker|volume|audio|sound|bot))?|quiet|silence)$").matches(cleaned)) {
-                return LocalQuickAction.Mute
-            }
-            if (Regex("^(?:unmute(?:\\s+(?:the\\s+)?(?:speaker|volume|audio|sound|bot))?|turn\\s+(?:on|back\\s+on)\\s+(?:the\\s+)?sound)$").matches(cleaned)) {
-                return LocalQuickAction.Unmute
-            }
-            if (Regex("^(?:volume\\s+up|turn\\s+(?:up\\s+(?:the\\s+)?volume|(?:the\\s+)?volume\\s+up)|increase\\s+(?:the\\s+)?volume|raise\\s+(?:the\\s+)?volume|louder|make\\s+it\\s+louder)$").matches(cleaned)) {
-                return LocalQuickAction.VolumeDelta(15)
-            }
-            if (Regex("^(?:volume\\s+down|turn\\s+(?:down\\s+(?:the\\s+)?volume|(?:the\\s+)?volume\\s+down)|decrease\\s+(?:the\\s+)?volume|lower\\s+(?:the\\s+)?volume|quieter|softer|make\\s+it\\s+quieter)$").matches(cleaned)) {
-                return LocalQuickAction.VolumeDelta(-15)
-            }
-            if (Regex("^(?:max(?:imum)?\\s+volume|full\\s+volume|volume\\s+(?:to\\s+)?(?:max|full))$").matches(cleaned)) {
-                return LocalQuickAction.VolumeSet(100)
-            }
-            val volPctMatch = Regex("^(?:set\\s+(?:the\\s+)?volume\\s+(?:to\\s+)?|volume\\s+(?:to\\s+)?)(\\d{1,3})(?:\\s*(?:%|percent))?$").find(cleaned)
-            if (volPctMatch != null) {
-                val pct = volPctMatch.groupValues[1].toIntOrNull()
-                if (pct != null && pct in 0..100) {
-                    return LocalQuickAction.VolumeSet(pct)
-                }
-            }
-            return null
         }
 
         internal fun parseLocalMusicCommand(transcript: String): String? {
