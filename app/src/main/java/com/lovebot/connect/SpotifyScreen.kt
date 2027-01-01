@@ -148,7 +148,7 @@ fun SpotifyScreen(
         }
         val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             projectionManager.createScreenCaptureIntent(
-                android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+                android.media.projection.MediaProjectionConfig.createConfigForUserChoice()
             )
         } else {
             projectionManager.createScreenCaptureIntent()
@@ -228,16 +228,9 @@ fun SpotifyScreen(
     val activeSourceDisplay = if (state.isStreamingActive) {
         state.activeSourceApp
     } else if (idlePlaybackDetected) {
-        val prefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
-        val spPlaying = prefs.getBoolean("spotify_is_playing", false)
-        val spTrack = prefs.getString("spotify_current_track", null)
-        if (spPlaying && !spTrack.isNullOrBlank() && spTrack != "No track playing") {
-            "Spotify · $spTrack (Playing on phone)"
-        } else {
-            "Android Media Playback detected on phone"
-        }
+        "Android Media Playback detected on phone"
     } else {
-        "Any compatible Android app (Spotify, Brave, Chrome, YouTube Music, Apple Music, local players)"
+        "Any compatible Android app (YouTube, YouTube Music, Brave, Chrome, local players)"
     }
 
     val isRelayMode = state.transportMode == AudioTransportMode.CLOUDFLARE_RELAY
@@ -254,7 +247,7 @@ fun SpotifyScreen(
             .verticalScroll(rememberScrollState())
             .padding(20.dp)
     ) {
-        // Top bar with existing Spotify screen name & navigation
+        // Top bar for YouTube & speaker streaming
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -270,7 +263,7 @@ fun SpotifyScreen(
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Spotify Connect",
+                    text = "YouTube Stream",
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
                     color = textColor
@@ -353,65 +346,6 @@ fun SpotifyScreen(
         Spacer(modifier = Modifier.height(14.dp))
 
         if (!isReceiverTestMode) {
-        // ------------------------------------------------------------------
-        // SECTION 0: VOICE SPOTIFY -> BOT SPEAKER READINESS
-        // ------------------------------------------------------------------
-        val spotifyInstalled = remember(context) {
-            context.packageManager.getLaunchIntentForPackage("com.spotify.music") != null
-        }
-        val canDrawOverlays = remember {
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-        }
-        Card(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = cardBg),
-            border = BorderStroke(
-                1.dp,
-                if (spotifyInstalled && state.isStreamingActive) StreamGreen else borderColor
-            )
-        ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Voice Spotify → Bot Speaker",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = textColor
-                )
-                Text(
-                    text = "Say \"Nasha, play <song> on Spotify\". Spotify opens & plays on your phone while audio streams to the ESP32-S3 speaker.",
-                    fontSize = 11.sp,
-                    color = subtitleColor,
-                    lineHeight = 15.sp
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    AssistChip(
-                        onClick = {},
-                        label = { Text(if (spotifyInstalled) "Spotify ✓" else "Install Spotify", fontSize = 10.sp) }
-                    )
-                    AssistChip(
-                        onClick = { if (!state.isStreamingActive) onStartStreamingClick() },
-                        label = { Text(if (state.isStreamingActive) "Audio Armed ✓" else "Arm Audio", fontSize = 10.sp) }
-                    )
-                    if (!canDrawOverlays && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        AssistChip(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(
-                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                            Uri.parse("package:${context.packageName}")
-                                        )
-                                    )
-                                }
-                            },
-                            label = { Text("Allow BG Launch", fontSize = 10.sp) }
-                        )
-                    }
-                }
-            }
-        }
-
         // ------------------------------------------------------------------
         // SECTION 1: AUDIO SOURCE
         // ------------------------------------------------------------------
@@ -499,7 +433,7 @@ fun SpotifyScreen(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Supports Spotify, Brave Browser & YouTube, Chrome, YouTube Music, Apple Music (where permitted), local audio players, and other compatible Android apps.",
+                            text = "Supports YouTube, YouTube Music, Brave Browser, Chrome, local audio players, and other compatible Android apps.",
                             fontSize = 11.sp,
                             color = subtitleColor,
                             lineHeight = 15.sp
@@ -542,42 +476,6 @@ fun SpotifyScreen(
                             lineHeight = 15.sp
                         )
                     }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                OutlinedButton(
-                    onClick = {
-                        try {
-                            val spotifyIntent = context.packageManager.getLaunchIntentForPackage("com.spotify.music")
-                            if (spotifyIntent != null) {
-                                context.startActivity(spotifyIntent)
-                            } else {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://open.spotify.com")))
-                            }
-                        } catch (_: Exception) {
-                            Toast.makeText(context, "Unable to launch Spotify app", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp),
-                    shape = RoundedCornerShape(21.dp),
-                    border = BorderStroke(1.dp, StreamGreen)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                        contentDescription = null,
-                        tint = StreamGreen,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Open Spotify App (or play from any app)",
-                        color = StreamGreen,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp
-                    )
                 }
             }
         }
@@ -1348,8 +1246,8 @@ fun SpotifyScreen(
                     Text(
                         text = "How to test across 2 phones:\n" +
                             "1. Keep Mobile 2 on Wi-Fi (or another internet connection) and tap Start Listening below.\n" +
-                            "2. Put Mobile 1 on Mobile Data / different Wi-Fi, open Spotify Connect → enter the 6-char code → Pair.\n" +
-                            "3. Play Spotify/Brave/YouTube on Mobile 1 and tap Start Streaming to hear live audio on Mobile 2.",
+                            "2. Put Mobile 1 on Mobile Data / different Wi-Fi, open YouTube Stream → enter the 6-char code → Pair.\n" +
+                            "3. Play YouTube/Brave on Mobile 1 and tap Start Streaming to hear live audio on Mobile 2.",
                         fontSize = 11.sp,
                         color = subtitleColor,
                         lineHeight = 16.sp,

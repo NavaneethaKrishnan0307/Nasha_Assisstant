@@ -65,7 +65,7 @@ class AudioStreamPromptActivity : ComponentActivity() {
         try {
             val captureIntent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 projectionManager.createScreenCaptureIntent(
-                    android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+                    android.media.projection.MediaProjectionConfig.createConfigForUserChoice()
                 )
             } else {
                 projectionManager.createScreenCaptureIntent()

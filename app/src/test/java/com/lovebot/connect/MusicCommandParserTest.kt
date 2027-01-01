@@ -11,7 +11,7 @@ class MusicCommandParserTest {
     fun extractsExactSongName() {
         assertEquals("taki taki", NashaRelayService.parseLocalMusicCommand("play taki taki song"))
         assertEquals("blinding lights", NashaRelayService.parseLocalMusicCommand("hi nasha, play blinding lights please"))
-        assertEquals("kesariya", NashaRelayService.parseLocalMusicCommand("play kesariya on spotify"))
+        assertEquals("kesariya", NashaRelayService.parseLocalMusicCommand("play kesariya on youtube"))
         assertEquals("shape of you", NashaRelayService.parseLocalMusicCommand("hey nasha play the song shape of you"))
         assertEquals("believer", NashaRelayService.parseLocalMusicCommand("wake up nasha, play believer on youtube music!"))
     }

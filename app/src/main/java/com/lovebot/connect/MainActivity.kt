@@ -234,7 +234,7 @@ fun LoveBotApp() {
     }
 
     // Persisted so reopening the app (e.g. after the process was killed
-    // during a streaming test) returns to Spotify instead of Home.
+    // during a streaming test) returns to YouTube Stream instead of Home.
     var showSpotifyScreen by remember {
         mutableStateOf(preferences.getBoolean("nav_show_spotify", false))
     }
@@ -242,45 +242,6 @@ fun LoveBotApp() {
         preferences.edit().putBoolean("nav_show_spotify", showSpotifyScreen).apply()
     }
     val audioStreamingState by UniversalAudioCaptureManager.state.collectAsState()
-    var isSpotifyPlaying by remember {
-        mutableStateOf(preferences.getBoolean("spotify_is_playing", false))
-    }
-
-    // Optional lightweight Spotify metadata listener (universal AudioPlaybackCapture does not depend on this)
-    DisposableEffect(context) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(c: Context?, intent: Intent?) {
-                val appPrefs = context.getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
-                when (intent?.action) {
-                    "com.spotify.music.metadatachanged" -> {
-                        val track = intent.getStringExtra("track") ?: ""
-                        val artist = intent.getStringExtra("artist") ?: ""
-                        if (track.isNotBlank()) {
-                            appPrefs.edit()
-                                .putString("spotify_current_track", track)
-                                .putString("spotify_current_artist", artist)
-                                .apply()
-                        }
-                    }
-                    "com.spotify.music.playbackstatechanged" -> {
-                        val playing = intent.getBooleanExtra("playing", false)
-                        isSpotifyPlaying = playing
-                        appPrefs.edit().putBoolean("spotify_is_playing", playing).apply()
-                    }
-                }
-            }
-        }
-        val filter = IntentFilter().apply {
-            addAction("com.spotify.music.metadatachanged")
-            addAction("com.spotify.music.playbackstatechanged")
-        }
-        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-        onDispose {
-            try {
-                context.unregisterReceiver(receiver)
-            } catch (_: Exception) {}
-        }
-    }
 
     val lightPurple = Color(0xFFF5F0FF)
     val darkBackground = Color(0xFF171321)
@@ -790,12 +751,12 @@ fun LoveBotApp() {
                     }
 
                     FeatureCard(
-                        title = "Spotify",
+                        title = "YouTube Stream",
                         icon = {
                             Icon(
                                 Icons.Filled.MusicNote,
-                                contentDescription = "Spotify",
-                                tint = if (audioStreamingState.isStreamingActive || isSpotifyPlaying) Color(0xFF1DB954) else (if (isDarkMode) Color(0xFFD4B9FF) else Color(0xFF9065CF))
+                                contentDescription = "YouTube Stream",
+                                tint = if (audioStreamingState.isStreamingActive) Color(0xFF1DB954) else (if (isDarkMode) Color(0xFFD4B9FF) else Color(0xFF9065CF))
                             )
                         },
                         modifier = Modifier.weight(1f),

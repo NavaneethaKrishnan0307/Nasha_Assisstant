@@ -72,7 +72,6 @@ class AndroidDeviceActionExecutor(
             "send_whatsapp" -> executeSendWhatsApp(action)
             "create_reminder", "set_reminder", "add_reminder", "reminder" -> executeCreateReminder(action)
             "create_calendar_event" -> executeCreateCalendarEvent(action)
-            "play_spotify" -> executePlaySpotify(action)
             "play_youtube", "play_music", "play_song" -> executePlayYouTube(action)
             "media_control" -> executeMediaControl(action)
             "open_app" -> executeOpenApp(action)
@@ -351,15 +350,15 @@ class AndroidDeviceActionExecutor(
             )
         }
 
-        // Audio streaming is stopped — launch our transparent one-tap MediaProjection prompt
-        // which starts streaming via the auto-selected transport and then auto-plays the video!
+        // Audio streaming is stopped — post ONLY a tappable notification pointing to
+        // AudioStreamPromptActivity (no auto-opening app or share dialog). When the user taps
+        // the notification, Android opens the share prompt with "Share one app" enabled,
+        // starts speaker streaming, and auto-plays the song on YouTube.
         val promptIntent = com.lovebot.connect.audio.AudioStreamPromptActivity.createIntent(
             context = context,
             youtubeUrl = playUrl,
             youtubePackage = youtubePkg
         )
-        // Always post a direct tappable notification pointing straight to AudioStreamPromptActivity
-        // so Android 10–16 background launch restrictions never silently drop the prompt.
         runCatching {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
             val chId = "lovebot_youtube_stream_prompt"
@@ -380,94 +379,17 @@ class AndroidDeviceActionExecutor(
             )
             val notif = androidx.core.app.NotificationCompat.Builder(context, chId)
                 .setSmallIcon(android.R.drawable.ic_media_play)
-                .setContentTitle("Play \"$rawQuery\" on LoveBot ($modeLabel)")
-                .setContentText("Tap to allow speaker streaming & auto-play on YouTube")
+                .setContentTitle("Play \"$rawQuery\" on YouTube")
+                .setContentText("Tap to share YouTube & stream to LoveBot speaker")
                 .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
-                .setFullScreenIntent(pi, true)
                 .build()
             nm.notify(9102, notif)
         }
-        val canDrawOverlays = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-        if (canDrawOverlays) {
-            launchActivitySafely(promptIntent, "Unable to open audio stream prompt.")
-            return DeviceActionExecutionResult.Executed(
-                "Tap Start now on your phone to play $rawQuery on your bot speaker via $modeLabel."
-            )
-        }
-        // Fallback: try launching prompt (succeeds if LoveBot is foreground) or let user tap notification
-        launchActivitySafely(promptIntent, "Unable to open audio stream prompt.")
         return DeviceActionExecutionResult.Executed(
-            "Tap the notification on your phone to stream $rawQuery on YouTube via $modeLabel."
+            "Sent a notification on your phone. Tap it to stream $rawQuery on YouTube via $modeLabel."
         )
-    }
-
-    private fun executePlaySpotify(action: DeviceActionCommand): DeviceActionExecutionResult {
-        val rawQuery = action.query?.trim()
-            .takeUnless { it.isNullOrEmpty() }
-            ?: listOfNotNull(action.title, action.artist).joinToString(" ").trim()
-        if (rawQuery.isEmpty()) {
-            return DeviceActionExecutionResult.Failed("Please tell me which song to play on Spotify.")
-        }
-
-        val pm = context.packageManager
-        val spotifyInstalled = pm.getLaunchIntentForPackage("com.spotify.music") != null
-        if (!spotifyInstalled) {
-            return DeviceActionExecutionResult.Failed("Spotify is not installed on this phone.")
-        }
-
-        // Prefer direct Spotify play-from-search intent so Spotify opens and starts playing
-        val playIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
-            setPackage("com.spotify.music")
-            putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
-            putExtra(SearchManager.QUERY, rawQuery)
-            action.title?.let { putExtra(MediaStore.EXTRA_MEDIA_TITLE, it) }
-            action.artist?.let { putExtra(MediaStore.EXTRA_MEDIA_ARTIST, it) }
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        val fallbackSearch = Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:${Uri.encode(rawQuery)}")).apply {
-            setPackage("com.spotify.music")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-
-        val target = if (canResolve(playIntent)) playIntent else fallbackSearch
-        val started = launchActivitySafely(target, "Unable to open Spotify.")
-        if (started is DeviceActionExecutionResult.Failed) {
-            // Android 10+ background launch restriction fallback: high-priority notification tap
-            LoveBotNotificationManager.showNotification(
-                context = context,
-                title = "Play on Spotify",
-                body = "Tap to play \"$rawQuery\" on your LoveBot speaker",
-                category = NotificationCategory.GENERAL,
-                urgent = true
-            )
-            return DeviceActionExecutionResult.Failed(
-                "Please allow 'Display over other apps' or tap the notification to open Spotify."
-            )
-        }
-
-        // Mirror track intent onto ESP32-S3 display
-        NashaRelayService.sendMediaControl(
-            action = "play",
-            track = action.title ?: rawQuery,
-            artist = action.artist.orEmpty()
-        )
-
-        val streamActive = UniversalAudioCaptureManager.state.value.isStreamingActive
-        val feedback = if (streamActive) {
-            "Playing $rawQuery on Spotify through your LoveBot speaker."
-        } else {
-            LoveBotNotificationManager.showNotification(
-                context = context,
-                title = "Route Spotify to LoveBot",
-                body = "Open LoveBot → Spotify and tap Start Streaming once to send sound to the bot speaker.",
-                category = NotificationCategory.GENERAL,
-                urgent = true
-            )
-            "Opened $rawQuery on Spotify. Tap Start Streaming in the Spotify screen once to route audio to the bot speaker."
-        }
-        return DeviceActionExecutionResult.Executed(feedback)
     }
 
     private fun executeMediaControl(action: DeviceActionCommand): DeviceActionExecutionResult {
@@ -710,7 +632,6 @@ class AndroidDeviceActionExecutor(
 
     companion object {
         private val APP_ALIASES = mapOf(
-            "spotify" to "com.spotify.music",
             "whatsapp" to "com.whatsapp",
             "youtube" to "com.google.android.youtube",
             "instagram" to "com.instagram.android",

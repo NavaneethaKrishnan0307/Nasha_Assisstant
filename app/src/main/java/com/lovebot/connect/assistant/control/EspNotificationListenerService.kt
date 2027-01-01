@@ -484,7 +484,6 @@ class EspNotificationListenerService : NotificationListenerService() {
         pkg.isNullOrBlank() -> "Media"
         pkg.contains("youtube.music", ignoreCase = true) -> "YT Music"
         pkg.contains("youtube", ignoreCase = true) -> "YouTube"
-        pkg.contains("spotify", ignoreCase = true) -> "Spotify"
         pkg.contains("vlc", ignoreCase = true) -> "VLC"
         else -> "Music"
     }

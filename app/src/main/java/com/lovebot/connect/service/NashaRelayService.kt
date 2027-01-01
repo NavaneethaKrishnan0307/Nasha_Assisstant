@@ -1457,7 +1457,7 @@ class NashaRelayService : Service() {
 
             // Bare music requests -> return empty string sentinel to ask user which song to play
             val bareSongRegex = Regex(
-                "^(?:play|put\\s+on|start)\\s+(?:a\\s+|some\\s+|any\\s+|the\\s+)?(?:song|songs|music|track|tune|something)(?:\\s+(?:on|in|from)\\s+(?:spotify|youtube(?:\\s+music)?))?$",
+                "^(?:play|put\\s+on|start)\\s+(?:a\\s+|some\\s+|any\\s+|the\\s+)?(?:song|songs|music|track|tune|something)(?:\\s+(?:on|in|from)\\s+youtube(?:\\s+music)?)?$",
                 RegexOption.IGNORE_CASE
             )
             if (bareSongRegex.matches(cleaned)) {
@@ -1469,7 +1469,7 @@ class NashaRelayService : Service() {
             val m = playRegex.find(cleaned)
             if (m != null) {
                 var query = m.groupValues[1]
-                    .replace(Regex("\\s+(?:on|in|from)\\s+(?:spotify|youtube(?:\\s+music)?)$", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("\\s+(?:on|in|from)\\s+youtube(?:\\s+music)?$", RegexOption.IGNORE_CASE), "")
                     .replace(Regex("^(?:the\\s+)?song\\s+", RegexOption.IGNORE_CASE), "")
                     .replace(Regex("^(?:a|an|the|some)\\s+", RegexOption.IGNORE_CASE), "")
                     .trim()

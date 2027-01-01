@@ -600,21 +600,10 @@ class UniversalAudioCaptureService : Service() {
     }
 
     private fun resolveActiveSourceLabel(playbackRunning: Boolean): String {
-        if (!playbackRunning) {
-            return "Waiting for audio playback in any app"
-        }
-        val prefs = getSharedPreferences("lovebot_prefs", Context.MODE_PRIVATE)
-        val spotifyPlaying = prefs.getBoolean("spotify_is_playing", false)
-        val spotifyTrack = prefs.getString("spotify_current_track", null)
-        val spotifyArtist = prefs.getString("spotify_current_artist", null)
-        return if (spotifyPlaying && !spotifyTrack.isNullOrBlank() && spotifyTrack != "No track playing") {
-            if (!spotifyArtist.isNullOrBlank() && spotifyArtist != "Open Spotify to play music") {
-                "Spotify · $spotifyTrack — $spotifyArtist"
-            } else {
-                "Spotify · $spotifyTrack"
-            }
-        } else {
+        return if (playbackRunning) {
             "Android Media Playback (Active)"
+        } else {
+            "Waiting for audio playback in any app"
         }
     }
 
