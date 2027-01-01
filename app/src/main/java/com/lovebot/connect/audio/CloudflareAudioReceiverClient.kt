@@ -79,6 +79,89 @@ class AndroidAudioTrackSink(
     private var track: AudioTrack? = null
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
+    private var outputRate: Int = 48000
+    private var outputChannels: Int = 2
+    private var lastSamplePrev: Int = 0
+    private var upsampleScratch: ByteArray = ByteArray(0)
+
+    /**
+     * Converts mono/stereo s16le PCM to native 48 kHz stereo s16le so MediaTek Android 8.1
+     * AudioFlinger avoids its buggy/CPU-heavy 24k->48k mono->stereo resampler (54% HAL CPU!).
+     */
+    private fun toNative48kStereo(src: ByteArray, srcRate: Int, srcCh: Int): ByteArray {
+        if (srcRate == 48000 && srcCh == 2) return src
+        val frameBytes = srcCh * 2
+        val inFrames = src.size / frameBytes
+        if (inFrames <= 0) return ByteArray(0)
+
+        fun readMono(idx: Int): Int {
+            val o = idx * frameBytes
+            val l = ((src[o].toInt() and 0xFF) or (src[o + 1].toInt() shl 8)).toShort().toInt()
+            if (srcCh == 1) return l
+            val r = ((src[o + 2].toInt() and 0xFF) or (src[o + 3].toInt() shl 8)).toShort().toInt()
+            return (l + r) / 2
+        }
+
+        val outFrames: Int
+        val outBytes: Int
+        if (srcRate == 24000) {
+            outFrames = inFrames * 2
+            outBytes = outFrames * 4
+            if (upsampleScratch.size < outBytes) upsampleScratch = ByteArray(outBytes)
+            val dst = upsampleScratch
+            var prev = lastSamplePrev
+            var d = 0
+            for (i in 0 until inFrames) {
+                val cur = readMono(i)
+                val mid = (prev + cur) / 2
+                // Write midpoint (L+R)
+                val ml = (mid and 0xFF).toByte()
+                val mh = ((mid shr 8) and 0xFF).toByte()
+                dst[d++] = ml; dst[d++] = mh; dst[d++] = ml; dst[d++] = mh
+                // Write current (L+R)
+                val cl = (cur and 0xFF).toByte()
+                val ch = ((cur shr 8) and 0xFF).toByte()
+                dst[d++] = cl; dst[d++] = ch; dst[d++] = cl; dst[d++] = ch
+                prev = cur
+            }
+            lastSamplePrev = prev
+            return dst.copyOf(outBytes)
+        }
+        if (srcRate == 16000) {
+            outFrames = inFrames * 3
+            outBytes = outFrames * 4
+            if (upsampleScratch.size < outBytes) upsampleScratch = ByteArray(outBytes)
+            val dst = upsampleScratch
+            var prev = lastSamplePrev
+            var d = 0
+            for (i in 0 until inFrames) {
+                val cur = readMono(i)
+                val s1 = prev + (cur - prev) / 3
+                val s2 = prev + ((cur - prev) * 2) / 3
+                for (s in intArrayOf(s1, s2, cur)) {
+                    val sl = (s and 0xFF).toByte()
+                    val sh = ((s shr 8) and 0xFF).toByte()
+                    dst[d++] = sl; dst[d++] = sh; dst[d++] = sl; dst[d++] = sh
+                }
+                prev = cur
+            }
+            lastSamplePrev = prev
+            return dst.copyOf(outBytes)
+        }
+        // Fallback: duplicate mono/48k directly to L+R without resampling
+        outFrames = inFrames
+        outBytes = outFrames * 4
+        if (upsampleScratch.size < outBytes) upsampleScratch = ByteArray(outBytes)
+        val dst = upsampleScratch
+        var d = 0
+        for (i in 0 until inFrames) {
+            val s = readMono(i)
+            val sl = (s and 0xFF).toByte()
+            val sh = ((s shr 8) and 0xFF).toByte()
+            dst[d++] = sl; dst[d++] = sh; dst[d++] = sl; dst[d++] = sh
+        }
+        return dst.copyOf(outBytes)
+    }
 
     @Synchronized
     fun updateBufferMs(newBufferMs: Int) {
@@ -101,11 +184,17 @@ class AndroidAudioTrackSink(
             return
         }
         release()
-        val channelMask = if (safeCh == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
-        val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        // Cloud Relay keeps 240 ms default cushion; Local Wi-Fi (LAN) passes 480 ms for rock-solid BT/Android 8.1 playout.
+        // Use native 48 kHz stereo when input is 16 kHz / 24 kHz mono or 48 kHz mono to bypass
+        // MediaTek Android 8.1's buggy resampler. Other rates pass through unchanged.
+        val useNative48k = safeRate == 16000 || safeRate == 24000 || safeRate == 48000
+        outputRate = if (useNative48k) 48000 else safeRate
+        outputChannels = if (useNative48k) 2 else safeCh
+        lastSamplePrev = 0
+
+        val channelMask = if (outputChannels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val minBuf = AudioTrack.getMinBufferSize(outputRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
         val safeBufMs = bufferMs.coerceIn(80, 600)
-        val targetBuf = (safeRate * safeCh * 2 * safeBufMs) / 1000
+        val targetBuf = (outputRate * outputChannels * 2 * safeBufMs) / 1000
         val bufBytes = maxOf(minBuf * 2, targetBuf)
 
         val audioTrack = AudioTrack.Builder()
@@ -118,7 +207,7 @@ class AndroidAudioTrackSink(
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(safeRate)
+                    .setSampleRate(outputRate)
                     .setChannelMask(channelMask)
                     .build()
             )
@@ -126,8 +215,10 @@ class AndroidAudioTrackSink(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
-        audioTrack.play()
+        // Attach preferred output route BEFORE play() so Android 8.1 AudioFlinger never tears
+        // down and recreates the track 10 ms later (fixes duplicate AT::add tracks).
         AudioOutputRouter.attachTrack(audioTrack)
+        audioTrack.play()
         track = audioTrack
         configuredRate = safeRate
         configuredChannels = safeCh
@@ -135,17 +226,52 @@ class AndroidAudioTrackSink(
 
     @Synchronized
     override fun writePcm(pcmBytes: ByteArray) {
-        val t = track ?: return
+        var t = track ?: return
+        val outPcm = if (outputRate == 48000 && outputChannels == 2 && (configuredRate != 48000 || configuredChannels != 2)) {
+            toNative48kStereo(pcmBytes, configuredRate, configuredChannels)
+        } else {
+            pcmBytes
+        }
+        if (outPcm.isEmpty()) return
         if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
             try {
                 t.play()
             } catch (_: Exception) {}
         }
         var offset = 0
-        while (offset < pcmBytes.size) {
-            val written = t.write(pcmBytes, offset, pcmBytes.size - offset, AudioTrack.WRITE_BLOCKING)
-            if (written <= 0) break
-            offset += written
+        var stalledSinceMs = 0L
+        while (offset < outPcm.size) {
+            val written = t.write(outPcm, offset, outPcm.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+            if (written < 0) {
+                // Dead/invalid AudioTrack — recreate cleanly and continue.
+                val rate = configuredRate
+                val ch = configuredChannels
+                release()
+                if (rate > 0 && ch > 0) configure(rate, ch)
+                break
+            } else if (written == 0) {
+                val now = System.currentTimeMillis()
+                if (stalledSinceMs == 0L) {
+                    stalledSinceMs = now
+                } else if (now - stalledSinceMs > 1200L) {
+                    // Track froze (e.g. MediaTek Server=0 deadlock) — rebuild instead of blocking forever
+                    // and overflowing jitterQueue 1-for-1!
+                    val rate = configuredRate
+                    val ch = configuredChannels
+                    release()
+                    if (rate > 0 && ch > 0) configure(rate, ch)
+                    break
+                }
+                try {
+                    Thread.sleep(4L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            } else {
+                stalledSinceMs = 0L
+                offset += written
+            }
         }
     }
 
