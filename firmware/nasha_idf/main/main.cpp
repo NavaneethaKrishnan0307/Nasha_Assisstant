@@ -401,6 +401,48 @@ static void handleSerialLine(const std::string& rawLine) {
         return;
     }
 
+    if (lower == "skytime" || lower.rfind("skytime ", 0) == 0) {
+        std::string arg = (lower.size() > 8) ? lower.substr(8) : "auto";
+        if (arg == "auto" || arg == "live") {
+            nasha::ui::setSkyTimeOverride(-1);
+            ESP_LOGI(TAG, "Sky time set to LIVE IST clock");
+        } else {
+            int hr = std::atoi(arg.c_str());
+            if (hr < 0) hr = 0;
+            if (hr > 23) hr = 23;
+            nasha::ui::setSkyTimeOverride(hr);
+            ESP_LOGI(TAG, "Sky time preview locked to %02d:00", hr);
+        }
+        nasha::display::requestRedraw();
+        return;
+    }
+
+    if (lower == "season" || lower.rfind("season ", 0) == 0) {
+        std::string arg = (lower.size() > 7) ? lower.substr(7) : "auto";
+        using S = nasha::ui::Season;
+        S s = S::AUTO;
+        if (arg == "spring") s = S::SPRING;
+        else if (arg == "summer") s = S::SUMMER;
+        else if (arg == "autumn" || arg == "fall") s = S::AUTUMN;
+        else if (arg == "winter") s = S::WINTER;
+        nasha::ui::setSeasonOverride(s);
+        nasha::ui::setWallpaper(nasha::ui::Wallpaper::AUTO_SEASON);
+        ESP_LOGI(TAG, "Season wallpaper set to %s", nasha::ui::getSeasonName(s));
+        nasha::display::requestRedraw();
+        return;
+    }
+
+    if (lower == "fsstatus") {
+        ESP_LOGI(TAG, "Face Studio: %s", nasha::face_studio::getStatusJson().c_str());
+        return;
+    }
+
+    if (lower == "fsunlock") {
+        nasha::face_studio::unlockAllForDemo();
+        nasha::display::requestRedraw();
+        return;
+    }
+
     if (lower == "ui" || lower.rfind("ui ", 0) == 0) {
         std::string arg = (lower.size() > 3) ? lower.substr(3) : "";
         if (arg.empty()) {

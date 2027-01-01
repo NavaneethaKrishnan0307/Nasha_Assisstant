@@ -43,7 +43,17 @@ enum class Wallpaper : uint8_t {
     SAKURA,
     NEBULA,
     SD_PHOTO,
-    SD_GIF
+    SD_GIF,
+    LIVE_SKY,
+    AUTO_SEASON
+};
+
+enum class Season : uint8_t {
+    AUTO = 0,
+    SPRING = 1,
+    SUMMER = 2,
+    AUTUMN = 3,
+    WINTER = 4
 };
 
 enum class FaceExpr : uint8_t {
@@ -131,6 +141,10 @@ void setBrightnessPct(uint8_t pct);
 void setLoopAnim(bool en);
 void setVisorHalo(bool en);
 void restoreDefaultWallpaper();
+void setSkyTimeOverride(int hour0to23OrNeg1);
+void setSeasonOverride(Season s);
+Season getSeasonOverride();
+const char* getSeasonName(Season s);
 std::string getStatusJson();
 
 // Renders the active screen (or running Arcade game) into native 320x240 BE RGB565 PSRAM framebuffer.

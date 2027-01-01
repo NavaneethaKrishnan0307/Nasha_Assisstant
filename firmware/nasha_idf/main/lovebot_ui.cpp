@@ -114,7 +114,12 @@ static void invalidateThumbCache() {
 }
 static int s_plannerSub = -1; // -1=calendar+list, 0..7=sublist/calendar view
 static int s_plannerSubPage = 0;
-static int s_fsSub = -1;      // -1=4-tile grid, 0=EVOLUTION, 1=GARDEN, 3=REWARDS
+static int s_fsSub = -1;      // -1=Dashboard, 0=EVOLUTION, 1=GARDEN, 2=CHECK-IN, 3=BADGES, 4=FACE STYLE, 5=CELEBRATION
+static int s_skyHourOverride = -1; // -1 = live IST clock, 0..23 = preview hour
+static Season s_seasonOverride = Season::AUTO;
+static int s_fsPreviewExpr = 0;    // 0=IDLE, 1=HAPPY, 2=SLEEPY
+static uint32_t s_fsSparkleUntil = 0;
+static int s_fsPrevSub = -1;
 static int s_settingsSub = -1;// -1=list, 0=WIFI, 1=BT, 4=AI, 5=WAKE, 11=RELAY, 12=STORAGE, 13=ABOUT
 static int s_dcSub = -1;      // -1=6-tile grid, 0=SYSTEM DETAILS
 static int s_alertsPage = 0;
@@ -396,6 +401,7 @@ static void saveConfig() {
     nvs_set_u8(h, "brt", s_cfg.brightnessPct);
     nvs_set_u8(h, "loop", s_cfg.loopAnim ? 1 : 0);
     nvs_set_u8(h, "halo", s_cfg.visorHalo ? 1 : 0);
+    nvs_set_u8(h, "szn", static_cast<uint8_t>(s_seasonOverride));
     nvs_commit(h);
     nvs_close(h);
 }
@@ -404,12 +410,12 @@ void init() {
     nvs_handle_t h;
     if (nvs_open(kNvsNs, NVS_READONLY, &h) == ESP_OK) {
         uint8_t v = 0;
-        if (nvs_get_u8(h, "wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::SD_GIF)) {
+        if (nvs_get_u8(h, "wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::AUTO_SEASON)) {
             s_cfg.wallpaper = static_cast<Wallpaper>(v);
         }
         size_t len = sizeof(s_cfg.sdWallpaperName);
         nvs_get_str(h, "wp_nm", s_cfg.sdWallpaperName, &len);
-        if (nvs_get_u8(h, "p_wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::SD_GIF)) {
+        if (nvs_get_u8(h, "p_wp", &v) == ESP_OK && v <= static_cast<uint8_t>(Wallpaper::AUTO_SEASON)) {
             s_cfg.prevWallpaper = static_cast<Wallpaper>(v);
         }
         size_t plen = sizeof(s_cfg.prevSdWallpaperName);
@@ -418,6 +424,9 @@ void init() {
         if (nvs_get_u8(h, "brt", &v) == ESP_OK && v >= 25 && v <= 100) s_cfg.brightnessPct = v;
         if (nvs_get_u8(h, "loop", &v) == ESP_OK) s_cfg.loopAnim = (v != 0);
         if (nvs_get_u8(h, "halo", &v) == ESP_OK) s_cfg.visorHalo = (v != 0);
+        if (nvs_get_u8(h, "szn", &v) == ESP_OK && v <= static_cast<uint8_t>(Season::WINTER)) {
+            s_seasonOverride = static_cast<Season>(v);
+        }
         if (nvs_get_u8(h, "sleep_min", &v) == ESP_OK) s_sleepMin = v;
         nvs_close(h);
     }
@@ -461,8 +470,59 @@ const char* getWallpaperName(Wallpaper wp) {
         case Wallpaper::NEBULA:          return "Nebula";
         case Wallpaper::SD_PHOTO:        return "SD Photo";
         case Wallpaper::SD_GIF:          return "SD GIF";
+        case Wallpaper::LIVE_SKY:        return "Live Sky";
+        case Wallpaper::AUTO_SEASON:     return "Seasons";
     }
     return "Rain";
+}
+
+const char* getSeasonName(Season s) {
+    switch (s) {
+        case Season::SPRING: return "SPRING";
+        case Season::SUMMER: return "SUMMER";
+        case Season::AUTUMN: return "AUTUMN";
+        case Season::WINTER: return "WINTER";
+        default:             return "AUTO";
+    }
+}
+
+static Season getEffectiveSeason() {
+    if (s_seasonOverride != Season::AUTO) return s_seasonOverride;
+    time_t now = 0; time(&now);
+    if (now > 1700000000) {
+        struct tm ti = {}; localtime_r(&now, &ti);
+        int m = ti.tm_mon + 1;
+        if (m >= 3 && m <= 5) return Season::SPRING;
+        if (m >= 6 && m <= 8) return Season::SUMMER;
+        if (m >= 9 && m <= 11) return Season::AUTUMN;
+        return Season::WINTER;
+    }
+    return Season::SPRING;
+}
+
+static float getDayHourFloat() {
+    if (s_skyHourOverride >= 0 && s_skyHourOverride <= 23) {
+        return static_cast<float>(s_skyHourOverride);
+    }
+    time_t now = 0; time(&now);
+    if (now > 1700000000) {
+        struct tm ti = {}; localtime_r(&now, &ti);
+        return static_cast<float>(ti.tm_hour) + static_cast<float>(ti.tm_min) / 60.0f;
+    }
+    return 12.5f;
+}
+
+void setSkyTimeOverride(int hour0to23OrNeg1) {
+    s_skyHourOverride = (hour0to23OrNeg1 >= 0 && hour0to23OrNeg1 <= 23) ? hour0to23OrNeg1 : -1;
+}
+
+void setSeasonOverride(Season s) {
+    s_seasonOverride = s;
+    saveConfig();
+}
+
+Season getSeasonOverride() {
+    return s_seasonOverride;
 }
 
 const char* getScreenName(Screen s) {
@@ -489,7 +549,7 @@ const char* getScreenName(Screen s) {
 static uint8_t maxPageFor(Screen s) {
     switch (s) {
         case Screen::ARCADE:      return 2;
-        case Screen::WALLPAPERS:  return 2;
+        case Screen::WALLPAPERS:  return 3;
         case Screen::ENVIRONMENT: return 1;
         case Screen::SETTINGS:    return 3;
         case Screen::PLANNER:     return 1;
@@ -879,6 +939,8 @@ bool setWallpaperByName(const char* name) {
     if (n == "cyber" || n == "synthwave" || n == "neon") { setWallpaper(Wallpaper::CYBER); return true; }
     if (n == "sakura" || n == "cherry")  { setWallpaper(Wallpaper::SAKURA); return true; }
     if (n == "nebula" || n == "cosmos")  { setWallpaper(Wallpaper::NEBULA); return true; }
+    if (n == "live_sky" || n == "livesky" || n == "sky" || n == "live") { setWallpaper(Wallpaper::LIVE_SKY); return true; }
+    if (n == "auto_season" || n == "season" || n == "seasons") { setWallpaper(Wallpaper::AUTO_SEASON); return true; }
     return false;
 }
 
@@ -1058,7 +1120,8 @@ bool handleTap(int x, int y) {
             break;
         }
         case Screen::WALLPAPERS: {
-            static const Wallpaper kWpAll[18] = {
+            static const Wallpaper kWpAll[20] = {
+                Wallpaper::LIVE_SKY,  Wallpaper::AUTO_SEASON,
                 Wallpaper::RAIN,      Wallpaper::GALAXY,
                 Wallpaper::STARS,     Wallpaper::HEARTS,
                 Wallpaper::OCEAN,     Wallpaper::FLOWERS,
@@ -1074,13 +1137,20 @@ bool handleTap(int x, int y) {
                 int row = (y - 42) / 38;
                 if (col >= 0 && col <= 1 && row >= 0 && row <= 2) {
                     int idx = s_page * 6 + row * 2 + col;
-                    if (idx >= 0 && idx < 18) { setWallpaper(kWpAll[idx]); return true; }
+                    if (idx >= 0 && idx < 20) { setWallpaper(kWpAll[idx]); return true; }
                 }
             }
             if (y >= 166 && y <= 200) {
                 if (x < 108) setVisorHalo(!s_cfg.visorHalo);
-                else if (x < 210) setSpeedPct(s_cfg.speedPct >= 200 ? 50 : s_cfg.speedPct + 50);
-                else restoreDefaultWallpaper();
+                else if (x < 210) {
+                    // Cycle season override when on AUTO_SEASON / LIVE_SKY, otherwise speed
+                    if (s_cfg.wallpaper == Wallpaper::AUTO_SEASON) {
+                        uint8_t nextS = (static_cast<uint8_t>(s_seasonOverride) + 1) % 5;
+                        setSeasonOverride(static_cast<Season>(nextS));
+                    } else {
+                        setSpeedPct(s_cfg.speedPct >= 200 ? 50 : s_cfg.speedPct + 50);
+                    }
+                } else restoreDefaultWallpaper();
                 return true;
             }
             break;
@@ -1124,36 +1194,131 @@ bool handleTap(int x, int y) {
                 return true;
             }
             break;
-        case Screen::FACE_STUDIO:
+        case Screen::FACE_STUDIO: {
+            // Celebration popup (auto-shown after any unlock / level-up!)
+            if (s_fsSub == 5) {
+                if (y >= 160 && y <= 202) {
+                    if (x < 168) {
+                        nasha::face_studio::dismissCelebration(true);
+                        showToast("EQUIPPED!");
+                    } else {
+                        nasha::face_studio::dismissCelebration(false);
+                    }
+                    s_fsSub = (s_fsPrevSub >= 0 && s_fsPrevSub < 5) ? s_fsPrevSub : -1;
+                }
+                return true;
+            }
+            // Evolution screen (tasks + pet)
             if (s_fsSub == 0) {
-                if (y >= 156 && y <= 198 && x >= 70 && x <= 250) {
+                if (y >= 168 && y <= 204 && x >= 68 && x <= 252) {
                     nasha::face_studio::petRobot();
+                    s_fsSparkleUntil = 25;
+                    if (nasha::face_studio::getState().hasPendingCelebration) {
+                        s_fsPrevSub = 0;
+                        s_fsSub = 5;
+                    } else {
+                        showToast("PETTED! +5 XP");
+                    }
+                }
+                return true;
+            }
+            // Living Mini Garden screen (water)
+            if (s_fsSub == 1) {
+                if (y >= 162 && y <= 204 && x >= 68 && x <= 252) {
+                    bool ok = nasha::face_studio::waterGarden();
+                    if (ok && nasha::face_studio::getState().hasPendingCelebration) {
+                        s_fsPrevSub = 1;
+                        s_fsSub = 5;
+                    } else {
+                        showToast(ok ? "WATERED! +20 XP" : "WATERED TODAY");
+                    }
+                }
+                return true;
+            }
+            // Daily Check-In 7-day ladder
+            if (s_fsSub == 2) {
+                if (y >= 160 && y <= 204 && x >= 52 && x <= 268) {
+                    bool ok = nasha::face_studio::dailyCheckIn();
+                    if (ok && nasha::face_studio::getState().hasPendingCelebration) {
+                        s_fsPrevSub = 2;
+                        s_fsSub = 5;
+                    } else {
+                        showToast(ok ? "REWARD CLAIMED!" : "COME BACK TOMORROW");
+                    }
+                }
+                return true;
+            }
+            // Badges grid (read-only view)
+            if (s_fsSub == 3) return true;
+            // Face Style Customizer
+            if (s_fsSub == 4) {
+                // Eye style pills (4 pills at x=126..310, y=54..80)
+                if (x >= 124 && x <= 312 && y >= 50 && y <= 82) {
+                    uint8_t idx = static_cast<uint8_t>(std::min(3, std::max(0, (x - 124) / 47)));
+                    if (!nasha::face_studio::setEyeStyle(idx)) {
+                        showToast(nasha::face_studio::getEyeUnlockHint(idx));
+                    } else {
+                        s_fsSparkleUntil = 18;
+                    }
+                    return true;
+                }
+                // Color swatches (5 circles at x=132..306, y=100..132)
+                if (x >= 124 && x <= 312 && y >= 98 && y <= 134) {
+                    uint8_t idx = static_cast<uint8_t>(std::min(4, std::max(0, (x - 126) / 36)));
+                    if (!nasha::face_studio::setEyeColor(idx)) {
+                        showToast(nasha::face_studio::getColorUnlockHint(idx));
+                    } else {
+                        s_fsSparkleUntil = 18;
+                    }
+                    return true;
+                }
+                // HALO / BLUSH toggles (y=138..164)
+                if (y >= 136 && y <= 165 && x >= 124) {
+                    if (x < 216) {
+                        setVisorHalo(!s_cfg.visorHalo);
+                    } else {
+                        nasha::face_studio::setBlushOn(!nasha::face_studio::getState().blushOn);
+                    }
+                    return true;
+                }
+                // TEST / APPLY buttons (y=168..202)
+                if (y >= 166 && y <= 204 && x >= 124) {
+                    if (x < 216) {
+                        s_fsPreviewExpr = (s_fsPreviewExpr + 1) % 3;
+                    } else {
+                        showToast("STYLE APPLIED!");
+                        s_fsSub = -1;
+                    }
+                    return true;
+                }
+                return true;
+            }
+            // Dashboard (s_fsSub == -1): Left preview pets Nasha; Right 2x2 tiles + Check-In pill
+            if (x < 138 && y >= 42 && y <= 200) {
+                nasha::face_studio::petRobot();
+                s_fsSparkleUntil = 25;
+                if (nasha::face_studio::getState().hasPendingCelebration) {
+                    s_fsPrevSub = -1;
+                    s_fsSub = 5;
+                } else {
                     showToast("PETTED! +5 XP");
                 }
                 return true;
             }
-            if (s_fsSub == 1) {
-                if (y >= 156 && y <= 198 && x >= 70 && x <= 250) {
-                    bool ok = nasha::face_studio::waterGarden();
-                    showToast(ok ? "WATERED! +20 XP" : "WATERED TODAY");
-                }
+            if (x >= 140 && y >= 42 && y < 104) {
+                s_fsSub = (x < 228) ? 4 : 0; // FACES / EVOLVE
                 return true;
             }
-            if (s_fsSub == 3) return true;
-            if (y >= 46 && y <= 118) {
-                s_fsSub = (x < 160) ? 0 : 1; // EVOLUTION / GARDEN detail screens
+            if (x >= 140 && y >= 104 && y < 164) {
+                s_fsSub = (x < 228) ? 1 : 3; // GARDEN / BADGES
                 return true;
             }
-            if (y >= 124 && y <= 198) {
-                if (x < 160) {
-                    bool ok = nasha::face_studio::dailyCheckIn();
-                    showToast(ok ? "CHECKED IN! +25 XP" : "DONE TODAY");
-                } else {
-                    s_fsSub = 3; // REWARDS (8 badges)
-                }
+            if (x >= 140 && y >= 164 && y <= 204) {
+                s_fsSub = 2; // DAILY CHECK-IN ladder
                 return true;
             }
             break;
+        }
         case Screen::ARCADE: {
             if (y >= 44 && y <= 196) {
                 int col = std::min(2, x / 107);
@@ -1802,6 +1967,168 @@ void renderWallpaper(uint16_t* fb, uint16_t w, uint16_t h, Wallpaper wp, uint32_
         g.fillCircle(230, 115, 62, kCyan, 30);
         for (int i = 0; i < 18; ++i) g.fillCircle((i * 67 + 15) % w, h - static_cast<int>((t + i * 23) % h), 1, (i % 2 == 0) ? kLavender : kCyan, 120);
     }
+    if (wp == Wallpaper::LIVE_SKY || wp == Wallpaper::AUTO_SEASON) {
+        const float hr = getDayHourFloat();
+        const Season szn = (wp == Wallpaper::AUTO_SEASON) ? getEffectiveSeason() : Season::SPRING;
+        const bool isSeason = (wp == Wallpaper::AUTO_SEASON);
+
+        // Compute sky palette & sun/moon position smoothly across 24h IST cycle
+        uint16_t topCol, midCol, botCol;
+        bool isNight = false;
+        float bodyT = 0.5f;
+        if (hr >= 5.5f && hr < 7.5f) {
+            float u = (hr - 5.5f) / 2.0f;
+            topCol = blend565(rgb565(26, 22, 68), rgb565(126, 108, 168), static_cast<uint8_t>(u * 255));
+            midCol = blend565(rgb565(96, 62, 118), rgb565(240, 174, 152), static_cast<uint8_t>(u * 255));
+            botCol = blend565(rgb565(214, 134, 128), rgb565(255, 224, 172), static_cast<uint8_t>(u * 255));
+            bodyT = u * 0.16f;
+        } else if (hr >= 7.5f && hr < 16.5f) {
+            float u = (hr - 7.5f) / 9.0f;
+            if (isSeason && szn == Season::SPRING) {
+                topCol = rgb565(154, 146, 214);
+                midCol = rgb565(202, 218, 232);
+                botCol = rgb565(188, 236, 214);
+            } else if (isSeason && szn == Season::SUMMER) {
+                topCol = rgb565(28, 126, 220);
+                midCol = rgb565(74, 182, 236);
+                botCol = rgb565(168, 234, 240);
+            } else if (isSeason && szn == Season::AUTUMN) {
+                topCol = rgb565(126, 86, 124);
+                midCol = rgb565(218, 142, 92);
+                botCol = rgb565(252, 204, 128);
+            } else if (isSeason && szn == Season::WINTER) {
+                topCol = rgb565(26, 72, 116);
+                midCol = rgb565(58, 126, 162);
+                botCol = rgb565(178, 216, 232);
+            } else {
+                topCol = rgb565(64, 152, 224);
+                midCol = rgb565(132, 202, 238);
+                botCol = rgb565(214, 240, 248);
+            }
+            bodyT = 0.16f + u * 0.68f;
+        } else if (hr >= 16.5f && hr < 19.0f) {
+            float u = (hr - 16.5f) / 2.5f;
+            topCol = blend565(rgb565(82, 68, 138), rgb565(26, 20, 62), static_cast<uint8_t>(u * 255));
+            midCol = blend565(rgb565(218, 114, 108), rgb565(108, 48, 96), static_cast<uint8_t>(u * 255));
+            botCol = blend565(rgb565(255, 174, 86), rgb565(196, 88, 72), static_cast<uint8_t>(u * 255));
+            bodyT = 0.84f + u * 0.16f;
+        } else {
+            isNight = true;
+            topCol = rgb565(10, 12, 34);
+            midCol = rgb565(24, 26, 68);
+            botCol = rgb565(48, 36, 92);
+            float nh = (hr >= 19.0f) ? (hr - 19.0f) : (hr + 5.0f);
+            bodyT = nh / 10.5f;
+            if (bodyT > 1.0f) bodyT = 1.0f;
+        }
+
+        // Smooth 3-stop sky gradient
+        for (int y = 0; y < h; ++y) {
+            uint16_t rowC = (y < h / 2)
+                ? blend565(topCol, midCol, static_cast<uint8_t>((y * 255) / (h / 2)))
+                : blend565(midCol, botCol, static_cast<uint8_t>(((y - h / 2) * 255) / (h / 2)));
+            g.fillRect(0, y, w, 1, rowC);
+        }
+
+        if (isNight || (isSeason && szn == Season::WINTER)) {
+            for (int i = 0; i < 28; ++i) {
+                int sx = (i * 73 + 17) % w;
+                int sy = (i * 37 + 11) % (h - 70);
+                uint8_t a = static_cast<uint8_t>(90 + 150 * (0.5f + 0.5f * std::sin(t * 0.25f + i * 1.4f)));
+                g.fillCircle(sx, sy, (i % 7 == 0) ? 2 : 1, kPearl, a);
+            }
+            for (int x = 0; x < w; x += 2) {
+                int ay = 48 + static_cast<int>(18.0f * std::sin(x * 0.025f + t * 0.06f));
+                uint16_t ac = (x < w / 2) ? kMint : kViolet;
+                g.fillRect(x, ay - 8, 2, 16, blend565(topCol, ac, 85));
+            }
+        }
+
+        int bx = 28 + static_cast<int>(bodyT * 264.0f);
+        int by = 152 - static_cast<int>(std::sin(bodyT * 3.14159f) * 106.0f);
+        if (isNight) {
+            g.fillCircle(bx, by, 18, rgb565(245, 240, 200), 65);
+            g.fillCircle(bx, by, 12, rgb565(255, 250, 224));
+            g.fillCircle(bx - 5, by - 3, 11, topCol);
+        } else {
+            uint16_t sunGlow = (hr < 7.5f || hr >= 16.5f) ? rgb565(255, 160, 88) : rgb565(255, 232, 132);
+            uint16_t sunCore = (hr < 7.5f || hr >= 16.5f) ? rgb565(255, 204, 110) : rgb565(255, 248, 196);
+            g.fillCircle(bx, by, 28, sunGlow, 55);
+            g.fillCircle(bx, by, 19, sunGlow, 110);
+            g.fillCircle(bx, by, 13, sunCore);
+            if (isSeason && szn == Season::SUMMER) {
+                for (int r = 0; r < 6; ++r) {
+                    int rx = bx - 36 + r * 14 + static_cast<int>(6 * std::sin(t * 0.08f + r));
+                    g.fillRectA(rx, by + 18, 4, 80, sunCore, 35);
+                }
+            }
+        }
+
+        if (!isNight) {
+            uint16_t clC = (hr < 7.5f || hr >= 16.5f) ? rgb565(248, 198, 188) : kPearl;
+            for (int c = 0; c < 3; ++c) {
+                int cx = (static_cast<int>(c * 116 + t * (1.2f + c * 0.3f))) % (w + 60) - 30;
+                int cy = 42 + c * 22;
+                g.fillCircle(cx, cy, 10, clC, 150);
+                g.fillCircle(cx + 12, cy - 3, 12, clC, 165);
+                g.fillCircle(cx + 26, cy + 1, 9, clC, 145);
+                g.fillRoundRect(cx - 4, cy, 34, 10, 5, clC, 155);
+            }
+        }
+
+        if (isSeason && szn == Season::SUMMER) {
+            for (int y = 184; y < h; ++y) {
+                uint16_t wc = blend565(rgb565(32, 168, 224), rgb565(14, 92, 164), static_cast<uint8_t>(((y - 184) * 255) / (h - 184)));
+                g.fillRect(0, y, w, 1, wc);
+            }
+            for (int i = 0; i < 8; ++i) {
+                int wx = (static_cast<int>(i * 48 + t * 2.0f)) % (w + 24) - 12;
+                g.fillRoundRect(wx, 190 + (i % 4) * 11, 22, 2, 1, kPearl, 120);
+            }
+        } else {
+            uint16_t hill1 = isNight ? rgb565(20, 18, 48)
+                : (isSeason && szn == Season::SPRING) ? rgb565(128, 192, 134)
+                : (isSeason && szn == Season::AUTUMN) ? rgb565(146, 78, 66)
+                : (isSeason && szn == Season::WINTER) ? rgb565(202, 222, 240)
+                : ((hr < 7.5f || hr >= 16.5f) ? rgb565(82, 46, 86) : rgb565(98, 158, 192));
+            uint16_t hill2 = isNight ? rgb565(12, 10, 32)
+                : (isSeason && szn == Season::SPRING) ? rgb565(92, 158, 104)
+                : (isSeason && szn == Season::AUTUMN) ? rgb565(98, 48, 52)
+                : (isSeason && szn == Season::WINTER) ? rgb565(232, 242, 250)
+                : ((hr < 7.5f || hr >= 16.5f) ? rgb565(54, 30, 62) : rgb565(74, 126, 158));
+            for (int x = 0; x < w; x += 2) {
+                int h1 = 186 + static_cast<int>(10.0f * std::sin(x * 0.022f));
+                int h2 = 204 + static_cast<int>(8.0f * std::cos(x * 0.03f + 1.2f));
+                g.fillRect(x, h1, 2, h - h1, hill1);
+                g.fillRect(x, h2, 2, h - h2, hill2);
+            }
+        }
+
+        if (isSeason && szn == Season::SPRING) {
+            for (int i = 0; i < 20; ++i) {
+                int px = (static_cast<int>(i * 39 + t * 2.0f + 8 * std::sin(t * 0.14f + i))) % (w + 12) - 6;
+                int py = (static_cast<int>(i * 29 + t * (1 + i % 2))) % h;
+                g.fillRoundRect(px, py, 5, 3, 1, (i % 2 == 0) ? rgb565(255, 178, 210) : rgb565(255, 224, 238), 220);
+            }
+            for (int i = 0; i < 5; ++i) {
+                g.fillCircle(12 + i * 16, 206 - (i % 2) * 8, 6, rgb565(255, 172, 206), 210);
+                g.fillCircle(w - 14 - i * 15, 204 - (i % 2) * 7, 5, rgb565(255, 196, 222), 210);
+            }
+        } else if (isSeason && szn == Season::AUTUMN) {
+            for (int i = 0; i < 18; ++i) {
+                int lx = (static_cast<int>(i * 41 + t * 1.8f + 10 * std::sin(t * 0.12f + i))) % (w + 12) - 6;
+                int ly = (static_cast<int>(i * 31 + t * (1 + i % 2))) % h;
+                uint16_t lc = (i % 3 == 0) ? rgb565(232, 92, 48) : ((i % 2 == 0) ? rgb565(252, 164, 52) : rgb565(184, 56, 48));
+                g.fillRoundRect(lx, ly, 6, 4, 2, lc, 225);
+            }
+        } else if (isSeason && szn == Season::WINTER) {
+            for (int i = 0; i < 28; ++i) {
+                int sx = (static_cast<int>(i * 31 + 6 * std::sin(t * 0.1f + i))) % w;
+                int sy = (static_cast<int>(i * 23 + t * (1 + i % 2))) % h;
+                g.fillCircle(sx, sy, (i % 5 == 0) ? 2 : 1, kPearl, 210);
+            }
+        }
+    }
 }
 
 // ============================================================
@@ -1861,6 +2188,68 @@ static void drawFooter(const Gfx& g, const RuntimeStatus& st, const char* rightT
 // ============================================================
 // Screen Renderers (All 15 Live!)
 // ============================================================
+static uint16_t getCustomEyeColor(FaceExpr expr) {
+    if (expr == FaceExpr::LISTENING) return kMint;
+    if (expr == FaceExpr::THINKING)  return kAmber;
+    const auto& fs = nasha::face_studio::getState();
+    switch (fs.eyeColor) {
+        case 1: return kMint;
+        case 2: return kAmber;
+        case 3: return kRose;
+        case 4: return kViolet;
+        default: return kCyan;
+    }
+}
+
+static void drawCustomEyes(const Gfx& g, int cx, int eyeY, int eyeW, int eyeH, uint16_t eyeCol, uint8_t style, bool blush) {
+    if (blush) {
+        g.fillRoundRect(cx - eyeW - 52, eyeY + eyeH / 2 + 1, 22, 10, 5, kRose, 130);
+        g.fillRoundRect(cx + eyeW + 30, eyeY + eyeH / 2 + 1, 22, 10, 5, kRose, 130);
+    }
+    const int lx = cx - eyeW - 18;
+    const int rx = cx + 18;
+    if (style == 2 && eyeH >= 14) {
+        int sz = std::max(6, eyeW / 5);
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                if ((r == 0 && (c == 0 || c == 3)) || (r == 3 && (c == 0 || c == 3))) continue;
+                int dy = eyeY - (2 * sz) + r * sz;
+                g.fillRect(lx + 6 + c * sz, dy, sz - 1, sz - 1, eyeCol);
+                g.fillRect(rx + 6 + c * sz, dy, sz - 1, sz - 1, eyeCol);
+            }
+        }
+        return;
+    }
+    if (style == 3) {
+        int vh = std::max(6, (eyeH * 3) / 5);
+        g.fillRoundRect(lx - 4, eyeY - vh / 2 - 3, eyeW + 8, vh + 6, vh / 2 + 2, eyeCol, 65);
+        g.fillRoundRect(rx - 4, eyeY - vh / 2 - 3, eyeW + 8, vh + 6, vh / 2 + 2, eyeCol, 65);
+        g.fillRoundRect(lx, eyeY - vh / 2, eyeW, vh, vh / 2, eyeCol);
+        g.fillRoundRect(rx, eyeY - vh / 2, eyeW, vh, vh / 2, eyeCol);
+        g.fillRectA(lx + 8, eyeY - vh / 4, eyeW - 16, 2, kPearl, 180);
+        g.fillRectA(rx + 8, eyeY - vh / 4, eyeW - 16, 2, kPearl, 180);
+        return;
+    }
+    int rad = (eyeH < 16) ? 3 : ((style == 1) ? (eyeW / 2) : 16);
+    g.fillRoundRect(lx - 4, eyeY - eyeH / 2 - 4, eyeW + 8, eyeH + 8, rad + 2, eyeCol, 60);
+    g.fillRoundRect(rx - 4, eyeY - eyeH / 2 - 4, eyeW + 8, eyeH + 8, rad + 2, eyeCol, 60);
+    g.fillRoundRect(lx, eyeY - eyeH / 2, eyeW, eyeH, rad, eyeCol);
+    g.fillRoundRect(rx, eyeY - eyeH / 2, eyeW, eyeH, rad, eyeCol);
+    if (eyeH >= 24) {
+        if (style == 1) {
+            g.fillCircle(lx + eyeW / 2 - 6, eyeY - eyeH / 4, std::max(4, eyeW / 8), kPearl, 240);
+            g.fillCircle(rx + eyeW / 2 - 6, eyeY - eyeH / 4, std::max(4, eyeW / 8), kPearl, 240);
+            g.fillCircle(lx + eyeW / 2 + 7, eyeY + eyeH / 5, std::max(2, eyeW / 14), kPearl, 210);
+            g.fillCircle(rx + eyeW / 2 + 7, eyeY + eyeH / 5, std::max(2, eyeW / 14), kPearl, 210);
+            g.fillRoundRect(lx - 2, eyeY - eyeH / 2 - 2, eyeW + 4, 4, 2, kMidnight, 180);
+            g.fillRoundRect(rx - 2, eyeY - eyeH / 2 - 2, eyeW + 4, 4, 2, kMidnight, 180);
+        } else {
+            g.fillCircle(lx + 16, eyeY - 12, std::max(3, eyeW / 9), kPearl, 220);
+            g.fillCircle(rx + 16, eyeY - 12, std::max(3, eyeW / 9), kPearl, 220);
+        }
+    }
+}
+
 static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
     renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, (st.tick * s_cfg.speedPct) / 100U, s_cfg.loopAnim);
     if (s_cfg.visorHalo) {
@@ -1883,17 +2272,12 @@ static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
     g.text(g.w - tw - 9, 11, tb, kMidnight, 2, tw + 6);
     g.text(g.w - tw - 10, 10, tb, kPearl, 2, tw + 6);
 
+    const auto& fs = nasha::face_studio::getState();
     const int cx = 160 + st.driftX, eyeY = 104, eyeW = 54;
     int eyeH = (st.blink == 2) ? 6 : (st.blink == 1 ? 24 : 52);
     if (st.expr == FaceExpr::SLEEPY) eyeH = 12;
-    uint16_t eyeCol = (st.expr == FaceExpr::LISTENING) ? kMint : (st.expr == FaceExpr::THINKING ? kAmber : kCyan);
-    g.fillRoundRect(cx - 106, eyeY + 26, 26, 12, 6, kRose, 130);
-    g.fillRoundRect(cx + 80, eyeY + 26, 26, 12, 6, kRose, 130);
-    g.fillRoundRect(cx - 76, eyeY - eyeH / 2 - 4, eyeW + 8, eyeH + 8, 18, eyeCol, 60);
-    g.fillRoundRect(cx + 14, eyeY - eyeH / 2 - 4, eyeW + 8, eyeH + 8, 18, eyeCol, 60);
-    g.fillRoundRect(cx - 72, eyeY - eyeH / 2, eyeW, eyeH, (eyeH < 16) ? 3 : 16, eyeCol);
-    g.fillRoundRect(cx + 18, eyeY - eyeH / 2, eyeW, eyeH, (eyeH < 16) ? 3 : 16, eyeCol);
-    if (eyeH >= 32) { g.fillCircle(cx - 56, eyeY - 12, 6, kPearl, 220); g.fillCircle(cx + 34, eyeY - 12, 6, kPearl, 220); }
+    uint16_t eyeCol = getCustomEyeColor(st.expr);
+    drawCustomEyes(g, cx, eyeY, eyeW, eyeH, eyeCol, fs.eyeStyle, fs.blushOn);
     if (st.expr == FaceExpr::SPEAKING) {
         for (int i = 0; i < 7; ++i) { int bh = 5 + static_cast<int>(16.0f * (0.5f + 0.5f * std::sin(st.tick * 0.7f + i * 1.1f))); g.fillRoundRect(132 + i * 9, 160 - bh / 2, 5, bh, 2, eyeCol); }
     } else if (st.expr == FaceExpr::LISTENING) {
@@ -1901,7 +2285,7 @@ static void drawHomeDashboard(const Gfx& g, const RuntimeStatus& st) {
     } else if (st.expr == FaceExpr::THINKING) {
         for (int i = 0; i < 3; ++i) g.fillCircle(146 + i * 14, 158, 4, kAmber, ((st.tick / 3) % 3 == static_cast<uint32_t>(i)) ? 255 : 90);
     } else {
-        for (int i = -14; i <= 14; ++i) g.fillCircle(160 + i, 158 - (i * i) / 28, 2, kCyan, 230);
+        for (int i = -14; i <= 14; ++i) g.fillCircle(160 + i, 158 - (i * i) / 28, 2, eyeCol, 230);
     }
     if (st.caption && st.caption[0] && st.expr != FaceExpr::IDLE) g.textC(160, 178, st.caption, kPearl, 1, 220);
     drawFooter(g, st, "", 0, 0);
@@ -2265,7 +2649,7 @@ static void drawWallpapers(const Gfx& g, const RuntimeStatus& st) {
         }
     }
     g.fillRectA(0, 0, g.w, g.h, kMidnight, 155);
-    char hdr[32]; snprintf(hdr, sizeof(hdr), "WALLPAPERS (%u/3)", s_page + 1);
+    char hdr[32]; snprintf(hdr, sizeof(hdr), "WALLPAPERS (%u/4)", s_page + 1);
     drawHeader(g, hdr, true, st);
     g.card(10, 44, 142, 114, 12, true);
     if (s_wpPrev) {
@@ -2278,12 +2662,14 @@ static void drawWallpapers(const Gfx& g, const RuntimeStatus& st) {
         g.fillRoundRect(30, 72, 102, 54, 16, kMidnight, 145);
         g.strokeRoundRect(30, 72, 102, 54, 16, kLavender, 90);
     }
-    g.fillRoundRect(51, 87, 22, 22, 8, kCyan, 230);
-    g.fillRoundRect(89, 87, 22, 22, 8, kCyan, 230);
+    uint16_t pvCol = getCustomEyeColor(FaceExpr::IDLE);
+    g.fillRoundRect(51, 87, 22, 22, 8, pvCol, 230);
+    g.fillRoundRect(89, 87, 22, 22, 8, pvCol, 230);
     g.fillCircle(57, 93, 2, kPearl, 220);
     g.fillCircle(95, 93, 2, kPearl, 220);
     g.textC(81, 138, getWallpaperName(s_cfg.wallpaper), kPearl, 1, 118);
-    static const Wallpaper kWpAll[18] = {
+    static const Wallpaper kWpAll[20] = {
+        Wallpaper::LIVE_SKY,  Wallpaper::AUTO_SEASON,
         Wallpaper::RAIN,      Wallpaper::GALAXY,
         Wallpaper::STARS,     Wallpaper::HEARTS,
         Wallpaper::OCEAN,     Wallpaper::FLOWERS,
@@ -2295,7 +2681,7 @@ static void drawWallpapers(const Gfx& g, const RuntimeStatus& st) {
         Wallpaper::NEBULA,    Wallpaper::DEFAULT_LOVEBOT
     };
     int start = s_page * 6;
-    for (int i = 0; i < 6 && (start + i) < 18; ++i) {
+    for (int i = 0; i < 6 && (start + i) < 20; ++i) {
         int x = 160 + (i % 2) * 76, y = 44 + (i / 2) * 38;
         bool sel = (s_cfg.wallpaper == kWpAll[start + i]);
         g.card(x, y, 70, 32, 8, sel);
@@ -2303,11 +2689,15 @@ static void drawWallpapers(const Gfx& g, const RuntimeStatus& st) {
     }
     char b1[24], b2[24];
     snprintf(b1, sizeof(b1), "HALO:%s", s_cfg.visorHalo ? "ON" : "OFF");
-    snprintf(b2, sizeof(b2), "SPD:%u%%", s_cfg.speedPct);
+    if (s_cfg.wallpaper == Wallpaper::AUTO_SEASON) {
+        snprintf(b2, sizeof(b2), "SZN:%s", getSeasonName(s_seasonOverride));
+    } else {
+        snprintf(b2, sizeof(b2), "SPD:%u%%", s_cfg.speedPct);
+    }
     g.card(10, 166, 94, 30, 8, s_cfg.visorHalo); g.textC(57, 177, b1, kPearl, 1, 86);
-    g.card(112, 166, 94, 30, 8, false); g.textC(159, 177, b2, kCyan, 1, 86);
+    g.card(112, 166, 94, 30, 8, s_cfg.wallpaper == Wallpaper::AUTO_SEASON); g.textC(159, 177, b2, kCyan, 1, 86);
     g.card(214, 166, 96, 30, 8, false); g.textC(262, 177, "SET RAIN", kCyan, 1, 88);
-    drawFooter(g, st, s_cfg.loopAnim ? "LOOP ON" : "LOOP OFF", s_page, 3);
+    drawFooter(g, st, s_cfg.loopAnim ? "LOOP ON" : "LOOP OFF", s_page, 4);
 }
 
 static uint32_t hashSong(const char* s) {
@@ -2506,31 +2896,162 @@ static void drawTransfer(const Gfx& g, const RuntimeStatus& st) {
     drawFooter(g, st, s_txActive ? "RX LIVE" : "READY", 0, 0);
 }
 
-static void drawGardenArt(const Gfx& g, int cx, int baseY, uint8_t stage) {
-    g.fillRoundRect(cx - 28, baseY - 22, 56, 22, 5, rgb565(172, 92, 68));
-    g.fillRect(cx - 32, baseY - 26, 64, 7, rgb565(198, 114, 86));
-    g.fillRect(cx - 26, baseY - 21, 52, 4, rgb565(92, 56, 36));
-    if (stage == 0) {
-        g.fillCircle(cx, baseY - 29, 5, kAmber);
+static void drawMiniFaceCard(const Gfx& g, int x, int y, int w, int h, uint32_t tick, int previewExpr, bool showSparkle) {
+    const auto& fs = nasha::face_studio::getState();
+    const uint16_t eyeCol = getCustomEyeColor(FaceExpr::IDLE);
+    g.card(x, y, w, h, 14, true);
+    int cx = x + w / 2;
+    int cy = y + h / 2 - 8;
+    if (s_cfg.visorHalo) {
+        g.fillRoundRect(cx - 44, cy - 26, 88, 52, 16, kMidnight, 185);
+        g.strokeRoundRect(cx - 44, cy - 26, 88, 52, 16, eyeCol, 150);
+    }
+    if (fs.level >= 7) {
+        g.fillRect(cx - 12, cy - 35, 24, 5, kAmber);
+        g.fillCircle(cx - 10, cy - 37, 3, kAmber);
+        g.fillCircle(cx, cy - 40, 3, kAmber);
+        g.fillCircle(cx + 10, cy - 37, 3, kAmber);
+    } else if (fs.level >= 3) {
+        g.fillRect(cx - 1, cy - 35, 2, 9, kMint);
+        g.fillCircle(cx - 5, cy - 36, 4, kMint);
+        g.fillCircle(cx + 5, cy - 36, 4, kMint);
     } else {
-        int stemH = (stage == 1) ? 20 : (stage == 2) ? 34 : (stage == 3) ? 46 : 52;
-        g.fillRect(cx - 2, baseY - 24 - stemH, 4, stemH, kMint);
-        g.fillRoundRect(cx - 18, baseY - 36, 16, 8, 4, kMint);
-        if (stage >= 2) g.fillRoundRect(cx + 2, baseY - 42, 16, 8, 4, kMint);
-        int topY = baseY - 24 - stemH;
-        if (stage == 2) {
-            g.fillCircle(cx, topY - 4, 8, kRose);
-        } else if (stage >= 3) {
-            uint16_t petal = (stage == 4) ? kViolet : kRose;
-            g.fillCircle(cx - 10, topY, 8, petal);
-            g.fillCircle(cx + 10, topY, 8, petal);
-            g.fillCircle(cx, topY - 10, 8, petal);
-            g.fillCircle(cx, topY + 6, 8, petal);
-            if (stage == 4) {
-                g.fillCircle(cx - 8, topY - 8, 7, kRose);
-                g.fillCircle(cx + 8, topY - 8, 7, kRose);
+        g.fillRect(cx - 1, cy - 33, 2, 7, kLavender);
+        g.fillCircle(cx, cy - 35, 3, eyeCol);
+    }
+    int eyeH = (previewExpr == 2) ? 6 : 22;
+    int eyeW = 20;
+    if (fs.blushOn) {
+        g.fillRoundRect(cx - 34, cy + 8, 12, 6, 3, kRose, 175);
+        g.fillRoundRect(cx + 22, cy + 8, 12, 6, 3, kRose, 175);
+    }
+    if (fs.eyeStyle == 2 && eyeH >= 14) {
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                g.fillRect(cx - 26 + c * 5, cy - 9 + r * 5, 4, 4, eyeCol);
+                g.fillRect(cx + 12 + c * 5, cy - 9 + r * 5, 4, 4, eyeCol);
             }
-            g.fillCircle(cx, topY - 1, 7, kAmber);
+        }
+    } else if (fs.eyeStyle == 3) {
+        g.fillRoundRect(cx - 30, cy - 6, 22, 10, 5, eyeCol);
+        g.fillRoundRect(cx + 8, cy - 6, 22, 10, 5, eyeCol);
+    } else {
+        int rad = (eyeH < 10) ? 3 : ((fs.eyeStyle == 1) ? 10 : 7);
+        g.fillRoundRect(cx - 30, cy - eyeH / 2 - 2, eyeW, eyeH, rad, eyeCol);
+        g.fillRoundRect(cx + 10, cy - eyeH / 2 - 2, eyeW, eyeH, rad, eyeCol);
+        if (eyeH >= 16) {
+            g.fillCircle(cx - 24, cy - 6, (fs.eyeStyle == 1) ? 3 : 2, kPearl, 230);
+            g.fillCircle(cx + 16, cy - 6, (fs.eyeStyle == 1) ? 3 : 2, kPearl, 230);
+        }
+    }
+    if (previewExpr == 1) {
+        for (int i = -9; i <= 9; ++i) g.fillCircle(cx + i, cy + 16 - (i * i) / 14, 1, kMint, 240);
+    } else if (previewExpr == 2) {
+        g.fillRect(cx - 7, cy + 14, 14, 2, kLavender);
+    } else {
+        for (int i = -7; i <= 7; ++i) g.fillCircle(cx + i, cy + 14 - (i * i) / 16, 1, eyeCol, 220);
+    }
+    if (showSparkle) {
+        int sp = static_cast<int>(3.0f * std::sin(tick * 0.6f));
+        g.fillCircle(cx + 38, cy - 28 + sp, 3, kAmber);
+        g.fillCircle(cx - 38, cy - 20 - sp, 2, kCyan);
+    }
+}
+
+static void drawLivingGardenScene(const Gfx& g, int gx, int gy, int gw, int gh, uint8_t stage, uint32_t tick) {
+    const float hr = getDayHourFloat();
+    bool isNight = (hr >= 19.0f || hr < 5.5f);
+    uint16_t skyTop = isNight ? rgb565(12, 16, 46)
+        : (hr < 7.5f || hr >= 16.5f) ? rgb565(112, 72, 128) : rgb565(56, 152, 224);
+    uint16_t skyBot = isNight ? rgb565(34, 42, 92)
+        : (hr < 7.5f || hr >= 16.5f) ? rgb565(250, 174, 114) : rgb565(184, 232, 244);
+    for (int y = 0; y < gh; ++y) {
+        g.fillRect(gx, gy + y, gw, 1, blend565(skyTop, skyBot, static_cast<uint8_t>((y * 255) / gh)));
+    }
+    if (isNight || stage >= 3) {
+        for (int i = 0; i < 16; ++i) {
+            uint8_t a = static_cast<uint8_t>(120 + 120 * std::sin(tick * 0.3f + i));
+            g.fillCircle(gx + 10 + (i * 47) % (gw - 20), gy + 8 + (i * 23) % 44, 1, kPearl, a);
+        }
+        g.fillCircle(gx + gw - 36, gy + 24, 9, rgb565(255, 246, 204));
+        g.fillCircle(gx + gw - 40, gy + 22, 8, skyTop);
+    } else {
+        int sx = gx + 36 + static_cast<int>(((hr - 5.5f) / 13.5f) * (gw - 72));
+        if (sx < gx + 20) sx = gx + 20;
+        if (sx > gx + gw - 20) sx = gx + gw - 20;
+        g.fillCircle(sx, gy + 26, 15, rgb565(255, 220, 116), 95);
+        g.fillCircle(sx, gy + 26, 9, rgb565(255, 248, 198));
+    }
+
+    uint16_t hillBack = (stage == 0) ? rgb565(98, 156, 88) : (stage >= 3 ? rgb565(46, 112, 92) : rgb565(82, 168, 92));
+    uint16_t groundFg = (stage == 0) ? rgb565(122, 82, 54) : (stage >= 3 ? rgb565(34, 88, 78) : rgb565(76, 148, 74));
+    for (int x = 0; x < gw; x += 2) {
+        int hy = gy + gh - 46 + static_cast<int>(6.0f * std::sin(x * 0.03f));
+        g.fillRect(gx + x, hy, 2, gy + gh - hy, hillBack);
+    }
+    g.fillRect(gx, gy + gh - 28, gw, 28, groundFg);
+
+    if (stage == 0) {
+        g.fillRect(gx + 34, gy + gh - 50, 4, 26, rgb565(132, 88, 52));
+        g.fillRoundRect(gx + 22, gy + gh - 56, 28, 12, 2, rgb565(178, 126, 78));
+        for (int i = 0; i < 2; ++i) {
+            int px = gx + 108 + i * 76;
+            g.fillRect(px, gy + gh - 34, 2, 10, kMint);
+            g.fillCircle(px - 4, gy + gh - 36, 4, rgb565(98, 224, 128));
+            g.fillCircle(px + 5, gy + gh - 36, 4, rgb565(122, 240, 142));
+        }
+        return;
+    }
+
+    for (int i = 0; i < 6; ++i) {
+        g.fillRoundRect(gx + 26 + i * 44, gy + gh - 52, 5, 18, 1, rgb565(228, 214, 192), 200);
+    }
+    g.fillRectA(gx + 22, gy + gh - 46, 232, 3, rgb565(214, 198, 174), 190);
+    for (int i = 0; i < 4; ++i) {
+        g.fillRoundRect(gx + 132 + i * 16, gy + gh - 22 + (i % 2) * 5, 12, 6, 3, rgb565(198, 198, 206));
+    }
+    static const uint16_t kFlw[4] = {rgb565(255, 134, 188), rgb565(255, 226, 98), rgb565(194, 148, 255), kPearl};
+    for (int i = 0; i < 10; ++i) {
+        int fx = gx + 18 + (i * 29) % (gw - 36);
+        int fy = gy + gh - 26 + (i % 3) * 8;
+        g.fillRect(fx, fy, 2, 6, rgb565(64, 168, 84));
+        g.fillCircle(fx + 1, fy - 1, 3, kFlw[i % 4]);
+    }
+    if (stage == 1) {
+        int bx = gx + 80 + static_cast<int>((tick * 2) % 140);
+        int by = gy + 48 + static_cast<int>(8.0f * std::sin(tick * 0.35f));
+        g.fillCircle(bx - 3, by, 3, kAmber);
+        g.fillCircle(bx + 3, by, 3, kRose);
+    }
+    if (stage >= 2) {
+        g.fillRoundRect(gx + 86, gy + gh - 30, 124, 24, 12, rgb565(36, 152, 224));
+        g.fillRoundRect(gx + 94, gy + gh - 26, 108, 16, 8, rgb565(64, 188, 244), 190);
+        int fx = gx + 114 + static_cast<int>((tick * 2) % 68);
+        g.fillRoundRect(fx, gy + gh - 19, 10, 4, 2, rgb565(255, 128, 62));
+        g.fillRoundRect(gx + 132, gy + gh - 38, 36, 10, 4, rgb565(168, 112, 68));
+        g.fillRect(gx + 132, gy + gh - 44, 3, 12, rgb565(142, 92, 54));
+        g.fillRect(gx + 165, gy + gh - 44, 3, 12, rgb565(142, 92, 54));
+        for (int i = 0; i < 2; ++i) {
+            int lx = gx + 54 + i * 188;
+            g.fillRect(lx, gy + gh - 42, 4, 18, rgb565(104, 96, 118));
+            g.fillCircle(lx + 2, gy + gh - 44, 10, kAmber, 75);
+            g.fillRoundRect(lx - 2, gy + gh - 48, 8, 8, 2, kAmber);
+        }
+    }
+    if (stage >= 3) {
+        int tx = gx + 48, ty = gy + gh - 36;
+        g.fillRect(tx - 4, ty - 28, 8, 30, rgb565(112, 86, 128));
+        g.fillCircle(tx, ty - 38, 24, kCyan, 70);
+        g.fillCircle(tx - 10, ty - 34, 12, kMint, 210);
+        g.fillCircle(tx + 12, ty - 34, 12, kViolet, 210);
+        g.fillCircle(tx, ty - 46, 13, kCyan, 225);
+        g.fillCircle(tx, ty - 38, 7, kPearl, 220);
+        for (int i = 0; i < 12; ++i) {
+            int fx = gx + 14 + (static_cast<int>(i * 41 + tick * 2 + 8.0f * std::sin(tick * 0.2f + i)) % (gw - 28));
+            if (fx < gx + 14) fx += (gw - 28);
+            int fy = gy + 24 + (i * 19) % (gh - 42);
+            uint8_t a = static_cast<uint8_t>(110 + 135 * std::sin(tick * 0.35f + i * 1.3f));
+            g.fillCircle(fx, fy, 2, (i % 2 == 0) ? kMint : kAmber, a);
         }
     }
 }
@@ -2539,75 +3060,196 @@ static void drawFaceStudio(const Gfx& g, const RuntimeStatus& st) {
     renderWallpaper(g.fb, g.w, g.h, s_cfg.wallpaper, st.tick / 2, s_cfg.loopAnim);
     g.fillRectA(0, 0, g.w, g.h, kMidnight, 175);
     const auto& fs = nasha::face_studio::getState();
+    const bool spark = (s_fsSparkleUntil > 0);
+    if (s_fsSparkleUntil > 0) --s_fsSparkleUntil;
+
+    if (s_fsSub == 5) {
+        drawHeader(g, "EVOLVED!", false, st);
+        g.card(24, 42, 272, 114, 14, true);
+        drawMiniFaceCard(g, 110, 48, 100, 72, st.tick, 1, true);
+        char lv[40]; snprintf(lv, sizeof(lv), "LV.%u %s", fs.level, nasha::face_studio::getLevelTitle(fs.level));
+        g.textC(160, 126, lv, kAmber, 1, 240);
+        g.textC(160, 140, fs.pendingUnlockText, kMint, 1, 250);
+        g.card(44, 166, 116, 32, 10, true);  g.textC(102, 178, "EQUIP NOW", kMint, 1, 108);
+        g.card(172, 166, 104, 32, 10, false); g.textC(224, 178, "LATER", kLavender, 1, 96);
+        drawFooter(g, st, "REWARD!", 0, 0);
+        return;
+    }
 
     if (s_fsSub == 0) {
         drawHeader(g, "EVOLUTION", true, st);
-        char lv[40]; snprintf(lv, sizeof(lv), "LV.%u %s", fs.level, nasha::face_studio::getLevelTitle(fs.level));
-        g.card(14, 46, 292, 102, 12, true);
-        g.textC(160, 58, lv, kCyan, 1, 270);
+        g.card(10, 38, 300, 56, 12, true);
+        drawMiniFaceCard(g, 16, 42, 72, 48, st.tick, spark ? 1 : 0, spark);
+        char lv[36]; snprintf(lv, sizeof(lv), "LV.%u %s", fs.level, nasha::face_studio::getLevelTitle(fs.level));
+        g.text(98, 46, lv, kCyan, 1, 200);
         uint32_t inLvl = fs.xp % 100U;
-        char xpl[40]; snprintf(xpl, sizeof(xpl), "%lu XP  (%lu/100 NEXT)", static_cast<unsigned long>(fs.xp), static_cast<unsigned long>(inLvl));
-        g.textC(160, 76, xpl, kPearl, 1, 270);
-        g.fillRoundRect(30, 92, 260, 10, 5, kMidnight);
-        g.fillRoundRect(30, 92, std::max(8, static_cast<int>((inLvl * 260U) / 100U)), 10, 5, kMint);
-        char stats[64];
-        snprintf(stats, sizeof(stats), "CHATS:%lu  GAMES:%lu  PETS:%lu  REM:%lu",
-                 static_cast<unsigned long>(fs.chatsCount), static_cast<unsigned long>(fs.gamesCount),
-                 static_cast<unsigned long>(fs.petCount), static_cast<unsigned long>(fs.remindersDone));
-        g.textC(160, 118, stats, kLavender, 1, 272);
-        g.card(74, 158, 172, 34, 10, true);
-        g.textC(160, 171, "PET LOVEBOT (+5 XP)", kMint, 1, 158);
-        drawFooter(g, st, "BACK", 0, 0);
+        char xpl[36]; snprintf(xpl, sizeof(xpl), "%lu XP (%lu/100)", static_cast<unsigned long>(fs.xp), static_cast<unsigned long>(inLvl));
+        g.text(98, 59, xpl, kPearl, 1, 198);
+        g.fillRoundRect(98, 71, 198, 6, 3, kMidnight);
+        g.fillRoundRect(98, 71, std::max(6, static_cast<int>((inLvl * 198U) / 100U)), 6, 3, kMint);
+        g.text(98, 81, nasha::face_studio::getNextUnlockHint(), kAmber, 1, 200);
+
+        const char* tNames[3] = {"WATER GARDEN", "CHAT WITH NASHA", "PLAY 1 GAME"};
+        const char* tRew[3]   = {"+20 XP", "+30 XP", "+25+SEED"};
+        uint32_t tCur[3]      = {fs.dailyWater, fs.dailyChats, fs.dailyGames};
+        uint32_t tGoal[3]     = {1, 3, 1};
+        const uint16_t tCol[3]= {kMint, kCyan, kAmber};
+        for (int i = 0; i < 3; ++i) {
+            int y = 98 + i * 23;
+            bool done = tCur[i] >= tGoal[i];
+            g.card(10, y, 300, 20, 6, done);
+            g.fillCircle(22, y + 10, 4, done ? kMint : tCol[i]);
+            g.text(32, y + 6, tNames[i], done ? kMint : kPearl, 1, 118);
+            g.fillRoundRect(154, y + 8, 66, 5, 2, kMidnight);
+            uint32_t fill = (std::min(tCur[i], tGoal[i]) * 66U) / tGoal[i];
+            if (fill > 0) g.fillRoundRect(154, y + 8, static_cast<int>(fill), 5, 2, done ? kMint : tCol[i]);
+            g.text(228, y + 6, done ? "DONE" : tRew[i], done ? kMint : kAmber, 1, 76);
+        }
+        g.card(70, 170, 180, 30, 10, true);
+        g.textC(160, 181, "PET NASHA (+5 XP)", kMint, 1, 168);
+        drawFooter(g, st, "TASKS", 0, 0);
         return;
     }
 
     if (s_fsSub == 1) {
-        drawHeader(g, "BOT GARDEN", true, st);
-        g.card(14, 44, 292, 108, 12, true);
-        drawGardenArt(g, 92, 142, fs.gardenStage);
-        char stg[32]; snprintf(stg, sizeof(stg), "STAGE: %s", nasha::face_studio::getGardenName(fs.gardenStage));
-        char wd[32]; snprintf(wd, sizeof(wd), "WATERED: %u DAYS", fs.gardenWaterDays);
-        char md[32]; snprintf(md, sizeof(md), "MOOD: %u%%", fs.moodPct);
-        g.text(160, 66, stg, kMint, 1, 136);
-        g.text(160, 88, wd, kCyan, 1, 136);
-        g.text(160, 110, md, kRose, 1, 136);
-        g.card(74, 158, 172, 34, 10, true);
-        g.textC(160, 171, "WATER PLANT (+20 XP)", kCyan, 1, 158);
-        drawFooter(g, st, "BACK", 0, 0);
+        char ghdr[36];
+        snprintf(ghdr, sizeof(ghdr), "GARDEN: %s (LV.%u)", nasha::face_studio::getGardenName(fs.gardenStage), fs.gardenStage + 1);
+        drawHeader(g, ghdr, true, st);
+        g.card(10, 38, 300, 118, 12, true);
+        drawLivingGardenScene(g, 14, 42, 292, 110, fs.gardenStage, st.tick);
+        for (int i = 0; i < 4; ++i) {
+            int dx = 136 + i * 16;
+            g.fillCircle(dx, 145, (i == fs.gardenStage) ? 4 : 3, (i <= fs.gardenStage) ? kMint : kMutedText);
+        }
+        char wd[40]; snprintf(wd, sizeof(wd), "%uD  SEEDS:%u  MOOD:%u%%", fs.gardenWaterDays, fs.seeds, fs.moodPct);
+        g.textC(160, 160, wd, kCyan, 1, 290);
+        bool canW = nasha::face_studio::canWaterToday();
+        g.card(70, 172, 180, 28, 10, canW);
+        g.textC(160, 182, canW ? "WATER (+20 XP)" : "WATERED TODAY", canW ? kCyan : kMutedText, 1, 168);
+        drawFooter(g, st, fs.gardenStage >= 3 ? "MAX" : "NEXT", 0, 0);
+        return;
+    }
+
+    if (s_fsSub == 2) {
+        drawHeader(g, "DAILY CHECK-IN", true, st);
+        char sBanner[40];
+        snprintf(sBanner, sizeof(sBanner), "STREAK: %u DAYS  |  SEEDS: %u", fs.careStreak, fs.seeds);
+        g.card(10, 38, 300, 24, 8, true);
+        g.textC(160, 46, sBanner, kAmber, 1, 288);
+        bool canClaim = nasha::face_studio::canCheckInToday();
+        int todayD = nasha::face_studio::getNextCheckInDay();
+        for (int d = 1; d <= 7; ++d) {
+            int col = (d <= 4) ? (d - 1) : (d - 5);
+            int row = (d <= 4) ? 0 : 1;
+            int w = (d <= 4) ? 71 : (d == 7 ? 116 : 88);
+            int x = (d <= 4) ? (10 + col * 76) : (10 + (col == 0 ? 0 : (col == 1 ? 92 : 184)));
+            int y = 68 + row * 44;
+            bool claimed = (d < todayD) || (!canClaim && d == todayD);
+            bool isToday = canClaim && (d == todayD);
+            g.card(x, y, w, 38, 8, isToday);
+            if (isToday) g.strokeRoundRect(x, y, w, 38, 8, kAmber, 220);
+            char dl[12]; snprintf(dl, sizeof(dl), "DAY %d", d);
+            g.textC(x + w / 2, y + 8, dl, isToday ? kAmber : (claimed ? kMint : kPearl), 1, w - 6);
+            g.textC(x + w / 2, y + 22, claimed ? "CLAIMED" : nasha::face_studio::getCheckInRewardLabel(d),
+                    claimed ? kMint : (isToday ? kCyan : kLavender), 1, w - 6);
+        }
+        g.card(54, 162, 212, 34, 10, canClaim);
+        char cbtn[32]; snprintf(cbtn, sizeof(cbtn), "CLAIM DAY %d REWARD", todayD);
+        g.textC(160, 175, canClaim ? cbtn : "COME BACK TOMORROW", canClaim ? kMint : kMutedText, 1, 200);
+        drawFooter(g, st, "STREAK", 0, 0);
         return;
     }
 
     if (s_fsSub == 3) {
-        drawHeader(g, "REWARDS (8 BADGES)", true, st);
+        drawHeader(g, "BADGES & REWARDS", true, st);
         static const char* kB[8] = {"1ST CHAT", "25 CHATS", "BEST PAL", "GARDENER", "GAMER", "STREAK 3", "ORGANIZED", "EVOLVED"};
+        const uint16_t kBC[8] = {kAmber, kCyan, kRose, kMint, kViolet, kAmber, kCyan, kMint};
         for (int i = 0; i < 8; ++i) {
             bool on = (fs.badgeMask & (1U << i)) != 0;
-            int x = 10 + (i % 2) * 154, y = 44 + (i / 2) * 39;
-            g.card(x, y, 146, 33, 8, on);
-            g.fillCircle(x + 18, y + 16, 6, on ? kAmber : kMutedText, on ? 255 : 90);
-            g.text(x + 32, y + 12, kB[i], on ? kPearl : kMutedText, 1, 108);
+            int x = 10 + (i % 2) * 154, y = 40 + (i / 2) * 40;
+            g.card(x, y, 146, 35, 8, on);
+            g.fillCircle(x + 17, y + 17, 7, on ? kBC[i] : kMutedText, on ? 255 : 90);
+            g.text(x + 30, y + 7, kB[i], on ? kPearl : kMutedText, 1, 108);
+            uint32_t cur = 0, goal = 1;
+            nasha::face_studio::getBadgeProgress(i, cur, goal);
+            g.fillRoundRect(x + 30, y + 21, 74, 5, 2, kMidnight);
+            uint32_t fw = (cur * 74U) / goal;
+            if (fw > 0) g.fillRoundRect(x + 30, y + 21, static_cast<int>(fw), 5, 2, on ? kBC[i] : kLavender);
+            char pg[16]; snprintf(pg, sizeof(pg), "%lu/%lu", static_cast<unsigned long>(cur), static_cast<unsigned long>(goal));
+            g.text(x + 108, y + 19, pg, on ? kMint : kMutedText, 1, 34);
         }
         char bc[24]; snprintf(bc, sizeof(bc), "%d/8 UNLOCKED", nasha::face_studio::getUnlockedBadgeCount());
         drawFooter(g, st, bc, 0, 0);
         return;
     }
 
-    drawHeader(g, "FACE STUDIO", true, st);
-    char evo[36], grd[36], care[36], ach[36];
-    snprintf(evo, sizeof(evo), "LV.%u %luXP", fs.level, static_cast<unsigned long>(fs.xp));
-    snprintf(grd, sizeof(grd), "%s (%uD)", nasha::face_studio::getGardenName(fs.gardenStage), fs.gardenWaterDays);
-    snprintf(care, sizeof(care), "STRK:%u M:%u%%", fs.careStreak, fs.moodPct);
-    snprintf(ach, sizeof(ach), "%d/8 BADGES", nasha::face_studio::getUnlockedBadgeCount());
-    const char* kT[4] = {"EVOLUTION", "GARDEN", "CHECK IN", "REWARDS"};
-    const char* kS[4] = {evo, grd, care, ach};
-    const uint16_t kC[4] = {kCyan, kMint, kRose, kAmber};
-    for (int i = 0; i < 4; ++i) {
-        int x = 10 + (i % 2) * 154, y = 46 + (i / 2) * 78;
-        g.card(x, y, 146, 70, 12, i == 0);
-        g.fillCircle(x + 26, y + 35, 13, kC[i], 90);
-        g.text(x + 48, y + 20, kT[i], kPearl, 1, 92);
-        g.text(x + 48, y + 38, kS[i], kC[i], 1, 92);
+    if (s_fsSub == 4) {
+        drawHeader(g, "FACE STYLE", true, st);
+        drawMiniFaceCard(g, 10, 42, 106, 154, st.tick, s_fsPreviewExpr, spark);
+        g.textC(63, 174, nasha::face_studio::getEyeStyleName(fs.eyeStyle), kCyan, 1, 96);
+
+        g.text(126, 42, "EYES", kLavender, 1, 40);
+        for (int i = 0; i < 4; ++i) {
+            int px = 124 + i * 47;
+            bool unl = nasha::face_studio::isEyeUnlocked(i);
+            bool sel = (fs.eyeStyle == i);
+            g.card(px, 54, 44, 26, 7, sel);
+            g.textC(px + 22, 63, nasha::face_studio::getEyeStyleName(i), sel ? kCyan : (unl ? kPearl : kMutedText), 1, 40);
+            if (!unl) g.fillRect(px + 37, 57, 4, 4, kAmber);
+        }
+
+        g.text(126, 88, "COLOR", kLavender, 1, 44);
+        static const uint16_t kSw[5] = {kCyan, kMint, kAmber, kRose, kViolet};
+        for (int i = 0; i < 5; ++i) {
+            int cx = 144 + i * 36;
+            bool unl = nasha::face_studio::isColorUnlocked(i);
+            bool sel = (fs.eyeColor == i);
+            if (sel) g.fillCircle(cx, 114, 14, kPearl);
+            g.fillCircle(cx, 114, 11, unl ? kSw[i] : kMutedText, unl ? 255 : 95);
+            if (!unl) g.fillRect(cx - 2, 112, 4, 4, kMidnight);
+        }
+
+        g.card(124, 138, 90, 26, 8, s_cfg.visorHalo);
+        g.textC(169, 147, s_cfg.visorHalo ? "HALO: ON" : "HALO: OFF", kPearl, 1, 82);
+        g.card(220, 138, 90, 26, 8, fs.blushOn);
+        g.textC(265, 147, fs.blushOn ? "BLUSH: ON" : "BLUSH: OFF", kRose, 1, 82);
+
+        g.card(124, 170, 90, 28, 8, false);
+        g.textC(169, 180, s_fsPreviewExpr == 1 ? "HAPPY" : (s_fsPreviewExpr == 2 ? "SLEEPY" : "TEST"), kCyan, 1, 82);
+        g.card(220, 170, 90, 28, 8, true);
+        g.textC(265, 180, "APPLY", kMint, 1, 82);
+        drawFooter(g, st, "CUSTOMIZE", 0, 0);
+        return;
     }
+
+    drawHeader(g, "FACE STUDIO", true, st);
+    drawMiniFaceCard(g, 10, 42, 122, 158, st.tick, spark ? 1 : 0, spark);
+    char lv[32]; snprintf(lv, sizeof(lv), "LV.%u %s", fs.level, nasha::face_studio::getLevelTitle(fs.level));
+    g.textC(71, 166, lv, kCyan, 1, 112);
+    g.fillRoundRect(24, 182, 94, 6, 3, kMidnight);
+    g.fillRoundRect(24, 182, std::max(5, static_cast<int>(((fs.xp % 100U) * 94U) / 100U)), 6, 3, kMint);
+
+    const char* kT[4] = {"FACES", "EVOLVE", "GARDEN", "BADGES"};
+    char bdgSub[16]; snprintf(bdgSub, sizeof(bdgSub), "%d/8", nasha::face_studio::getUnlockedBadgeCount());
+    const char* kS[4] = {nasha::face_studio::getEyeStyleName(fs.eyeStyle), "TASKS", nasha::face_studio::getGardenName(fs.gardenStage), bdgSub};
+    const uint16_t kC[4] = {kCyan, kMint, rgb565(98, 224, 128), kAmber};
+    for (int i = 0; i < 4; ++i) {
+        int x = 140 + (i % 2) * 88;
+        int y = 42 + (i / 2) * 62;
+        g.card(x, y, 82, 56, 10, i == 0);
+        g.fillCircle(x + 41, y + 18, 9, kC[i], 100);
+        g.textC(x + 41, y + 32, kT[i], kPearl, 1, 76);
+        g.textC(x + 41, y + 43, kS[i], kC[i], 1, 76);
+        if (i == 1 && nasha::face_studio::hasPendingActionDot()) {
+            g.fillCircle(x + 74, y + 8, 4, kRed);
+        }
+    }
+    bool canC = nasha::face_studio::canCheckInToday();
+    g.card(140, 168, 170, 32, 10, canC);
+    if (canC) g.strokeRoundRect(140, 168, 170, 32, 10, kAmber, 220);
+    char ciLbl[36];
+    snprintf(ciLbl, sizeof(ciLbl), canC ? "CHECK-IN DAY %d!" : "CHECKED IN (D%u)", canC ? nasha::face_studio::getNextCheckInDay() : fs.careStreak);
+    g.textC(225, 180, ciLbl, canC ? kAmber : kMint, 1, 158);
     drawFooter(g, st, nasha::face_studio::getLevelTitle(fs.level), 0, 0);
 }
 
