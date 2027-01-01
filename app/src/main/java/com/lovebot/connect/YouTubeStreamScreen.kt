@@ -62,7 +62,7 @@ private val ErrorRed = Color(0xFFFF6B6B)
 private val CloudflareOrange = Color(0xFFF38020)
 
 @Composable
-fun SpotifyScreen(
+fun YouTubeStreamScreen(
     isDarkMode: Boolean,
     onBackClick: () -> Unit
 ) {
@@ -111,7 +111,7 @@ fun SpotifyScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val data = result.data
-        android.util.Log.i("SpotifyScreen", "MediaProjection result: code=${result.resultCode} hasData=${data != null}")
+        android.util.Log.i("YouTubeStreamScreen", "MediaProjection result: code=${result.resultCode} hasData=${data != null}")
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             UniversalAudioCaptureManager.startStreamingWithProjection(
                 context = context,

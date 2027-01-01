@@ -235,11 +235,16 @@ fun LoveBotApp() {
 
     // Persisted so reopening the app (e.g. after the process was killed
     // during a streaming test) returns to YouTube Stream instead of Home.
-    var showSpotifyScreen by remember {
-        mutableStateOf(preferences.getBoolean("nav_show_spotify", false))
+    var showYouTubeStreamScreen by remember {
+        mutableStateOf(
+            preferences.getBoolean(
+                "nav_show_youtube_stream",
+                preferences.getBoolean("nav_show_spotify", false)
+            )
+        )
     }
-    LaunchedEffect(showSpotifyScreen) {
-        preferences.edit().putBoolean("nav_show_spotify", showSpotifyScreen).apply()
+    LaunchedEffect(showYouTubeStreamScreen) {
+        preferences.edit().putBoolean("nav_show_youtube_stream", showYouTubeStreamScreen).apply()
     }
     val audioStreamingState by UniversalAudioCaptureManager.state.collectAsState()
 
@@ -344,11 +349,11 @@ fun LoveBotApp() {
                 }
             )
         }
-        else if (showSpotifyScreen) {
-            SpotifyScreen(
+        else if (showYouTubeStreamScreen) {
+            YouTubeStreamScreen(
                 isDarkMode = isDarkMode,
                 onBackClick = {
-                    showSpotifyScreen = false
+                    showYouTubeStreamScreen = false
                 }
             )
         }
@@ -762,7 +767,7 @@ fun LoveBotApp() {
                         modifier = Modifier.weight(1f),
                         isDarkMode = isDarkMode
                     ) {
-                        showSpotifyScreen = true
+                        showYouTubeStreamScreen = true
                     }
                 }
 
