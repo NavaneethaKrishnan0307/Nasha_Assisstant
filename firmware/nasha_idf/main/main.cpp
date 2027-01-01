@@ -625,6 +625,17 @@ static void handleSerialLine(const std::string& rawLine) {
         return;
     }
 
+    if (lower == "pads") {
+        ESP_LOGI(TAG, "Pads live: GPIO42=%d GPIO1=%d GPIO3=%d GPIO7=%d | tpads=%s screen=%s",
+                 gpio_get_level(NASHA_HOME_BTN_PIN),
+                 gpio_get_level(NASHA_TOUCH_HAPPY),
+                 gpio_get_level(NASHA_TOUCH_LOOK),
+                 gpio_get_level(NASHA_TOUCH_CRY),
+                 nasha::ui::areTouchPadsEnabled() ? "ON" : "OFF",
+                 nasha::ui::getScreenName(nasha::ui::getScreen()));
+        return;
+    }
+
     if (lower == "tpads" || lower.rfind("tpads ", 0) == 0) {
         std::string arg = (lower.size() > 6) ? lower.substr(6) : "";
         if (arg == "on" || arg == "1" || arg == "true") nasha::ui::setTouchPadsEnabled(true);
@@ -1415,6 +1426,7 @@ extern "C" void app_main(void) {
         // plus GPIO 1, 3, 7 (active only when Settings -> Touch Pads is ON and on HOME).
         static constexpr gpio_num_t kPadPins[4] = {NASHA_HOME_BTN_PIN, NASHA_TOUCH_HAPPY, NASHA_TOUCH_LOOK, NASHA_TOUCH_CRY};
         for (int i = 0; i < 4; ++i) {
+            gpio_reset_pin(kPadPins[i]);
             gpio_config_t hc = {};
             hc.pin_bit_mask = (1ULL << kPadPins[i]);
             hc.mode = GPIO_MODE_INPUT;
@@ -1422,6 +1434,9 @@ extern "C" void app_main(void) {
             hc.pull_down_en = GPIO_PULLDOWN_ENABLE;
             gpio_config(&hc);
         }
+        ESP_LOGI("nasha_touch", "Pad init levels: GPIO42=%d GPIO1=%d GPIO3=%d GPIO7=%d",
+                 gpio_get_level(kPadPins[0]), gpio_get_level(kPadPins[1]),
+                 gpio_get_level(kPadPins[2]), gpio_get_level(kPadPins[3]));
 
         struct PadState {
             bool prevHi = false;
@@ -1540,11 +1555,11 @@ extern "C" void app_main(void) {
                             nasha::display::requestRedraw();
                             ESP_LOGI("nasha_touch", "GPIO 42 HOME pressed -> stopped song on ESP+mobile & returned Home");
                         }
-                    } else if (p.pressOnHome && !p.holdFired && heldMs >= 1200 && nowMs >= p.cooldownUntilMs) {
+                    } else if (p.pressOnHome && !p.holdFired && heldMs >= 1000 && nowMs >= p.cooldownUntilMs) {
                         p.holdFired = true;
                         p.tapCount = 0;
                         p.pendingTapMs = 0;
-                        p.cooldownUntilMs = nowMs + 1500;
+                        p.cooldownUntilMs = nowMs + 400;
                         firePadReaction(i, 2);
                     }
                 }
@@ -1554,26 +1569,31 @@ extern "C" void app_main(void) {
                     int64_t heldMs = nowMs - p.downMs;
                     bool allowedNow = (i == 0) ? isIdleOnHome : auxPadsAllowed;
                     if (p.pressOnHome && allowedNow && !p.holdFired && !p.hardHomeFired &&
-                        heldMs >= 180 && heldMs < 1200 && nowMs >= p.cooldownUntilMs) {
-                        if (p.tapCount == 1 && (nowMs - p.pendingTapMs) <= 700) {
+                        heldMs >= 45 && heldMs < 1000 && nowMs >= p.cooldownUntilMs) {
+                        if (p.tapCount == 1 && (nowMs - p.pendingTapMs) <= 450) {
                             p.tapCount = 0;
                             p.pendingTapMs = 0;
-                            p.cooldownUntilMs = nowMs + 1500;
+                            p.cooldownUntilMs = nowMs + 400;
                             firePadReaction(i, 1);
                         } else {
                             p.tapCount = 1;
                             p.pendingTapMs = nowMs;
                         }
+                    } else if (!p.holdFired && !p.hardHomeFired) {
+                        ESP_LOGI("nasha_touch", "GPIO %d release ignored: held=%lldms pressOnHome=%d allowed=%d cdLeft=%lldms",
+                                 static_cast<int>(kPadPins[i]), static_cast<long long>(heldMs),
+                                 p.pressOnHome ? 1 : 0, allowedNow ? 1 : 0,
+                                 static_cast<long long>(std::max<int64_t>(0, p.cooldownUntilMs - nowMs)));
                     }
                 }
 
                 // Single-tap timeout flush
-                if (!hi && p.tapCount == 1 && (nowMs - p.pendingTapMs) > 700) {
+                if (!hi && p.tapCount == 1 && (nowMs - p.pendingTapMs) > 450) {
                     p.tapCount = 0;
                     p.pendingTapMs = 0;
                     bool allowedNow = (i == 0) ? isIdleOnHome : auxPadsAllowed;
                     if (allowedNow && nowMs >= p.cooldownUntilMs) {
-                        p.cooldownUntilMs = nowMs + 1500;
+                        p.cooldownUntilMs = nowMs + 400;
                         firePadReaction(i, 0);
                     }
                 }
