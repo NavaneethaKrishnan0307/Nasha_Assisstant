@@ -266,7 +266,7 @@ class WifiAudioStreamer(
                         }
                     }
 
-                    val chunk = queue.poll(timeoutMs = 30L) ?: continue
+                    val chunk = queue.poll(timeoutMs = 10L) ?: continue
                     val sock = socket ?: continue
                     val connectedTargets = targets.filter { it.connected && it.address != null }
                     if (connectedTargets.isEmpty()) continue

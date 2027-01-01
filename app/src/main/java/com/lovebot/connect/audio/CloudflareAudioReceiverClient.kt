@@ -73,7 +73,9 @@ interface ReceiverPcmSink {
     fun release()
 }
 
-class AndroidAudioTrackSink : ReceiverPcmSink {
+class AndroidAudioTrackSink(
+    private val bufferMs: Int = 240
+) : ReceiverPcmSink {
     private var track: AudioTrack? = null
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
@@ -88,12 +90,9 @@ class AndroidAudioTrackSink : ReceiverPcmSink {
         release()
         val channelMask = if (safeCh == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(safeRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        // ~240 ms of AudioTrack buffering: WRITE_BLOCKING keeps this buffer
-        // near-full in steady state, so its size is pure playout delay — but
-        // on slower devices (e.g. vivo Android 8.1) 120 ms was too thin and
-        // contributed to audible crackle. 240 ms is the smoothness/latency
-        // compromise; the jitter queue handles network smoothing.
-        val targetBuf = (safeRate * safeCh * 2 * 24) / 100
+        // Cloud Relay keeps 240 ms default cushion; Local Wi-Fi (LAN) passes 140 ms for lower latency.
+        val safeBufMs = bufferMs.coerceIn(80, 400)
+        val targetBuf = (safeRate * safeCh * 2 * safeBufMs) / 1000
         val bufBytes = maxOf(minBuf * 2, targetBuf)
 
         val audioTrack = AudioTrack.Builder()

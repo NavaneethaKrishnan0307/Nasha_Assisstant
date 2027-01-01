@@ -53,7 +53,7 @@ data class LocalWifiReceiverState(
  * so Mobile 1 can stream directly to Mobile 2 on the same Wi-Fi or Hotspot without Cloudflare.
  */
 class LocalWifiAudioReceiverClient(
-    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink() },
+    private val sinkFactory: () -> ReceiverPcmSink = { AndroidAudioTrackSink(bufferMs = 140) },
     private val isPausedForCallProvider: () -> Boolean = { ReceiverCallFocusManager.currentIsPaused() }
 ) {
     private val active = AtomicBoolean(false)
@@ -103,12 +103,12 @@ class LocalWifiAudioReceiverClient(
         scope: CoroutineScope,
         httpPort: Int = DEFAULT_HTTP_PORT,
         udpPort: Int = DEFAULT_UDP_PORT,
-        prebufferChunks: Int = 3,
+        prebufferChunks: Int = 2,
         onStateUpdate: (LocalWifiReceiverState) -> Unit
     ) {
         stopListening()
 
-        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 24)
+        val jitterQueue = AudioStreamProtocol.BufferedAudioQueue(capacityChunks = 10)
         val sink = sinkFactory()
         val prebuffering = AtomicBoolean(true)
 
@@ -358,7 +358,7 @@ class LocalWifiAudioReceiverClient(
 
                     if (!receiving.get()) {
                         playing.set(false)
-                        delay(30L)
+                        delay(10L)
                         continue
                     }
 
@@ -367,7 +367,7 @@ class LocalWifiAudioReceiverClient(
                             prebuffering.set(false)
                         } else {
                             playing.set(false)
-                            delay(15L)
+                            delay(5L)
                             continue
                         }
                     }
