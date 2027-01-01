@@ -32,7 +32,9 @@ class EspNotificationListenerService : NotificationListenerService() {
     private var lastProgressPushMs: Long = 0L
     private var lastArtResendMs: Long = 0L
     private var lastDurSec: Long = 0L
+    private var hadSentTrack: Boolean = false
     private var pendingPauseRunnable: Runnable? = null
+    private var pendingClearRunnable: Runnable? = null
 
     companion object {
         private const val TAG = "EspNotifListener"
@@ -49,6 +51,14 @@ class EspNotificationListenerService : NotificationListenerService() {
                 .replace(Regex("[^a-z0-9]+"), " ")
                 .trim()
                 .take(28)
+        }
+
+        fun hasActiveSession(): Boolean {
+            val ctrl = instance?.activeController ?: return false
+            val st = ctrl.playbackState?.state ?: PlaybackState.STATE_NONE
+            return st == PlaybackState.STATE_PLAYING ||
+                st == PlaybackState.STATE_BUFFERING ||
+                st == PlaybackState.STATE_PAUSED
         }
 
         fun stopActivePlayback() {
@@ -68,8 +78,18 @@ class EspNotificationListenerService : NotificationListenerService() {
         fun resumeActivePlayback(): Boolean {
             suppressPlayTicksUntilMs = 0L
             val svc = instance ?: return false
-            val ctrl = svc.activeController ?: return false
+            val ctrl = svc.activeController
+            val st = ctrl?.playbackState?.state ?: PlaybackState.STATE_NONE
+            val active = st == PlaybackState.STATE_PLAYING ||
+                st == PlaybackState.STATE_BUFFERING ||
+                st == PlaybackState.STATE_PAUSED
+            if (ctrl == null || !active) {
+                svc.mainHandler.post { svc.sendClearIfNeeded(0L) }
+                return false
+            }
             svc.mainHandler.post {
+                svc.pendingClearRunnable?.let { svc.mainHandler.removeCallbacks(it) }
+                svc.pendingClearRunnable = null
                 svc.pendingPauseRunnable?.let { svc.mainHandler.removeCallbacks(it) }
                 svc.pendingPauseRunnable = null
                 runCatching {
@@ -95,8 +115,18 @@ class EspNotificationListenerService : NotificationListenerService() {
         fun replayActivePlayback(): Boolean {
             suppressPlayTicksUntilMs = 0L
             val svc = instance ?: return false
-            val ctrl = svc.activeController ?: return false
+            val ctrl = svc.activeController
+            val st = ctrl?.playbackState?.state ?: PlaybackState.STATE_NONE
+            val active = st == PlaybackState.STATE_PLAYING ||
+                st == PlaybackState.STATE_BUFFERING ||
+                st == PlaybackState.STATE_PAUSED
+            if (ctrl == null || !active) {
+                svc.mainHandler.post { svc.sendClearIfNeeded(0L) }
+                return false
+            }
             svc.mainHandler.post {
+                svc.pendingClearRunnable?.let { svc.mainHandler.removeCallbacks(it) }
+                svc.pendingClearRunnable = null
                 runCatching {
                     ctrl.transportControls.seekTo(0L)
                     ctrl.transportControls.play()
@@ -160,18 +190,30 @@ class EspNotificationListenerService : NotificationListenerService() {
         }
 
         override fun onPlaybackStateChanged(state: PlaybackState?) {
+            val code = state?.state ?: PlaybackState.STATE_NONE
+            if (code == PlaybackState.STATE_STOPPED || code == PlaybackState.STATE_NONE) {
+                sendClearIfNeeded(delayMs = 450L)
+                return
+            }
             pushMediaState(force = true)
         }
 
         override fun onSessionDestroyed() {
             detachController()
             refreshActiveMediaSessions()
+            if (activeController == null) {
+                sendClearIfNeeded(delayMs = 0L)
+            }
         }
     }
 
     private val progressTicker = object : Runnable {
         override fun run() {
-            pushMediaState(force = false)
+            if (activeController == null && hadSentTrack) {
+                sendClearIfNeeded(delayMs = 0L)
+            } else {
+                pushMediaState(force = false)
+            }
             mainHandler.postDelayed(this, PROGRESS_TICK_MS)
         }
     }
@@ -197,6 +239,8 @@ class EspNotificationListenerService : NotificationListenerService() {
         mainHandler.removeCallbacks(progressTicker)
         pendingPauseRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingPauseRunnable = null
+        pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingClearRunnable = null
         runCatching { mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener) }
         detachController()
         super.onListenerDisconnected()
@@ -207,9 +251,45 @@ class EspNotificationListenerService : NotificationListenerService() {
         mainHandler.removeCallbacks(progressTicker)
         pendingPauseRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingPauseRunnable = null
+        pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingClearRunnable = null
         runCatching { mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener) }
         detachController()
         super.onDestroy()
+    }
+
+    private fun sendClearIfNeeded(delayMs: Long) {
+        pendingPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPauseRunnable = null
+        pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        val clearAction = Runnable {
+            pendingClearRunnable = null
+            val hadTrack = hadSentTrack || lastArtKey.isNotEmpty() || lastSignature.isNotEmpty()
+            lastSignature = ""
+            lastArtTrack = ""
+            lastArtKey = ""
+            lastArtB64 = null
+            lastDurSec = 0L
+            lastProgressPushMs = 0L
+            hadSentTrack = false
+            if (hadTrack) {
+                NashaRelayService.sendMediaControlFull(
+                    action = "clear",
+                    track = "",
+                    artist = "",
+                    album = "",
+                    positionSec = 0L,
+                    durationSec = 0L
+                )
+            }
+        }
+        if (delayMs > 0L) {
+            pendingClearRunnable = clearAction
+            mainHandler.postDelayed(clearAction, delayMs)
+        } else {
+            pendingClearRunnable = null
+            clearAction.run()
+        }
     }
 
     private fun refreshActiveMediaSessions() {
@@ -222,6 +302,7 @@ class EspNotificationListenerService : NotificationListenerService() {
     private fun attachBestController(controllers: List<MediaController>?) {
         if (controllers.isNullOrEmpty()) {
             detachController()
+            sendClearIfNeeded(delayMs = 0L)
             return
         }
         val currentPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
@@ -259,6 +340,8 @@ class EspNotificationListenerService : NotificationListenerService() {
         val isPlaying = stateCode == PlaybackState.STATE_PLAYING || stateCode == PlaybackState.STATE_BUFFERING
         val isPaused = stateCode == PlaybackState.STATE_PAUSED
         if (!isPlaying && !isPaused) return
+        pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingClearRunnable = null
 
         val meta = ctrl.metadata
         val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
@@ -367,6 +450,7 @@ class EspNotificationListenerService : NotificationListenerService() {
                 pendingPauseRunnable = null
                 lastSignature = sig
                 lastProgressPushMs = System.currentTimeMillis()
+                hadSentTrack = true
                 NashaRelayService.sendMediaControlFull(
                     action = "pause",
                     track = title,
@@ -382,6 +466,7 @@ class EspNotificationListenerService : NotificationListenerService() {
         }
         lastSignature = sig
         lastProgressPushMs = nowMs
+        hadSentTrack = true
         NashaRelayService.sendMediaControlFull(
             action = action,
             track = title,

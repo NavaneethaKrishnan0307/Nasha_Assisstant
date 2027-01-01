@@ -929,7 +929,7 @@ bool handleTap(int x, int y) {
         nasha::wake::cancelActiveSession("ui_home");
         if (s_screen == Screen::SPOTIFY || nasha::display::hasActiveMusic() || nasha::audio_out::isPlaying() || !s_localPaused) {
             nasha::audio_out::cancelAndClear();
-            nasha::display::clearActiveMusic();
+            nasha::display::pauseActiveMusic();
             sendRelayCtrl("media_control", "action", "stop");
         }
         goHome();
@@ -1087,6 +1087,12 @@ bool handleTap(int x, int y) {
         }
         case Screen::SPOTIFY:
             if (y >= 115 && y <= 162) {
+                if (!nasha::display::hasActiveMusic()) {
+                    // No active song (YouTube closed / streaming stopped): ignore Prev, Play/Replay, and Next
+                    s_localPaused = true;
+                    s_localEnded = false;
+                    return true;
+                }
                 if (x >= 140 && x < 194) { sendRelayCtrl("media_control", "action", "prev"); return true; }
                 if (x >= 194 && x < 262) {
                     if (s_localEnded) {
@@ -2388,7 +2394,7 @@ static void drawSpotify(const Gfx& g, const RuntimeStatus& st) {
     sanitizeTrackLabel((st.artist && st.artist[0]) ? st.artist : (hasSong ? "YOUTUBE" : "SAY PLAY A SONG"), cleanAr, sizeof(cleanAr));
     const char* tr = cleanTr[0] ? cleanTr : "NO SONG";
     const char* ar = cleanAr[0] ? cleanAr : "YOUTUBE";
-    if (s_hasAlbumArt && s_albumArt) {
+    if (hasSong && s_hasAlbumArt && s_albumArt) {
         // Aspect-tight rounded rim hugging actual image content (zero empty top/bottom bars, zero cropped text)
         const int artH = std::max(54, std::min(118, s_artBot - s_artTop + 1));
         const int artY = 44 + (118 - artH) / 2;
@@ -2431,14 +2437,17 @@ static void drawSpotify(const Gfx& g, const RuntimeStatus& st) {
     if (st.album && st.album[0]) g.text(146, 96, st.album, kMutedText, 1, 164);
 
     // 3 crisp vector buttons: Prev | SINGLE coral-red Square (Playing) <-> green Triangle (Paused) | Next
+    const uint16_t skipCol = hasSong ? kPearl : kMutedText;
     g.card(146, 120, 44, 36, 10, false); // Prev
-    g.fillRect(160, 131, 3, 14, kPearl);
-    drawPlayTri(g, 172, 138, 14, kPearl, true);
+    g.fillRect(160, 131, 3, 14, skipCol);
+    drawPlayTri(g, 172, 138, 14, skipCol, true);
 
     bool ended = st.musicEnded || s_localEnded;
     bool paused = st.musicPaused || s_localPaused || !hasSong;
-    g.card(198, 120, 58, 36, 10, true);  // Single Play/Pause/Replay toggle
-    if (ended && hasSong) {
+    g.card(198, 120, 58, 36, 10, hasSong);  // Single Play/Pause/Replay toggle
+    if (!hasSong) {
+        drawPlayTri(g, 227, 138, 18, kMutedText, false); // Dimmed when no song is active
+    } else if (ended) {
         // Crisp circular Replay arrow ("Play Again")
         g.fillCircle(227, 138, 10, kSpotGreen);
         g.fillCircle(227, 138, 7, kPlumGlass);
@@ -2451,23 +2460,25 @@ static void drawSpotify(const Gfx& g, const RuntimeStatus& st) {
     }
 
     g.card(264, 120, 44, 36, 10, false); // Next
-    drawPlayTri(g, 280, 138, 14, kPearl, false);
-    g.fillRect(291, 131, 3, 14, kPearl);
+    drawPlayTri(g, 280, 138, 14, skipCol, false);
+    g.fillRect(291, 131, 3, 14, skipCol);
 
-    bool validDur = (st.durSec > 15U && st.durSec >= st.posSec);
+    bool validDur = (hasSong && st.durSec > 15U && st.durSec >= st.posSec);
     uint32_t total = validDur ? st.durSec : std::max<uint32_t>(st.posSec + 1U, 210U);
-    uint32_t el = std::min(st.posSec, total);
+    uint32_t el = hasSong ? std::min(st.posSec, total) : 0U;
     char lts[16], rts[16];
     snprintf(lts, sizeof(lts), "%lu:%02lu", static_cast<unsigned long>(el / 60), static_cast<unsigned long>(el % 60));
     if (validDur) snprintf(rts, sizeof(rts), "%lu:%02lu", static_cast<unsigned long>(total / 60), static_cast<unsigned long>(total % 60));
-    else snprintf(rts, sizeof(rts), "LIVE");
+    else snprintf(rts, sizeof(rts), hasSong ? "LIVE" : "--:--");
     g.text(14, 174, lts, kLavender, 1, 56);
     if (ended && hasSong) {
         g.text(118, 174, "PLAY AGAIN", kSpotGreen, 1, 88);
     }
     g.text(276, 174, rts, kLavender, 1, 40);
     g.fillRoundRect(14, 188, 292, 6, 3, kPlumGlass);
-    g.fillRoundRect(14, 188, std::max(8, static_cast<int>((static_cast<uint64_t>(el) * 292U) / total)), 6, 3, kSpotGreen);
+    if (hasSong) {
+        g.fillRoundRect(14, 188, std::max(8, static_cast<int>((static_cast<uint64_t>(el) * 292U) / total)), 6, 3, kSpotGreen);
+    }
     char vol[20]; snprintf(vol, sizeof(vol), "VOL %d%%+", st.volumePct);
     drawFooter(g, st, vol, 0, 0);
 }

@@ -1002,8 +1002,9 @@ extern "C" void app_main(void) {
                         const char* albumStr = cJSON_IsString(jAlbum) ? jAlbum->valuestring : "";
                         uint32_t durSec = cJSON_IsNumber(jDur) ? static_cast<uint32_t>(jDur->valuedouble) : 0;
                         uint32_t posSec = cJSON_IsNumber(jPos) ? static_cast<uint32_t>(jPos->valuedouble) : 0;
-                        if (std::strcmp(act, "stop") == 0) {
-                            nasha::display::pauseActiveMusic();
+                        if (std::strcmp(act, "clear") == 0 || std::strcmp(act, "stop") == 0) {
+                            nasha::audio_out::cancelAndClear();
+                            nasha::display::clearActiveMusic(/*goHome=*/false);
                         } else if (std::strcmp(act, "art") == 0) {
                             if (nasha::display::hasActiveMusic() && cJSON_IsString(jArt) && jArt->valuestring[0] != '\0') {
                                 nasha::ui::queueAlbumArtJpegBase64(jArt->valuestring);
@@ -1131,7 +1132,7 @@ extern "C" void app_main(void) {
                     nasha::arcade::exitGame();
                     nasha::wake::cancelActiveSession("home_btn");
                     nasha::audio_out::cancelAndClear();
-                    nasha::display::clearActiveMusic();
+                    nasha::display::pauseActiveMusic();
                     nasha::relay::sendControlJson("{\"type\":\"media_control\",\"action\":\"stop\"}");
                     nasha::ui::goHome();
                     nasha::display::showMode(nasha::display::Mode::IDLE);

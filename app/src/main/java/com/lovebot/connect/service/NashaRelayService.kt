@@ -331,7 +331,7 @@ class NashaRelayService : Service() {
                     "replay" -> {
                         val replayed = com.lovebot.connect.assistant.control.EspNotificationListenerService.replayActivePlayback()
                         if (!replayed) {
-                            LoveBotDashboardSync.dispatchMediaKey(applicationContext, "play")
+                            sendMediaControlFull("clear", "", "", "", 0L, 0L)
                         }
                     }
                     "request_art" -> {
@@ -341,11 +341,15 @@ class NashaRelayService : Service() {
                     "play" -> {
                         val resumed = com.lovebot.connect.assistant.control.EspNotificationListenerService.resumeActivePlayback()
                         if (!resumed) {
-                            LoveBotDashboardSync.dispatchMediaKey(applicationContext, "play")
+                            sendMediaControlFull("clear", "", "", "", 0L, 0L)
                         }
                     }
                     "prev", "next", "toggle", "pause" -> {
-                        LoveBotDashboardSync.dispatchMediaKey(applicationContext, act)
+                        if (com.lovebot.connect.assistant.control.EspNotificationListenerService.hasActiveSession()) {
+                            LoveBotDashboardSync.dispatchMediaKey(applicationContext, act)
+                        } else {
+                            sendMediaControlFull("clear", "", "", "", 0L, 0L)
+                        }
                     }
                 }
             }

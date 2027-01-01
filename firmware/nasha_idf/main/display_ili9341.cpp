@@ -559,9 +559,9 @@ static void renderLoveBotUiLocked(Mode m, unsigned long tick, int drift, int bli
     st.album = s_musicAlbum;
     st.musicPaused = s_musicPaused;
     st.musicEnded = s_musicEnded;
-    uint32_t elapsed = s_musicBasePosSec;
+    uint32_t elapsed = s_hasActiveMusic ? s_musicBasePosSec : 0U;
     int64_t nowMs = esp_timer_get_time() / 1000LL;
-    if (!s_musicPaused && !s_musicEnded && s_musicStartMs > 0) {
+    if (s_hasActiveMusic && !s_musicPaused && !s_musicEnded && s_musicStartMs > 0 && nasha::audio_out::isPlaying()) {
         // Freeze the clock if no 'play' tick arrived for >12 s (stops runaway ticking forever!)
         int64_t tickRefMs = (s_musicLastTickMs > 0 && (nowMs - s_musicLastTickMs) > 12000LL)
             ? (s_musicLastTickMs + 12000LL)
@@ -572,7 +572,7 @@ static void renderLoveBotUiLocked(Mode m, unsigned long tick, int drift, int bli
     // Option A: Keep full 10.0 s anti-break PSRAM cushion (kMusicWssPrebufBytes = 480000)
     // and sync the TFT progress clock to the exact second heard from the speaker:
     //   displayedPosSec = max(0, remotePosSec - ringBufferBytes / 48000 - 0.6)
-    if (!s_musicPaused && !s_musicEnded && !nasha::audio_out::isTtsBusy()) {
+    if (s_hasActiveMusic && !s_musicPaused && !s_musicEnded && !nasha::audio_out::isTtsBusy() && nasha::audio_out::isPlaying()) {
         float bufSec = static_cast<float>(nasha::audio_out::getBufferedMs()) / 1000.0f;
         float tailSec = nasha::audio_out::isMusicLanUdp() ? 0.2f : 0.6f;
         float compensated = static_cast<float>(elapsed) - bufSec - tailSec;
@@ -598,8 +598,8 @@ static void renderLoveBotUiLocked(Mode m, unsigned long tick, int drift, int bli
             nasha::ui::setMusicEndedLocal(false);
         }
     }
-    st.posSec = elapsed;
-    st.durSec = s_musicDurationSec;
+    st.posSec = s_hasActiveMusic ? elapsed : 0U;
+    st.durSec = s_hasActiveMusic ? s_musicDurationSec : 0U;
 
     nasha::ui::renderScreen(s_fb, kWidth, kHeight, st);
 }
@@ -1134,7 +1134,8 @@ void resumeActiveMusic() {
     s_musicPaused = false;
     s_musicEnded = false;
     s_musicEndHoldUntilMs = 0;
-    s_musicStartMs = nowMs;
+    // Do NOT tick optimistically on local tap — wait for confirmed 'play' metadata from Android
+    s_musicStartMs = 0;
     s_musicLastTickMs = nowMs;
     nasha::ui::setMusicPausedLocal(false);
     nasha::ui::setMusicEndedLocal(false);
@@ -1142,7 +1143,7 @@ void resumeActiveMusic() {
     s_uiDirty = true;
 }
 
-void clearActiveMusic() {
+void clearActiveMusic(bool goHome) {
     s_hasActiveMusic = false;
     s_musicPaused = false;
     s_musicEnded = false;
@@ -1155,10 +1156,12 @@ void clearActiveMusic() {
     s_musicLastTickMs = 0;
     s_musicEndHoldUntilMs = 0;
     s_artReqCount = 0;
+    s_lastArtReqMs = 0;
     s_musicDirty = false;
+    nasha::ui::clearAlbumArt();
     nasha::ui::setMusicPausedLocal(true);
     nasha::ui::setMusicEndedLocal(false);
-    if (nasha::ui::getScreen() == nasha::ui::Screen::SPOTIFY) {
+    if (goHome && nasha::ui::getScreen() == nasha::ui::Screen::SPOTIFY) {
         nasha::ui::goHome();
     }
     s_uiDirty = true;

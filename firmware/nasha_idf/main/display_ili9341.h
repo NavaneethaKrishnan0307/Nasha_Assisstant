@@ -38,7 +38,7 @@ void showNowPlaying(
     uint32_t positionSec = 0,
     uint32_t durationSec = 0
 );
-void clearActiveMusic();
+void clearActiveMusic(bool goHome = true);
 void pauseActiveMusic();
 void resumeActiveMusic();
 void restoreMusicIfActive();
