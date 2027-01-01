@@ -915,7 +915,7 @@ extern "C" void app_main(void) {
                 bool po = cJSON_IsTrue(cJSON_GetObjectItem(doc, "peerOnline"));
                 s_peerOnline = po;
                 nasha::display::setStatusInfo(nasha::wifi::isConnected(), true, po, nasha::wifi::getIpAddress().c_str());
-                if (po) {
+                if (po && nasha::wake::getState() == nasha::wake::State::LOCAL_LISTENING) {
                     nasha::display::showMode(nasha::display::Mode::IDLE);
                 }
             } else if (std::strcmp(t, "disconnect") == 0) {

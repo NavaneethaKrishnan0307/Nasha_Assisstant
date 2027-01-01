@@ -9,6 +9,8 @@
 #include "esp_timer.h"
 #include "nvs.h"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <vector>
@@ -173,6 +175,20 @@ static void upsertChatJson(const cJSON* o) {
     }
 }
 
+static void applySystemTimezone(int tzOffsetMin) {
+    // POSIX TZ offset sign is inverted from ISO-8601 (UTC+5:30 -> "UTC-5:30")
+    int clamped = std::max(-720, std::min(840, tzOffsetMin));
+    char sign = (clamped >= 0) ? '-' : '+';
+    int absMin = std::abs(clamped);
+    int hr = absMin / 60;
+    int mn = absMin % 60;
+    char tzStr[24];
+    snprintf(tzStr, sizeof(tzStr), "UTC%c%d:%02d", sign, hr, mn);
+    setenv("TZ", tzStr, 1);
+    tzset();
+    ESP_LOGI(TAG, "System TZ applied: %s (tzOffsetMin=%d)", tzStr, clamped);
+}
+
 void init() {
     nvs_handle_t h;
     if (nvs_open(kSyncNs, NVS_READONLY, &h) == ESP_OK) {
@@ -233,6 +249,7 @@ void init() {
 void startSntp() {
     if (s_sntpStarted) return;
     s_sntpStarted = true;
+    applySystemTimezone(s_identity.tzOffsetMin);
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
     esp_sntp_init();
@@ -267,6 +284,7 @@ bool handleControlMessage(const char* type, const cJSON* doc, std::string& outRe
         if (const cJSON* j = cJSON_GetObjectItem(doc, "userNickname"); cJSON_IsString(j)) s_identity.userNickname = j->valuestring;
         if (const cJSON* j = cJSON_GetObjectItem(doc, "greeting"); cJSON_IsString(j)) s_identity.greeting = j->valuestring;
         if (const cJSON* j = cJSON_GetObjectItem(doc, "tzOffsetMin"); cJSON_IsNumber(j)) s_identity.tzOffsetMin = j->valueint;
+        applySystemTimezone(s_identity.tzOffsetMin);
         persistIdentity();
         nasha::sd::syncPredefinedReplies(s_identity.userNickname);
         ESP_LOGI(TAG, "Identity updated -> bot='%s' nick='%s' (SD replies synced)", s_identity.botName.c_str(), s_identity.userNickname.c_str());

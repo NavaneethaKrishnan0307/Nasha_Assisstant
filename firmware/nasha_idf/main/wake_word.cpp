@@ -84,9 +84,16 @@ static void initMultiNetNasha() {
     s_multinet->set_det_threshold(s_mnData, s_mnDetThreshold);
     esp_mn_commands_alloc(s_multinet, s_mnData);
     esp_mn_commands_clear();
-    // Register ONLY the wake word "nasha" (ID 1)
+    // Register wake phrases for Nasha (IDs 1..8 all wake the assistant)
     esp_mn_error_t* err = nullptr;
     esp_mn_commands_add(1, "nasha");
+    esp_mn_commands_add(2, "hey nasha");
+    esp_mn_commands_add(3, "hi nasha");
+    esp_mn_commands_add(4, "hello nasha");
+    esp_mn_commands_add(5, "okay nasha");
+    esp_mn_commands_add(6, "ok nasha");
+    esp_mn_commands_add(7, "yo nasha");
+    esp_mn_commands_add(8, "wake up nasha");
     err = esp_mn_commands_update();
     if (err && err->num > 0) {
         ESP_LOGW(TAG, "MultiNet rejected %d phrase(s) — check pronunciation", err->num);
@@ -94,7 +101,7 @@ static void initMultiNetNasha() {
     s_multinet->clean(s_mnData);
     s_mnAccumCount = 0;
     s_mnReady = true;
-    ESP_LOGI(TAG, "ESP-SR MultiNet READY: model=%s chunk=%d phrase='nasha' (100%% local)",
+    ESP_LOGI(TAG, "ESP-SR MultiNet READY: model=%s chunk=%d phrases='nasha + 7 variants' (100%% local)",
              mnName, s_mnChunkSize);
 }
 
@@ -443,7 +450,7 @@ bool processMicFrame(const int16_t* pcm16, size_t samples, const nasha::audio_in
                     float prob = (res && res->num > 0) ? res->prob[0] : 0.0f;
                     const bool hadSpeechEnergy = (s_lastLoudVoiceUs > 0 && (tUs - s_lastLoudVoiceUs) <= 900000LL);
                     s_multinet->clean(s_mnData);
-                    if (cmdId == 1 && hadSpeechEnergy) {
+                    if (cmdId >= 1 && cmdId <= 8 && hadSpeechEnergy) {
                         ESP_LOGI(TAG, "MultiNet ACCEPTED cmd=%d prob=%.2f peakRMS=%.0f gate=%.0f text='%s'",
                                  cmdId, prob, s_recentPeakRms, wakeGate, (res ? res->string : ""));
                         s_lastLoudVoiceUs = 0;
