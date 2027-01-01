@@ -158,6 +158,7 @@ class LocalWifiAudioReceiverClient(
         (sink as? AndroidAudioTrackSink)?.updateBufferMs(phoneCfg.bufferMs)
         activeSink = sink
         val prebuffering = AtomicBoolean(true)
+        val initialPrebufferPending = AtomicBoolean(true)
 
         active.set(true)
         receiving.set(false)
@@ -400,6 +401,7 @@ class LocalWifiAudioReceiverClient(
                         lastChunkSilent = false
                         consecutiveSilentChunks = 0
                         prebuffering.set(true)
+                        initialPrebufferPending.set(true)
                         jitterQueue.clear()
                         sink.flushSilence()
                         latestStatus = ReceiverStatus.WAITING_FOR_STREAM
@@ -416,8 +418,17 @@ class LocalWifiAudioReceiverClient(
                     }
 
                     if (prebuffering.get()) {
-                        if (jitterQueue.size() >= cfgPrebufferChunks.coerceAtLeast(1)) {
+                        // Use full Start Wait (e.g. 110 pcs = 2.2s Anti-Stall) ONLY on initial start;
+                        // after any mid-song stall, warm-resume fast (<=8 pcs = 160 ms) so there is never
+                        // a multi-second silence gap!
+                        val target = if (initialPrebufferPending.get()) {
+                            cfgPrebufferChunks.coerceAtLeast(1)
+                        } else {
+                            minOf(cfgPrebufferChunks, 8).coerceAtLeast(1)
+                        }
+                        if (jitterQueue.size() >= target) {
                             prebuffering.set(false)
+                            initialPrebufferPending.set(false)
                         } else {
                             playing.set(false)
                             delay(5L)
