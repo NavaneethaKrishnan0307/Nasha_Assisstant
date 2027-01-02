@@ -61,6 +61,7 @@ private val WarningAmber = Color(0xFFFFB74D)
 private val ErrorRed = Color(0xFFFF6B6B)
 private val CloudflareOrange = Color(0xFFF38020)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun YouTubeStreamScreen(
     isDarkMode: Boolean,
@@ -615,10 +616,15 @@ fun YouTubeStreamScreen(
                             }
 
                             if (state.pairedDevices.isNotEmpty()) {
-                                Row(
+                                val selectedCount = if (state.selectedDeviceIds.isEmpty()) {
+                                    if (state.selectedDevice != null) 1 else 0
+                                } else {
+                                    state.pairedDevices.count { it.deviceId in state.selectedDeviceIds }
+                                }
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     state.pairedDevices.forEach { dev ->
                                         val selected = if (state.selectedDeviceIds.isEmpty()) {
@@ -655,10 +661,10 @@ fun YouTubeStreamScreen(
                                     }
                                 }
                                 Text(
-                                    text = if (state.selectedDevices.size > 1) {
-                                        "Streaming to ${state.selectedDevices.size} devices (group session)"
+                                    text = if (selectedCount > 1) {
+                                        "Selected: $selectedCount — streaming to all receivers at once"
                                     } else {
-                                        "Tap devices to stream to multiple receivers at once"
+                                        "Selected: $selectedCount — tap chips to add more receivers (phones + bot)"
                                     },
                                     fontSize = 11.sp,
                                     color = subtitleColor

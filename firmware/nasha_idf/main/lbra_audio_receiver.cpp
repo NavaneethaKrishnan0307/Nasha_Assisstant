@@ -117,6 +117,7 @@ static void rotateCredentials() {
     if (nvs_open(kNvsNs, NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_str(h, "dev_id", s_deviceId.c_str());
         nvs_set_str(h, "dev_tok", s_deviceToken.c_str());
+        nvs_set_u8(h, "paired", 0);
         nvs_commit(h);
         nvs_close(h);
     }
@@ -144,6 +145,11 @@ static void loadOrCreateCredentials() {
                 s_deviceToken.resize(len - 1);
                 gotTok = true;
             }
+        }
+        uint8_t pairedFlag = 0;
+        if (nvs_get_u8(h, "paired", &pairedFlag) == ESP_OK && pairedFlag != 0) {
+            s_paired = true;
+            s_authDisabled = false;
         }
         nvs_close(h);
     }
@@ -246,8 +252,15 @@ static bool doPairRequest(bool refreshCode, int* outHttpStatus = nullptr) {
         const cJSON* jPaired = cJSON_GetObjectItem(json, "paired");
         if (cJSON_IsString(jCode)) s_pairingCode = jCode->valuestring;
         s_paired = cJSON_IsTrue(jPaired);
+        nvs_handle_t ph;
+        if (nvs_open(kNvsNs, NVS_READWRITE, &ph) == ESP_OK) {
+            nvs_set_u8(ph, "paired", s_paired ? 1 : 0);
+            nvs_commit(ph);
+            nvs_close(ph);
+        }
         if (s_paired) {
-            ESP_LOGI(TAG, "LBRA audio receiver PAIRED (deviceId=%s, waiting for Cloudflare stream)", s_deviceId.c_str());
+            s_authDisabled = false;
+            ESP_LOGI(TAG, "LBRA audio receiver PAIRED (deviceId=%s, waiting for Cloudflare group/single stream)", s_deviceId.c_str());
         } else {
             ESP_LOGI(TAG, ">>> ENTER THIS 6-CHAR CODE IN APP (Audio Streaming -> Cloudflare Relay): %s <<<", s_pairingCode.c_str());
             if (refreshCode) {
@@ -635,7 +648,8 @@ static void lbraTask(void*) {
         return;
     }
 
-    ESP_LOGI(TAG, "LBRA Cloudflare receiver idle (paused at boot to avoid TLS watchdog — type 'audiopair' to link)");
+    ESP_LOGI(TAG, "LBRA Cloudflare receiver ready (paired=%d, authPaused=%d; type 'audiopair' to link/refresh)",
+             s_paired ? 1 : 0, s_authDisabled ? 1 : 0);
 
     bool registered = false;
     while (s_running) {
@@ -717,9 +731,17 @@ static void lbraTask(void*) {
         wsCfg.keep_alive_count = 4;
         wsCfg.disable_auto_reconnect = true; // Session join loop fetches fresh wsTicket cleanly
 
+        size_t intFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        size_t intLargest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (intFree < 16384U || intLargest < 12288U) {
+            ESP_LOGW(TAG, "Delaying LBRA WSS to keep nasha-relay healthy (intFree=%u B largest=%u B)",
+                     static_cast<unsigned>(intFree), static_cast<unsigned>(intLargest));
+            vTaskDelay(pdMS_TO_TICKS(8000));
+            continue;
+        }
         ESP_LOGI(TAG, "Starting LBRA WSS (intFree=%u B largest=%u B dmaFree=%u B)",
-                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 static_cast<unsigned>(intFree),
+                 static_cast<unsigned>(intLargest),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
         s_ws = esp_websocket_client_init(&wsCfg);
         if (!s_ws) {
@@ -739,8 +761,9 @@ static void lbraTask(void*) {
 
         int64_t lastTelemetry = 0;
         while (s_running && !s_wsClosed) {
-            if (nasha::udp_audio::getStats().receiving) {
-                ESP_LOGI(TAG, "Direct LAN UDP detected -> yielding LBRA WSS to LAN");
+            const auto udpSt = nasha::udp_audio::getStats();
+            if (udpSt.playing || (udpSt.receiving && !s_receiving)) {
+                ESP_LOGI(TAG, "Active LAN UDP music detected -> yielding LBRA WSS to LAN");
                 s_wsClosed = true;
                 break;
             }
